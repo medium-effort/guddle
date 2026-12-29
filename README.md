@@ -2,23 +2,22 @@
 
 # gpu2exe
 
-> **C++ preview:** As far as I know, the first compiler to translate C++ into machine code on a GPU. Early prototype:
-> it supports a small part of C++, goes through C on the GPU, and links on the CPU. Built on
-> [gpucc](https://github.com/kklemon/gpucc) by kklemon.
->
-> This preview is the start, not the end: the goal is complete C++ on the GPU, and work on it continues now.
-> See the [roadmap](#roadmap).
+Built on [gpucc](https://github.com/kklemon/gpucc) by kklemon.
 
-**Compiles C, and a small part of C++, on an NVIDIA GPU into native Windows x64 programs.**
+**gpu2exe compiles C and a subset of C++ on an NVIDIA GPU into native Windows x64 programs.**
+
+The experimental C++ compiler can now turn [a program using Microsoft's `<vector>`](cxx/tests/o_vector.cpp)
+into a Windows executable. It also has tests for lambdas, strings, smart pointers and sorting.
+[Try the vector example](cxx/README.md#try-the-vector-example) or see the [roadmap](#roadmap).
 
 | | State | Command |
 |---|---|---|
 | **[C](#c)** | Compiles real projects such as Lua and SQLite | `gpu2exe hello.c -o hello.exe` |
-| **[C++](#c-preview)** | Preview: small programs only, no standard library yet | `cxx\cpp2exe.ps1 hello.cpp -o hello.exe` |
+| **[C++ preview](#c-preview)** | Default prototype for small programs without the C++ standard library | `cxx\cpp2exe.ps1 hello.cpp -o hello.exe` |
+| **[C++ experimental](cxx/README.md#try-the-vector-example)** | Tests with Microsoft's C++ headers, exceptions off | `python cxx\test.py --front front o_vector` |
 
-> **Based on [gpucc](https://github.com/kklemon/gpucc) by Kristian Klemon (kklemon).** The compiler
-> itself, from preprocessing to machine code on the GPU, is kklemon's work. gpu2exe adds the Windows part.
-> It is an independent project, not an official version of gpucc.
+> kklemon wrote the original GPU C compiler, from preprocessing to machine code. gpu2exe is an
+> independent project that adds Windows support, optimization and the C++ front ends.
 
 | From gpucc | Added by gpu2exe |
 |---|---|
@@ -29,6 +28,9 @@
 | | An optimizer on the GPU, and a background process for Windows |
 
 **Status: experimental.** It is a proof of concept. Do not use it for production builds.
+
+**Help wanted: please send pull requests, as many as you like.** Small ones count too, and you do not need to know
+compilers or CUDA. See [Contributing](#contributing).
 
 ## C
 
@@ -53,58 +55,58 @@ python tests\win64\test_optimizer.py
 
 ### Speed
 
-Time from C source files to a finished `.exe`, linking included, on an RTX 3060 Ti and a 6-core
-Ryzen 5 5500:
+These are median times on one RTX 3060 Ti and Ryzen 5 5500. The first table measures a fresh compiler
+process from C source to a finished Windows executable, including linking.
 
 | Project | Files | Lines | gpu2exe | Microsoft `cl /Od` | Microsoft `cl /O2` | TinyCC |
 |---|---:|---:|---:|---:|---:|---:|
-| Hello world | 1 | 2 | 0.51 s | 0.13 s | 0.13 s | **0.01 s** |
-| Lua 5.4.7 | 33 | 23,940 | 0.87 s | 0.59 s | 1.57 s | **0.19 s** |
-| mbedTLS 2.28.9 | 97 | 100,220 | **1.11 s** | 1.24 s | 2.96 s | does not build |
-| SQLite 3.47.2 | 2 | 293,855 | 0.85 s | 0.85 s | 11.89 s | does not build |
+| Hello world | 1 | 2 | 0.51 s | 0.14 s | 0.14 s | **0.02 s** |
+| Lua 5.4.7 | 33 | 23,940 | 0.86 s | 0.67 s | 1.75 s | **0.21 s** |
+| mbedTLS 2.28.9 | 97 | 100,220 | **1.19 s** | 3.27 s | 4.40 s | build failed |
+| SQLite 3.47.2 | 2 | 293,855 | **0.82 s** | 1.04 s | 13.97 s | build failed |
 
-- **Compiling takes about as long as with `cl /Od`** on the larger projects, and longer on the small ones. Small
-  programs are a bad fit: of the 0.51 s for "Hello world", the GPU compiles for 0.03 s. Most of the rest is starting up.
-- **It is not the fastest C compiler.** TinyCC, on one CPU core, compiles SQLite's main file in 0.11 s;
-  gpu2exe needs 0.72 s. (TinyCC could not build two of the projects because it lacks some Windows headers.)
+TinyCC built Hello world and Lua fastest. It ran into missing Windows declarations in the other two
+projects. Compiling just `sqlite3.c` to an object file took TinyCC **0.12 s** and gpu2exe **0.71 s**.
+Startup matters most for small programs. The GPU spent just 0.03 s compiling Hello world.
 
-**Staying ready in the background.** `gpu2exe --server-start` keeps CUDA started for the commands that follow:
+**Repeated builds.** Run `gpu2exe --server-start` to keep CUDA ready between commands.
 
 | Project | Normal | Background, nothing changed | Background, one file changed |
 |---|---:|---:|---:|
-| Hello world | 0.51 s | 0.09 s | 0.11 s |
-| Lua | 0.87 s | 0.33 s | 0.36 s |
-| mbedTLS | 1.11 s | 0.40 s | 0.51 s |
-| SQLite | 0.85 s | 0.39 s | 0.45 s |
+| Hello world | 0.51 s | 0.10 s | 0.12 s |
+| Lua | 0.86 s | 0.31 s | 0.34 s |
+| mbedTLS | 1.19 s | 0.41 s | 0.51 s |
+| SQLite | 0.82 s | 0.36 s | 0.49 s |
 
-When **every** file has changed, nothing can be skipped and both compilers have to build everything again:
+When **every C source file changed**, both compilers rebuilt the whole project. gpu2exe kept CUDA and
+cached headers in memory. Microsoft's compiler started a fresh process for each build.
 
 | Project | gpu2exe, background | Microsoft `cl /Od` |
 |---|---:|---:|
-| Lua | **0.39 s** | 0.62 s |
-| mbedTLS | **0.67 s** | 1.34 s |
-| SQLite | **0.47 s** | 0.86 s |
+| Hello world | **0.13 s** | 0.14 s |
+| Lua | **0.41 s** | 1.01 s |
+| mbedTLS | **0.88 s** | 3.44 s |
+| SQLite | **0.45 s** | 1.10 s |
 
-The background process uses about 4.5 GB of graphics memory, and up to 7 GB after several large projects. It stops with `--server-stop`, or after 15 minutes without
-a compile.
+The background process stops after 15 minutes without a compile or when you run `gpu2exe --server-stop`.
 
-**How fast the resulting programs run:**
+**Running the compiled programs**
 
 | Program | gpu2exe | `cl /Od` | `cl /O2` | TinyCC |
 |---|---:|---:|---:|---:|
-| Lua | 0.34 s | 0.36 s | **0.20 s** | 0.53 s |
-| mbedTLS | 0.25 s | 0.38 s | **0.12 s** | - |
-| SQLite | 0.40 s | 0.40 s | **0.23 s** | - |
+| Lua | 0.28 s | 0.37 s | **0.21 s** | 0.53 s |
+| mbedTLS | 0.20 s | 0.38 s | **0.12 s** | - |
+| SQLite | 0.37 s | 0.54 s | **0.27 s** | - |
 
-gpu2exe has an optimizer that runs on the GPU. Its programs are as fast as with `cl /Od` or faster, but still take 1.7 to
-2.1 times as long as with `cl /O2`.
-
-How this was measured: [docs/benchmarks.md](docs/benchmarks.md).
+All builds of each workload produced the same output and exit status. The programs built by gpu2exe
+ran faster than the `cl /Od` builds and took about 1.3 to 1.7 times as long as the `cl /O2` builds.
+See [benchmark details](docs/benchmarks.md) for the workloads, timing ranges and commands.
 
 ### Known limits
 
 - C99, C11 and common GNU extensions only.
-- The optimizer always runs and is much simpler than that of `cl /O2`. Options such as `-O0` and `-O2` change nothing.
+- The optimizer always runs and is much simpler than that of `cl /O2`. Options such as `-O0` and `-O2` change nothing,
+  and `noinline` is ignored.
 - It does not reject all invalid C. Test your code with another compiler too.
 - Not supported: SSE/AVX intrinsics, computed `goto`, 128-bit division, weak symbols, `u""` and `U""`
   strings, importing variables with `__declspec(dllimport)`, `#pragma comment(lib, ...)`.
@@ -119,46 +121,44 @@ How this was measured: [docs/benchmarks.md](docs/benchmarks.md).
 |---|---|
 | Stay ready in the background | done |
 | Faster and more correct preprocessor | done |
-| An optimizer on the GPU | done, first version |
-| Faster programs, and errors for more invalid C | next |
+| An optimizer on the GPU | done |
+| Small functions placed directly at their calls | done |
+| Even faster programs, and errors for more invalid C | next |
 
 Details: [docs/c-progress.md](docs/c-progress.md). To work on the compiler yourself: [docs/development.md](docs/development.md).
 
 ## C++ (preview)
 
-A `.cpp` file becomes C on the GPU, and gpu2exe turns that C into machine code, also on the GPU. The CPU reads the
-file, starts each step, puts the pieces of C in order and links the program.
+There are two C++ front ends. Both translate C++ to C on the GPU, then gpu2exe compiles the C on the GPU.
+The CPU coordinates the work and links the executable.
 
-**Works in small programs:** classes, constructors and destructors, overloads, operators, virtual functions,
-templates, `auto`, range-based `for`, `new` and `delete`.
+- **Default prototype** (`cpp2exe.ps1`) handles small programs with classes, virtual functions, templates,
+  `auto`, range-based `for`, `new` and `delete`. It cannot use the C++ standard library.
+- **Experimental front end** (`front.cu`) handles more of the language, including lambdas and selected
+  standard library examples. Microsoft's `cl` preprocesses the headers on the CPU with exceptions disabled.
+  [Build and test it separately](cxx/README.md#try-the-vector-example).
 
-**Does not work yet:** `<vector>`, `<iostream>` and the rest of the C++ standard library, namespaces, lambdas,
-exceptions, and most larger programs.
+Neither front end supports exceptions or `<iostream>`. The examples cover individual features. Larger programs
+can still fail to compile or give incorrect results.
 
 ### Roadmap
 
-**The goal is complete C++, compiled on the GPU:** ordinary programs that use Microsoft's real `<vector>` and
-`<iostream>`, not only small examples.
-
-The preview was built to find out if this is possible. A new front end, made for the whole language, is being built
-now in `cxx/front`:
+The goal is to compile complete C++ programs on the GPU. Here is where the
+[experimental front end](cxx/front) stands.
 
 | Step | State |
 |---|---|
-| Read every declaration of Microsoft's `<vector>` in parallel on the GPU | done, 11,568 declarations |
-| Namespaces, templates and constants | done for types and constants: 10,220 questions about `<type_traits>` get the same answers as from Microsoft's compiler |
-| Choosing functions, constructors, `constexpr` functions, and writing programs with the new front end | **being worked on now** |
-| Microsoft's `<vector>` | next milestone |
-| Straight to machine code on the GPU, without C in between | after `<vector>` |
-| Exceptions, lambdas, and Microsoft's class layout and function names | planned |
-| Microsoft's `<iostream>` | planned |
-| Larger, existing C++ projects | planned |
-
-This is hard, and the order can change. A step only counts as done when its results match Microsoft's compiler.
+| Namespaces, templates and constants | Both CPU and GPU front ends matched Microsoft's answers to 10,220 `<type_traits>` checks |
+| Overloads, constructors, `constexpr` functions and lambdas | Translated to C and tested in runnable programs |
+| Microsoft's `<vector>` | The [example](cxx/tests/o_vector.cpp) grows and copies vectors, finds primes and builds a nested vector |
+| More of the standard library | Sorting, strings and smart pointer examples passed. The [containers example](cxx/tests/t_containers.cpp) failed to compile on the GPU |
+| Compatibility with Microsoft's compiler | Work continues on class layout, symbol names and handling larger programs reliably |
+| Exceptions, `<iostream>` and direct machine code generation without going through C | Planned |
 
 ### Tests
 
-Each program is also built with Microsoft's compiler, and the output must be identical.
+The default test command checks the prototype against Microsoft's compiler. For valid programs the tests compare
+output and exit status. Both compilers must reject the two invalid programs.
 
 | Program in `cxx/tests` | What it checks | Result |
 |---|---|---|
@@ -175,8 +175,10 @@ Each program is also built with Microsoft's compiler, and the output must be ide
 python cxx\test.py
 ```
 
-These are small programs written for this project. No existing C++ project has been compiled yet.
-How it works, the next steps and speed measurements: [cxx/README.md](cxx/README.md).
+The experimental front end passed **22 of 23 cases on the GPU** and **23 of 23 on the CPU**.
+Both runs used the GPU to compile the generated C. After [building the experimental front end](cxx/README.md#try-the-vector-example),
+run `python cxx\test.py --front front` for the GPU suite. See [test coverage and limits](cxx/README.md#test-coverage)
+for the results by example.
 
 ## What you need
 
@@ -185,6 +187,7 @@ How it works, the next steps and speed measurements: [cxx/README.md](cxx/README.
 - [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads), to build gpu2exe
 - Visual Studio 2022 or its free [Build Tools](https://visualstudio.microsoft.com/downloads/) with
   "Desktop development with C++". gpu2exe uses its linker and C library.
+- Python 3 to run the tests, including the experimental C++ examples.
 
 So far it has only been tested on one computer: Windows 11, RTX 3060 Ti (8 GB), CUDA 12.8, Visual Studio 2022.
 
@@ -196,14 +199,15 @@ cd gpu2exe
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 ```
 
-For the C++ preview, also run:
+For the default C++ prototype, also run
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File cxx\build.ps1
 ```
 
-The first script takes a few minutes and creates `build\gpu2exe.exe`. Keep it inside this folder: it uses the
-headers in `include` and `mingw`.
+The first script takes a few minutes and creates `build\gpu2exe.exe`. Keep it inside this folder so it can find
+the headers in `include` and `mingw`. For the experimental C++ build, follow the
+[vector example](cxx/README.md#try-the-vector-example).
 
 ## Use it
 
@@ -219,6 +223,20 @@ powershell -ExecutionPolicy Bypass -File cxx\cpp2exe.ps1 hello.cpp -o hello.exe 
 ```
 
 `gpu2exe --help` lists all options. The standard C headers and the common Windows headers are included.
+
+## Contributing
+
+**Please join in: I would like to get as many pull requests as possible.** Some places to start:
+
+- **Try gpu2exe on your computer** and [open an issue](https://github.com/sebvannistel/gpu2exe/issues) with the result, also
+  when everything works. It has only been tested on one PC so far.
+- **Send C or C++ code that goes wrong.** Short examples are the easiest to fix.
+- **Add a test program**, or make an error message or this documentation clearer.
+- **Take a step from the [C list](docs/c-progress.md#next) or the [C++ roadmap](#roadmap).**
+
+No NVIDIA graphics card? You can [run the C++ type tests on the CPU](cxx/README.md#type-tests-without-a-gpu).
+
+How to start, and what a pull request needs: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

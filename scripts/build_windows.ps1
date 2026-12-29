@@ -95,6 +95,7 @@ $units = @(
     @{ name = "frontend"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "arch_d";   flags = $gpu + @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2,--device-function-maxrregcount=64") },
     @{ name = "optimize"; flags = @("-O3", "--ptxas-options=-O3") },
+    @{ name = "inline_calls"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") },
     @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") },
     @{ name = "host_link"; ext = ".cpp"; flags = @("-O2") },

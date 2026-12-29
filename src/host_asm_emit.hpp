@@ -171,7 +171,8 @@ static inline void emit_ir_func_body(
         int32_t d32 = (int32_t)(int64_t)o.imm;
         // Operations made by the optimizer have no text form here: write their machine code.
         if (o.op == IR_LEAVE || o.op == IR_PROLOGUE_SUB_RSP || o.op == IR_MOVUPS_XM || o.op == IR_MOVUPS_MX ||
-            o.op == IR_SHL_I32 || o.op == IR_SHR_I32 || o.op == IR_SAR_I32 || o.op == IR_JMP_TABLE || ((o.aux & MEM_INDEX) && ir_has_address(o.op))) {
+            o.op == IR_SHL_I32 || o.op == IR_SHR_I32 || o.op == IR_SAR_I32 || o.op == IR_ROR_I32 || o.op == IR_ROR_I64 ||
+            o.op == IR_JMP_TABLE || ((o.aux & MEM_INDEX) && ir_has_address(o.op))) {
             uint8_t code[128];
             X64Asm one{code, 0, sizeof(code), nullptr, 0, 0, false};
             emit_one_ir_op(o, meta, one);

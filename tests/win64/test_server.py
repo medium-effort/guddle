@@ -34,7 +34,9 @@ def exit_code(d, exe):
 def main():
     results = []
     check = lambda name, ok, detail="": results.append((name, bool(ok), str(detail)[:400]))
-    temp = pathlib.Path(tempfile.gettempdir())
+    # An own folder for temporary files: other compiles on this PC must not count as leftovers.
+    temp = pathlib.Path(tempfile.mkdtemp(prefix="gpu2exe test "))
+    os.environ["TEMP"] = os.environ["TMP"] = tempfile.tempdir = str(temp)
     run(ROOT, "--server-stop")
     before = set(temp.glob("gpu2exe_*"))
     with tempfile.TemporaryDirectory(prefix="gpu2exe server ") as t:
@@ -144,6 +146,7 @@ def main():
         check("is not used after stopping", rc == 0 and not used_background(out), out)
         check("stopping twice is fine", run(d, "--server-stop")[0] == 0)
     check("temporary files are removed", not set(temp.glob("gpu2exe_*")) - before, set(temp.glob("gpu2exe_*")) - before)
+    shutil.rmtree(temp, ignore_errors=True)
 
     failed = 0
     for name, ok, detail in results:

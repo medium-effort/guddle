@@ -50,6 +50,7 @@ enum IrOpcode : uint8_t {
     IR_SHL_CL32, IR_SHR_CL32, IR_SAR_CL32,
     IR_SHL_I64,  IR_SHR_I64,  IR_SAR_I64,
     IR_SHL_I32,  IR_SHR_I32,  IR_SAR_I32,
+    IR_ROR_I32,  IR_ROR_I64,
     IR_SETCC,
     IR_JMP,          // target_ir_idx in imm
     IR_JCC,          // r1 = cc, target_ir_idx in imm
@@ -343,6 +344,10 @@ __host__ __device__ inline void patch_target(const IrOp& o, X64Asm& a, uint32_t 
     else a.patch_branch(at + (o.op == IR_JMP ? 1u : 2u), target);
 }
 
+// Variables of different blocks get their own places in the stack frame up to this size, so that each of them can
+// move to a register. Above it, blocks share the space.
+constexpr int32_t ROOMY_FRAME = 3072;
+
 constexpr int NUM_CALLEE_GPR = 7, MAX_CALLEE_XMM = 10; // XMM6-XMM15
 __host__ __device__ __forceinline__ constexpr uint8_t callee_gpr(int r) {
     return r == 0 ? RBX : r <= 4 ? (uint8_t)(R12 + r - 1) : r == 5 ? RSI : RDI;
@@ -475,6 +480,8 @@ __host__ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrF
             case IR_SHL_I32:  a.shl_i32(o.r1, o.r2); break;
             case IR_SHR_I32:  a.shr_i32(o.r1, o.r2); break;
             case IR_SAR_I32:  a.sar_i32(o.r1, o.r2); break;
+            case IR_ROR_I32:  a.shift_i32(1, o.r1, o.r2); break;
+            case IR_ROR_I64:  a.shift_i64(1, o.r1, o.r2); break;
             case IR_SETCC:    a.setcc(o.r1, o.r2); break;
             case IR_JMP:      a.jmp_rel32(0); break;
             case IR_JCC:      a.jcc_rel32(o.r1, 0); break;

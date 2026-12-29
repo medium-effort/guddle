@@ -544,7 +544,8 @@ struct FuncCompilerT {
             num_ltypedefs = sc->ltypedef_base[scope_depth];
             if (reclaim_frame && scope_depth >= 1u &&
                 num_labels == sc->scope_label_base[scope_depth] &&
-                frame_used > sc->scope_frame_base[scope_depth]) {
+                frame_used > sc->scope_frame_base[scope_depth] &&
+                (frame_used > ROOMY_FRAME || frame_used - sc->scope_frame_base[scope_depth] > 256)) {
                 frame_used = sc->scope_frame_base[scope_depth];
             }
         }
@@ -8684,8 +8685,8 @@ struct FuncCompilerT {
         va_gp_start           = pd.va_gp_start;
         va_fp_start           = pd.va_fp_start;
         va_overflow_off       = pd.va_overflow_off;
-        frame_used            = pd.skel_frame_used;
-        max_frame_used        = pd.skel_frame_used;
+        frame_used            = pd.skel_frame_used + 16; // a gap: k_par_stitch moves what is below it
+        max_frame_used        = frame_used;
         num_locals            = pd.snap_num_locals;
         num_ltypedefs         = pd.snap_num_ltypedefs;
         scope_depth           = pd.snap_scope_depth;
@@ -8734,7 +8735,7 @@ struct FuncCompilerT {
         for (uint32_t i = 0; i < scope_depth; i++) {
             sc->scope_base[i]       = pd.snap_scope_base[i];
             sc->ltypedef_base[i]    = pd.snap_ltypedef_base[i];
-            sc->scope_frame_base[i] = pd.skel_frame_used;
+            sc->scope_frame_base[i] = pd.skel_frame_used + 16;
             sc->scope_label_base[i] = 0u;
         }
         const_local_bloom = 0ULL;

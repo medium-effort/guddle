@@ -11,6 +11,7 @@ OUT = HERE.parent / "build" / "cxx"
 
 
 def traits():
+    OUT.mkdir(parents=True, exist_ok=True)
     src, pre, bad = OUT / "traits.cpp", OUT / "traits.i", OUT / "x_flipped.i"
     if not bad.exists() or bad.stat().st_mtime < (HERE / "gen_traits.py").stat().st_mtime:
         subprocess.run([sys.executable, str(HERE / "gen_traits.py"), str(src)], check=True, cwd=HERE)
