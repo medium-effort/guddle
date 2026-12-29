@@ -343,6 +343,10 @@ __host__ __device__ inline void patch_target(const IrOp& o, X64Asm& a, uint32_t 
     else a.patch_branch(at + (o.op == IR_JMP ? 1u : 2u), target);
 }
 
+// Variables of different blocks get their own places in the stack frame up to this size, so that each of them can
+// move to a register. Above it, blocks share the space.
+constexpr int32_t ROOMY_FRAME = 3072;
+
 constexpr int NUM_CALLEE_GPR = 7, MAX_CALLEE_XMM = 10; // XMM6-XMM15
 __host__ __device__ __forceinline__ constexpr uint8_t callee_gpr(int r) {
     return r == 0 ? RBX : r <= 4 ? (uint8_t)(R12 + r - 1) : r == 5 ? RSI : RDI;

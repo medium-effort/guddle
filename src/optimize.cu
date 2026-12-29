@@ -191,12 +191,20 @@ __device__ __forceinline__ uint32_t live_before(const IrOp& o, uint32_t out) {
 
 constexpr uint32_t HT_CAP = 512u, HT_MAX = 440u;
 constexpr uint8_t PRIVATE = 252;
+
+// The registers that a call destroys, as 13 bits: RAX, RCX, RDX, R8-R11, XMM0-5
+__device__ __forceinline__ uint32_t occupied(uint32_t live) { return (live & 7u) | ((live >> 5) & 0x78u) | ((live >> 6) & 0x1F80u); }
+__device__ __forceinline__ uint8_t free_gpr(uint32_t k) { return (uint8_t)(k < 3u ? k : k + 5u); } // bit number -> register
+
 struct OptShared {
     int32_t  disp[HT_CAP];   // stack slots by rbp offset (0 = free)
     uint32_t use[HT_CAP];    // how often, weighted by loop depth
     int32_t  span[HT_CAP];   // bytes reachable through an address taken here
     uint16_t acc[HT_CAP];    // kinds of access (A_*)
     uint16_t list[HT_CAP];
+    uint32_t lo[HT_CAP], hi[HT_CAP]; // where the value is needed: from operation lo up to, but not including, hi
+    uint16_t place[HT_CAP];  // number in the list
+    uint16_t busy[HT_CAP];   // registers that other code uses in between (occupied())
     uint8_t  reg[HT_CAP];    // chosen register: 0 none, 1-16 general, 17-32 XMM, 255 never read,
                              // PRIVATE: stays in memory, but nothing else can reach it
     uint32_t count, overflow, listed, bad;
@@ -281,11 +289,12 @@ struct Known {
 struct Optimizer {
     IrOp*      ops;
     uint32_t*  live;
-    uint4*     blocks;   // room for n + 1 blocks: first operation, block jumped to, needed before and after it
+    uint4*     blocks;   // room for 2 * (n + 1) blocks: first operation, block jumped to, needed before and after it
     uint32_t   n, lane;
     uint32_t   cs, ce;   // this lane's operations
     bool       late;     // local variables have their registers
     bool       sorted;   // the table of stack slots is valid
+    uint32_t   block_first, block_last; // this lane's blocks, after find_live
     OptShared& ws;
 
     __device__ __forceinline__ void put(uint32_t i, const IrOp& o) {
@@ -336,6 +345,7 @@ struct Optimizer {
             blocks[b].w = NEW;
         }
         __syncwarp();
+        block_first = first; block_last = last;
         volatile uint4* const shared = blocks;
         bool done = false;
         for (int round = 0; round < 250 && !done; round++) {
@@ -359,6 +369,105 @@ struct Optimizer {
         if (!done) for (uint32_t i = lane; i < n; i += 32u) live[i] = ALL_LIVE;
         __syncwarp();
         return done;
+    }
+
+    __device__ static bool holds_cc(uint8_t cc, uint64_t a, uint64_t b, bool wide) { // cmp a, b
+        if (!wide) { a = (uint64_t)(int64_t)(int32_t)a; b = (uint64_t)(int64_t)(int32_t)b; }
+        const uint64_t ua = wide ? a : (uint32_t)a, ub = wide ? b : (uint32_t)b;
+        bool r;
+        switch (cc & 14u) {
+            case CC_B: r = ua < ub; break;
+            case CC_E: r = a == b; break;
+            case CC_BE: r = ua <= ub; break;
+            case CC_L: r = (int64_t)a < (int64_t)b; break;
+            default: r = (int64_t)a <= (int64_t)b; break; // CC_LE
+        }
+        return r != ((cc & 1u) != 0u);
+    }
+    __device__ __forceinline__ static bool known_cc(uint8_t cc) { return cc >= CC_B && (cc <= CC_A || cc >= CC_L); }
+    __device__ __forceinline__ static bool is_set(const IrOp& o) { return o.op == IR_MOV_RI64 || o.op == IR_MOV_RI32; }
+
+    // If operation t compares register r, which is c, for a conditional jump: where does it go?
+    __device__ bool decided(uint32_t t, uint8_t r, int64_t c, uint32_t& to) const {
+        const IrOp q = ops[t];
+        const bool test = (q.op == IR_TEST_RR64 || q.op == IR_TEST_RR32) && q.r1 == r && q.r2 == r;
+        if (!test && !((q.op == IR_CMP_RI64 || q.op == IR_CMP_RI32) && q.r1 == r)) return false;
+        uint32_t j = t + 1u;
+        while (j < n && ops[j].op == IR_NOP) j++;
+        if (j >= n || ops[j].op != IR_JCC || !known_cc(ops[j].r1) || (live[j] & FLAGS)) return false;
+        const bool wide = q.op == IR_TEST_RR64 || q.op == IR_CMP_RI64;
+        to = holds_cc(ops[j].r1, (uint64_t)c, test ? 0u : q.imm, wide) ? (uint32_t)ops[j].imm : j + 1u;
+        return true;
+    }
+
+    // A jump to a test whose outcome is known on this path goes straight to where the test leads.
+    __device__ __noinline__ void thread_jumps() {
+        for (uint32_t i = lane; i < n; i += 32u) {
+            const IrOp o = ops[i];
+            if (o.op != IR_JMP && o.op != IR_JCC) continue;
+            uint8_t r = NONE;
+            int64_t c = 0;
+            if (o.op == IR_JMP) { // what was set just before the jump
+                uint32_t k = i;
+                while (k > 0u && !is_target(k) && ops[k - 1u].op == IR_NOP) k--;
+                if (k > 0u && !is_target(k) && is_set(ops[k - 1u])) {
+                    const IrOp q = ops[k - 1u];
+                    r = q.r1; c = q.op == IR_MOV_RI32 ? (int64_t)(uint32_t)q.imm : (int64_t)q.imm;
+                }
+            }
+            uint32_t t = (uint32_t)o.imm;
+            for (int hop = 0; hop < 6 && t < n; hop++) {
+                uint32_t k = t;
+                uint8_t set = NONE;
+                int64_t value = 0;
+                while (k < n && ops[k].op == IR_NOP) k++;
+                if (k >= n) break;
+                if (ops[k].op == IR_JMP) {
+                    if ((uint32_t)ops[k].imm == t || k == i) break;
+                    t = (uint32_t)ops[k].imm;
+                    continue;
+                }
+                if (is_set(ops[k]) && is_tracked(ops[k].r1)) {
+                    set = ops[k].r1; value = ops[k].op == IR_MOV_RI32 ? (int64_t)(uint32_t)ops[k].imm : (int64_t)ops[k].imm;
+                    do k++; while (k < n && ops[k].op == IR_NOP);
+                    if (k < n && ops[k].op == IR_JMP) { k = (uint32_t)ops[k].imm; while (k < n && ops[k].op == IR_NOP) k++; }
+                    if (k >= n) break;
+                }
+                uint32_t to;
+                if (!(set != NONE ? decided(k, set, value, to) : r != NONE && decided(k, r, c, to))) break;
+                if (to >= n) break;
+                const uint32_t need = live_at(to);
+                if (need & FLAGS) break;
+                if (set != NONE) {
+                    if (need & (live_lo(bit(set)) | live_hi(bit(set)))) break;
+                    if (set == r) r = NONE; // not set on the new path
+                }
+                t = to;
+            }
+            if (t < n && t != (uint32_t)o.imm) ops[i].imm = t;
+        }
+        __syncwarp();
+    }
+
+    // Marks jump targets again and removes code that nothing leads to.
+    __device__ __noinline__ void drop_unreachable() {
+        for (uint32_t i = lane; i < n; i += 32u) ops[i].flags &= SEGMENT;
+        __syncwarp();
+        mark_targets();
+        bool reached = true;
+        for (uint32_t i = cs; i < ce; i++) {
+            const uint8_t op = ops[i].op;
+            if (is_target(i)) reached = true;
+            if (!reached) { erase(i); continue; }
+            if (op != IR_NOP && !goes_on(op)) reached = false;
+        }
+        __syncwarp();
+    }
+
+    __device__ void tidy(IrFuncMeta& fm) {
+        thread_jumps();
+        drop_unreachable();
+        compact(fm);
     }
 
     // Closes the gaps that removed operations left behind.
@@ -1021,6 +1130,11 @@ struct Optimizer {
                     break;
                 case IR_AND_RI64: case IR_AND_RI32: {
                     const int64_t m = (int64_t)o.imm;
+                    if (flags_free && (op == IR_AND_RI32 ? (uint32_t)m == ~0u : m == -1)) { // changes nothing, or clears the upper half
+                        if (op == IR_AND_RI64) { erase(i); return; }
+                        o.op = IR_MOV_RR32; o.r2 = o.r1; o.imm = 0; changed = repeat = true;
+                        break;
+                    }
                     if (is_const(o.r1) && flags_free) {
                         const int64_t v = w.e[o.r1].c & m;
                         if (set_const(o.r1, op == IR_AND_RI32 ? (int64_t)(uint32_t)v : v)) break;
@@ -1034,6 +1148,17 @@ struct Optimizer {
                     next = X_Z32;
                     break;
                 case IR_CMP_RI64: case IR_CMP_RI32: case IR_TEST_RR64: case IR_TEST_RR32: {
+                    if (is_const(o.r1) && (op == IR_CMP_RI64 || op == IR_CMP_RI32 || o.r1 == o.r2)) {
+                        uint32_t j = i + 1u;
+                        while (j < ce && ops[j].op == IR_NOP && !is_target(j)) j++;
+                        if (j < ce && !is_target(j) && ops[j].op == IR_JCC && known_cc(ops[j].r1) && !(live[j] & FLAGS)) {
+                            const bool wide = op == IR_CMP_RI64 || op == IR_TEST_RR64, cmp = op == IR_CMP_RI64 || op == IR_CMP_RI32;
+                            if (holds_cc(ops[j].r1, (uint64_t)w.e[o.r1].c, cmp ? o.imm : 0u, wide)) ops[j].op = IR_JMP;
+                            else erase(j);
+                            erase(i);
+                            return;
+                        }
+                    }
                     // setcc r; test r, r; jne  ->  jcc
                     const uint8_t r = o.r1;
                     if ((op == IR_TEST_RR64 || op == IR_TEST_RR32) ? o.r2 != r : o.imm != 0) break;
@@ -1231,32 +1356,187 @@ struct Optimizer {
         return at < 0;
     }
 
+    // Finds out where the value of each stack slot is needed, 32 slots at a time, and removes stores that nobody
+    // reads. code: which slot an operation uses. Fills in lo and hi.
+    __device__ __noinline__ void slot_lifetimes(uint32_t* code, uint32_t* gen, uint32_t* kill, uint32_t listed) {
+        constexpr uint32_t NO_JUMP = UINT32_MAX;
+        volatile uint4* const shared = blocks;
+        auto end_of = [&](uint32_t b) { return b + 1u < block_last ? blocks[b + 1u].x : ce; };
+        for (uint32_t w = 0; w * 32u < listed; w++) {
+            auto slot_bit = [&](uint32_t k) -> uint32_t {
+                const uint32_t q = (k & CODE_SLOT) - 1u;
+                return (k & CODE_SLOT) && (q >> 5) == w ? 1u << (q & 31u) : 0u;
+            };
+            for (uint32_t b = block_first; b < block_last; b++) {
+                uint32_t g = 0u, s = 0u;
+                for (uint32_t i = end_of(b), start = blocks[b].x; i-- > start;) {
+                    const uint32_t k = code[i], m = slot_bit(k);
+                    if (!m) continue;
+                    if (!(k & CODE_STORE)) g |= m;
+                    else if (k & CODE_WHOLE) { g &= ~m; s |= m; }
+                }
+                gen[b] = g; kill[b] = s;
+                blocks[b].z = g; blocks[b].w = 0u;
+            }
+            __syncwarp();
+            bool more = true;
+            while (more) {
+                uint32_t changed = 0u;
+                for (uint32_t b = block_last; b-- > block_first;) {
+                    const uint32_t target = blocks[b].y;
+                    uint32_t out = goes_on(ops[end_of(b) - 1u].op) && end_of(b) < n ? shared[b + 1u].z : 0u;
+                    if (target != NO_JUMP && blocks[target].x < n) out |= shared[target].z;
+                    blocks[b].w = out;
+                    const uint32_t in = gen[b] | (out & ~kill[b]);
+                    if (in != blocks[b].z) { shared[b].z = in; changed = 1u; }
+                }
+                more = __any_sync(0xFFFFFFFFu, changed != 0u);
+            }
+            for (uint32_t b = block_first; b < block_last; b++) {
+                const uint32_t start = blocks[b].x, end = end_of(b);
+                uint32_t cur = blocks[b].w;
+                auto range = [&](uint32_t set, uint32_t from, uint32_t to) {
+                    for (; set; set &= set - 1u) {
+                        const uint32_t s = ws.list[w * 32u + (uint32_t)__ffs(set) - 1u];
+                        atomicMin(&ws.lo[s], from); atomicMax(&ws.hi[s], to);
+                    }
+                };
+                range(cur, end - 1u, end);
+                range(blocks[b].z, start, start);
+                for (uint32_t i = end; i-- > start;) {
+                    const uint32_t k = code[i], m = slot_bit(k);
+                    if (!m) continue;
+                    if (!(k & CODE_STORE)) { cur |= m; range(m, i, i); continue; }
+                    if (!(cur & m)) { erase(i); code[i] &= ~CODE_SLOT; continue; }
+                    if (k & CODE_WHOLE) cur &= ~m;
+                    range(m, i, i + 1u);
+                }
+            }
+            __syncwarp();
+        }
+    }
+    static constexpr uint32_t CODE_SLOT = 1023u, CODE_STORE = 1u << 10, CODE_WHOLE = 1u << 11, CODE_BUSY = 12u;
+
+    __device__ __forceinline__ uint32_t or_all(uint32_t v) const {
+        for (int off = 16; off; off >>= 1) v |= __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        return v;
+    }
+
+    // Chooses registers, the most used variables first. Two variables can share one if they are never needed at
+    // the same time.
+    __device__ __noinline__ void assign_registers(const uint32_t* code, uint32_t listed, bool uses_strings) {
+        for (uint32_t q = lane; q < listed; q += 32u) {
+            const uint32_t s = ws.list[q];
+            uint32_t busy = 0u;
+            if (ws.reg[s] >= 253 && ws.reg[s] != 255)
+                for (uint32_t i = ws.lo[s]; i < ws.hi[s] && busy != 0x1FFFu; i++) busy |= code[i] >> CODE_BUSY;
+            ws.busy[s] = (uint16_t)busy;
+        }
+        __syncwarp();
+        while (true) {
+            uint32_t best = 0u; // use, then place in the list
+            for (uint32_t q = lane; q < listed; q += 32u) {
+                const uint32_t s = ws.list[q];
+                if (ws.reg[s] != 253 && ws.reg[s] != 254) continue;
+                const uint32_t use = ws.use[s] < 0x3FFFFFu ? ws.use[s] : 0x3FFFFFu, v = (use << 9) | (511u - q);
+                if (v > best) best = v;
+            }
+            for (int off = 16; off; off >>= 1) { const uint32_t v = __shfl_xor_sync(0xFFFFFFFFu, best, off); if (v > best) best = v; }
+            if (!best) break;
+            const uint32_t s = ws.list[511u - (best & 511u)], lo = ws.lo[s], hi = ws.hi[s], use = best >> 9;
+            const bool x = ws.reg[s] == 253;
+            uint32_t taken = 0u; // by variables that already have a register
+            for (uint32_t q = lane; q < listed; q += 32u) {
+                const uint32_t t = ws.list[q];
+                const uint32_t g = ws.reg[t];
+                if (g == 0u || g > 32u || (g > 16u) != x || ws.lo[t] >= hi || lo >= ws.hi[t]) continue;
+                taken |= 1u << ((g - 1u) & 15u);
+            }
+            taken = or_all(taken);
+            if (lane == 0u) {
+                uint8_t g = NONE;
+                bool fresh = false;
+                const uint32_t busy = ws.busy[s];
+                if (x) {
+                    for (uint32_t r = 0; r < 6u && g == NONE; r++) if (!((busy >> (7u + r)) & 1u) && !((taken >> r) & 1u)) g = (uint8_t)r;
+                    for (uint32_t r = 0; r < ws.num_xmm && g == NONE; r++) if (!((taken >> (XMM6 + r)) & 1u)) g = (uint8_t)(XMM6 + r);
+                    if (g == NONE && use > 5u && ws.num_xmm < MAX_CALLEE_XMM) { g = (uint8_t)(XMM6 + ws.num_xmm); fresh = true; }
+                } else {
+                    // The register that the value comes from saves a move.
+                    const IrOp first = ops[lo];
+                    const uint8_t from = (OPS.d[first.op] & D_STORE) ? first.r2 : NONE;
+                    static const uint8_t ORDER[7] = {3, 4, 5, 6, 2, 1, 0}; // R8, R9, R10, R11, RDX, RCX, RAX
+                    for (int k = -1; k < 7 && g == NONE; k++) {
+                        uint32_t r = k < 0 ? 99u : ORDER[k];
+                        if (k < 0) for (uint32_t e = 1; e < 7u; e++) if (free_gpr(e) == from) r = e;
+                        if (r > 6u || ((busy >> r) & 1u) || ((taken >> free_gpr(r)) & 1u)) continue;
+                        g = free_gpr(r);
+                    }
+                    const int max = uses_strings ? NUM_CALLEE_GPR - 2 : NUM_CALLEE_GPR;
+                    for (int used = 1; used >= 0 && g == NONE; used--) {
+                        if (!used && use <= 2u) break;
+                        for (int r = 0; r < max && g == NONE; r++) {
+                            if (((ws.gpr_mask >> r) & 1u) != (uint32_t)used || ((taken >> callee_gpr(r)) & 1u)) continue;
+                            g = callee_gpr(r);
+                            fresh = !used;
+                            ws.gpr_mask |= 1u << r;
+                        }
+                    }
+                }
+                if (g == NONE) ws.reg[s] = PRIVATE;
+                else {
+                    if (x) { if (fresh) ws.num_xmm++; }
+                    else if (bit(g) & ~VOLATILE) {
+                        const uint32_t l = ws.acc[s];
+                        const uint8_t e = (l & A_LS32) ? X_S32 : (l & A_LZ32) ? X_Z32 : (l & A_LS8) ? XF_S8 : (l & A_LZ8) ? XF_Z8 :
+                                          (l & A_LS16) ? XF_S16 : (l & A_LZ16) ? XF_Z16 : (uint8_t)0;
+                        ws.fixed_ext[g] = fresh ? e : (uint8_t)(ws.fixed_ext[g] & e);
+                    }
+                    ws.reg[s] = (uint8_t)(1u + g + (x ? 16u : 0u));
+                    ws.promoted++;
+                }
+            }
+            __syncwarp();
+        }
+    }
+
     __device__ __noinline__ void promote_locals(IrFuncMeta& fm, bool only_sort) {
-        for (uint32_t s = lane; s < HT_CAP; s += 32u) { ws.disp[s] = 0; ws.use[s] = 0; ws.span[s] = 0; ws.acc[s] = 0; ws.reg[s] = 0; }
-        if (lane == 0) { ws.count = ws.overflow = ws.listed = ws.bad = ws.gpr_mask = ws.num_xmm = ws.promoted = 0; }
+        for (uint32_t s = lane; s < HT_CAP; s += 32u) {
+            ws.disp[s] = 0; ws.use[s] = 0; ws.span[s] = 0; ws.acc[s] = 0; ws.reg[s] = 0; ws.lo[s] = UINT32_MAX; ws.hi[s] = 0;
+        }
+        if (lane == 0) {
+            ws.count = ws.overflow = ws.listed = ws.gpr_mask = ws.num_xmm = ws.promoted = 0;
+            for (int r = 0; r < 16; r++) ws.fixed_ext[r] = 0;
+        }
+        sorted = false;
+        find_live();
+        uint32_t* const depth_at = reinterpret_cast<uint32_t*>(blocks + n + 1u); // four more words per operation
+        uint32_t* const code = depth_at + (n + 1u);
+        uint32_t* const gen = code + (n + 1u);
+        uint32_t* const kill = gen + (n + 1u);
 
         // Loop depth: +1 at the start of a loop, -1 after its last jump back
-        for (uint32_t i = lane; i < n; i += 32u) live[i] = 0u;
+        for (uint32_t i = lane; i < n; i += 32u) depth_at[i] = 0u;
         __syncwarp();
         for (uint32_t i = lane; i < n; i += 32u)
-            if (is_jump(ops[i].op) && (uint32_t)ops[i].imm <= i) atomicMax(&live[(uint32_t)ops[i].imm], i + 1u);
+            if (is_jump(ops[i].op) && (uint32_t)ops[i].imm <= i) atomicMax(&depth_at[(uint32_t)ops[i].imm], i + 1u);
         __syncwarp();
         {
             const uint32_t size = (n + 31u) / 32u, a = lane * size < n ? lane * size : n, b = a + size < n ? a + size : n;
             for (uint32_t i = a; i < b; i++) { // low half: end of a loop starting here; replaced by the count below
-                const uint32_t end = live[i] & 0x00FFFFFFu;
-                if (end) { atomicAdd(&live[i], 1u << 24); if (end < n) atomicSub(&live[end], 1u << 24); }
+                const uint32_t end = depth_at[i] & 0x00FFFFFFu;
+                if (end) { atomicAdd(&depth_at[i], 1u << 24); if (end < n) atomicSub(&depth_at[end], 1u << 24); }
             }
             __syncwarp();
             int32_t sum = 0;
-            for (uint32_t i = a; i < b; i++) sum += (int32_t)live[i] >> 24;
+            for (uint32_t i = a; i < b; i++) sum += (int32_t)depth_at[i] >> 24;
             int32_t total = sum;
             for (int off = 1; off < 32; off <<= 1) {
                 const int32_t v = __shfl_up_sync(0xFFFFFFFFu, total, off);
                 if (lane >= (uint32_t)off) total += v;
             }
             int32_t depth = total - sum;
-            for (uint32_t i = a; i < b; i++) { depth += (int32_t)live[i] >> 24; live[i] = (uint32_t)(depth > 0 ? depth : 0); }
+            for (uint32_t i = a; i < b; i++) { depth += (int32_t)depth_at[i] >> 24; depth_at[i] = (uint32_t)(depth > 0 ? depth : 0); }
         }
         __syncwarp();
 
@@ -1272,7 +1552,7 @@ struct Optimizer {
             if (span) { atomicMax(&ws.span[s], span); continue; }
             uint32_t* word = (uint32_t*)&ws.acc[s & ~1];
             atomicOr(word, access_kind(o.op) << ((s & 1) * 16));
-            const uint32_t depth = live[i] < 4u ? live[i] : 4u;
+            const uint32_t depth = depth_at[i] < 4u ? depth_at[i] : 4u;
             atomicAdd(&ws.use[s], 1u << (3u * depth));
         }
         const bool uses_strings = __any_sync(0xFFFFFFFFu, strings != 0u);
@@ -1284,6 +1564,7 @@ struct Optimizer {
         const uint32_t listed = ws.listed;
         for (uint32_t q = lane; q < listed; q += 32u) {
             const uint32_t s = ws.list[q];
+            ws.place[s] = (uint16_t)q;
             if (!ws.acc[s]) continue;
             const int32_t a = ws.disp[s], b = a + access_size(ws.acc[s]);
             bool clash = ws.span[s] != 0;
@@ -1311,38 +1592,6 @@ struct Optimizer {
         }
         __syncwarp();
 
-        if (lane == 0) {
-            for (int r = 0; r < 16; r++) ws.fixed_ext[r] = 0;
-            for (int xmm = 0; xmm < 2 && !only_sort; xmm++) {
-                const int max = xmm ? MAX_CALLEE_XMM : uses_strings ? NUM_CALLEE_GPR - 2 : NUM_CALLEE_GPR;
-                for (int r = 0; r < max; r++) {
-                    uint32_t best = xmm ? 5u : 2u; // saving and restoring the register must pay off
-                    int32_t at = -1;
-                    for (uint32_t q = 0; q < listed; q++) {
-                        const uint32_t s = ws.list[q];
-                        if (ws.reg[s] != (xmm ? 253 : 254)) continue;
-                        if (ws.use[s] > best || (at >= 0 && ws.use[s] == best && ws.disp[s] > ws.disp[at])) { best = ws.use[s]; at = (int32_t)s; }
-                    }
-                    if (at < 0) break;
-                    if (xmm) { ws.reg[at] = (uint8_t)(17 + XMM6 + r); ws.num_xmm++; }
-                    else {
-                        const uint8_t g = callee_gpr(r);
-                        ws.reg[at] = (uint8_t)(1 + g);
-                        ws.gpr_mask |= 1u << r;
-                        const uint32_t l = ws.acc[at];
-                        ws.fixed_ext[g] = (l & A_LS32) ? X_S32 : (l & A_LZ32) ? X_Z32 : (l & A_LS8) ? XF_S8 : (l & A_LZ8) ? XF_Z8 :
-                                          (l & A_LS16) ? XF_S16 : (l & A_LZ16) ? XF_Z16 : (uint8_t)0;
-                    }
-                    ws.promoted++;
-                }
-            }
-            for (uint32_t q = 0; q < listed; q++) {
-                uint8_t& r = ws.reg[ws.list[q]];
-                if (r == 253 || r == 254 || (r == 255 && (ws.overflow || only_sort))) r = PRIVATE;
-            }
-        }
-        __syncwarp();
-
         if (ws.overflow) { // too many slots for the table: look for overlaps in the code itself
             for (uint32_t i = lane; i < n; i += 32u) {
                 const IrOp o = ops[i];
@@ -1360,33 +1609,70 @@ struct Optimizer {
             __syncwarp();
         }
 
-        sorted = true;
-        if (only_sort) return;
         for (uint32_t i = lane; i < n; i += 32u) {
             const IrOp o = ops[i];
+            uint32_t k = 0u;
+            if (o.op != IR_NOP) {
+                const uint32_t wr = op_rw(o).wr;
+                k = occupied(live[i] | live_lo(wr & VOLATILE)) << CODE_BUSY;
+                int32_t at, span;
+                if (stack_access(o, at, span) && !span) {
+                    const int s = slot_of(at, false);
+                    if (s >= 0 && ws.reg[s]) {
+                        const uint32_t kind = access_kind(o.op);
+                        k |= ws.place[s] + 1u;
+                        if (OPS.d[o.op] & D_STORE) k |= CODE_STORE | (access_size(kind) >= access_size(ws.acc[s]) ? CODE_WHOLE : 0u);
+                    }
+                }
+            } else k = occupied(live[i]) << CODE_BUSY;
+            code[i] = k;
+        }
+        __syncwarp();
+        slot_lifetimes(code, gen, kill, listed);
+        if (!only_sort) assign_registers(code, listed, uses_strings);
+        for (uint32_t q = lane; q < listed; q += 32u) if (ws.reg[ws.list[q]] >= 253) ws.reg[ws.list[q]] = PRIVATE;
+        __syncwarp();
+        sorted = true;
+        if (only_sort) return;
+
+        uint32_t keep = 0u;
+        int32_t lowest = 0;
+        for (uint32_t i = lane; i < n; i += 32u) {
+            const IrOp o = ops[i];
+            if (o.op == IR_NOP) continue;
             int32_t at, span;
-            if (o.op == IR_NOP || !stack_access(o, at, span) || span) continue;
-            const int s = slot_of(at, false);
-            if (s < 0 || !ws.reg[s] || ws.reg[s] == PRIVATE) continue;
-            const uint8_t code = ws.reg[s];
+            if (!stack_access(o, at, span)) {
+                if (((op_rw(o).rd | op_rw(o).wr) & bit(RBP)) && !(OPS.d[o.op] & D_MEM) && o.op != IR_PUSH && o.op != IR_LEAVE &&
+                    !(o.op == IR_MOV_RR64 && o.r1 == RBP)) keep = 1u;
+                continue;
+            }
+            const int s = span ? -1 : slot_of(at, false);
+            if (s < 0 || !ws.reg[s] || ws.reg[s] == PRIVATE) {
+                if (o.aux & MEM_INDEX) keep = 1u;
+                if (at < lowest) lowest = at;
+                continue;
+            }
+            const uint8_t code_ = ws.reg[s];
             const bool store = (OPS.d[o.op] & D_STORE) != 0;
-            if (code == 255) { erase(i); continue; }
-            if (code >= 17) {
-                const uint8_t mv = (ws.acc[s] & A_FP64) ? IR_MOVSD_RR : IR_MOVSS_RR, x = (uint8_t)(code - 17);
+            if (code_ >= 17) {
+                const uint8_t mv = (ws.acc[s] & A_FP64) ? IR_MOVSD_RR : IR_MOVSS_RR, x = (uint8_t)(code_ - 17);
                 put(i, store ? IrOp{mv, x, o.r2, o.flags, 0, 0} : IrOp{mv, o.r1, x, o.flags, 0, 0});
                 continue;
             }
-            const uint8_t g = (uint8_t)(code - 1);
+            const uint8_t g = (uint8_t)(code_ - 1);
             if (!store) { put(i, {IR_MOV_RR64, o.r1, g, o.flags, 0, 0}); continue; }
             const uint32_t l = ws.acc[s];
             const uint8_t mv = (l & A_LS32) ? IR_MOVSXD_RR : (l & A_LZ32) ? IR_MOV_RR32 : (l & A_LS8) ? IR_MOVSX_RR8 :
                                (l & A_LZ8) ? IR_MOVZX_RR8 : (l & A_LS16) ? IR_MOVSX_RR16 : (l & A_LZ16) ? IR_MOVZX_RR16 : IR_MOV_RR64;
             put(i, {mv, g, o.r2, o.flags, 0, 0});
         }
-        if (lane == 0 && ws.promoted) {
+        const bool same_frame = __any_sync(0xFFFFFFFFu, keep != 0u);
+        for (int off = 16; off; off >>= 1) { const int32_t v = __shfl_xor_sync(0xFFFFFFFFu, lowest, off); if (v < lowest) lowest = v; }
+        if (lane == 0) {
             for (uint32_t i = 0; i < 8u && i < n; i++) {
                 if (ops[i].op != IR_PROLOGUE_SUB_RSP) continue;
-                const uint32_t frame = (uint32_t)ops[i].imm;
+                uint32_t frame = (uint32_t)ops[i].imm;
+                if (!same_frame && (uint32_t)-lowest < frame) frame = ((uint32_t)-lowest + 15u) & ~15u;
                 fm.callee_save_base = -(int32_t)(frame + 8u);
                 fm.used_callee_mask = (uint8_t)ws.gpr_mask;
                 fm.used_xmm = (uint8_t)ws.num_xmm;
@@ -1518,7 +1804,7 @@ __device__ __noinline__ void optimize_function(const FuncJob& fj, const TuEnv* e
     }
     __syncwarp();
 
-    Optimizer z{ops, scratch, blocks, n, lane, 0u, 0u, false, false, ws};
+    Optimizer z{ops, scratch, blocks, n, lane, 0u, 0u, false, false, 0u, 0u, ws};
     z.mark_targets();
     z.split_work();
     auto round = [&]() {
@@ -1529,9 +1815,9 @@ __device__ __noinline__ void optimize_function(const FuncJob& fj, const TuEnv* e
     };
     if (passes & 64u) z.make_tables();
     if (passes & 1u) { z.find_live(); z.stack_to_registers(); }
-    if (passes & 6u) { round(); z.compact(fm); }
+    if (passes & 6u) { round(); z.tidy(fm); }
     if ((passes & 2u) && !any_setjmp) z.promote_locals(fm, true);
-    if (passes & 6u) { round(); z.find_live(); z.remove_dead(); z.compact(fm); }
+    if (passes & 6u) { round(); z.find_live(); z.remove_dead(); z.tidy(fm); }
     if ((passes & 8u) && !any_setjmp) {
         z.promote_locals(fm, false);
         z.late = ws.promoted != 0u;
@@ -1541,7 +1827,7 @@ __device__ __noinline__ void optimize_function(const FuncJob& fj, const TuEnv* e
         __syncwarp();
         z.late = true;
     }
-    if (passes & 6u) { round(); z.compact(fm); round(); round(); z.find_live(); z.remove_dead(); }
+    if (passes & 6u) { round(); z.tidy(fm); round(); round(); z.find_live(); z.remove_dead(); }
     if (passes & 16u) z.simplify_calls();
     if (passes & 32u) z.simplify_jumps();
 }
@@ -1558,7 +1844,7 @@ __global__ void k_optimize(const FuncJob* __restrict__ jobs, const uint32_t* __r
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
         if (slot >= num_funcs) break;
         const uint32_t j = order ? order[slot] : slot;
-        uint32_t at = lane == 0u ? atomicAdd(blocks_used, meta[j].ir_len + 1u) : 0u;
+        uint32_t at = lane == 0u ? atomicAdd(blocks_used, 2u * (meta[j].ir_len + 1u)) : 0u;
         at = __shfl_sync(0xFFFFFFFFu, at, 0);
         optimize_function(jobs[j], envs, ir + meta[j].ir_off, meta[j], scratch + meta[j].ir_off, blocks + at, ws, lane, passes);
         __syncwarp();
@@ -1567,7 +1853,7 @@ __global__ void k_optimize(const FuncJob* __restrict__ jobs, const uint32_t* __r
 
 __global__ void k_count_ops(const IrFuncMeta* __restrict__ meta, uint32_t num_funcs, uint32_t* __restrict__ total) {
     uint32_t mine = 0u;
-    for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < num_funcs; j += gridDim.x * blockDim.x) mine += meta[j].ir_len + 1u;
+    for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < num_funcs; j += gridDim.x * blockDim.x) mine += 2u * (meta[j].ir_len + 1u);
     if (mine) atomicAdd(total, mine);
 }
 

@@ -3446,6 +3446,8 @@ __global__ void k_par_stitch(
     __shared__ uint32_t s_final_len;
     __shared__ int32_t  s_suffix_delta;
     __shared__ int32_t  s_max_frame;
+    __shared__ int32_t  s_chunk_frame[PAR_MAX_CHUNKS_PER_FUNC]; // how far a chunk's stack slots move down
+    __shared__ uint32_t s_move_slots;
     __shared__ uint32_t s_final_ir_off;
     __shared__ int32_t  s_final_default_pos;
 
@@ -3462,6 +3464,7 @@ __global__ void k_par_stitch(
             bool all_ok = true;
             uint32_t cur_pos = pd.hole_ir_pos;
             int32_t max_fr = pd.skel_frame_used;
+            int32_t frame_sum = 0;
             int32_t def_pos = -1;
             uint32_t disp_ops = 0;
 
@@ -3486,6 +3489,8 @@ __global__ void k_par_stitch(
                 }
                 cur_pos += cr.ir_len;
                 if (cr.frame_used > max_fr) max_fr = cr.frame_used;
+                s_chunk_frame[c] = frame_sum;
+                frame_sum += (cr.frame_used - pd.skel_frame_used + 15) & ~15;
                 if (pd.mode == PAR_SEQ) prev_dead = (cr.ended_dead != 0u);
             }
 
@@ -3505,6 +3510,7 @@ __global__ void k_par_stitch(
                 s_final_len         = s_suffix_base + s_suffix_len;
                 s_suffix_delta      = (int32_t)s_suffix_base - (int32_t)pd.suffix_skel_pos;
                 s_max_frame         = max_fr;
+                s_move_slots        = (frame_sum > 0 && pd.skel_frame_used + frame_sum <= ROOMY_FRAME) ? 1u : 0u;
                 s_final_default_pos = def_pos;
 
                 uint32_t foff = atomicAdd(d_ir_bump, s_final_len);
@@ -3546,6 +3552,33 @@ __global__ void k_par_stitch(
         dst[s_suffix_base + i] = o;
     }
 
+    // All chunks use the same part of the stack frame. If there is room, each gets its own. The text of inline
+    // assembly contains stack addresses, so then they stay.
+    if (s_move_slots) {
+        uint32_t has_asm = 0u;
+        for (uint32_t c = 0; c < pd.num_chunks; c++) {
+            if (s_chunk_drop[c]) continue;
+            const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
+            const IrOp* c_ops = d_ir_arena + cr.ir_off;
+            for (uint32_t i = tid; i < cr.ir_len; i += blockDim.x)
+                if (c_ops[i].op == IR_INLINE_ASM || c_ops[i].op == IR_RAW_BYTES) has_asm = 1u;
+        }
+        const bool move = !__syncthreads_or(has_asm);
+        if (tid == 0) {
+            if (!move) s_move_slots = 0u;
+            else {
+                int32_t last = pd.skel_frame_used;
+                for (uint32_t c = 0; c < pd.num_chunks; c++) {
+                    if (s_chunk_drop[c]) continue;
+                    const int32_t end = d_par_chunks[pd.chunk_base + c].frame_used + s_chunk_frame[c];
+                    if (end > last) last = end;
+                }
+                s_max_frame = last;
+            }
+        }
+        __syncthreads();
+    }
+
     // 3. Copy all K chunk IR arrays with chunk-base branch shifting
     for (uint32_t c = 0; c < pd.num_chunks; c++) {
         if (s_chunk_drop[c]) continue;
@@ -3556,6 +3589,12 @@ __global__ void k_par_stitch(
             IrOp o = c_ops[i];
             if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX) {
                 o.imm += (uint64_t)cbase;
+            }
+            if (s_move_slots && ir_has_address(o.op)) {
+                const bool store = o.op == IR_MOV_MR64 || o.op == IR_MOV_MR32 || o.op == IR_MOV_MR16 || o.op == IR_MOV_MR8 ||
+                                   o.op == IR_MOVSD_MX || o.op == IR_MOVSS_MX || o.op == IR_MOVUPS_MX;
+                if ((store ? o.r1 : o.r2) == RBP && !(o.flags & 0x30u) && (int64_t)o.imm < -(int64_t)pd.skel_frame_used)
+                    o.imm -= (uint64_t)s_chunk_frame[c];
             }
             dst[cbase + i] = o;
         }
