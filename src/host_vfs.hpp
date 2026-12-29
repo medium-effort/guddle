@@ -1738,6 +1738,18 @@ struct HostVfsBuilder {
             "#define _WIN64 1\n"
             "#define __WIN64 1\n"
             "#define __WIN64__ 1\n"
+            // Identify as MinGW GCC 4.6 (4.7 added __atomic builtins, which are not supported), whose headers use GNU C that the GPU parser understands.
+            "#define __MINGW32__ 1\n"
+            "#define __MINGW64__ 1\n"
+            "#define __CRT__NO_INLINE 1\n"
+            "#define _UCRT 1\n"
+            "#define __USE_MINGW_ANSI_STDIO 0\n" // the UCRT printf family is C99 already
+            "#define __declspec(x) __attribute__((x))\n"
+            "#define __cdecl\n"
+            "#define _cdecl\n"
+            "#define __stdcall\n"
+            "#define _stdcall\n"
+            "#define __fastcall\n"
             "#define __ORDER_LITTLE_ENDIAN__ 1234\n"
             "#define __ORDER_BIG_ENDIAN__ 4321\n"
             "#define __BYTE_ORDER__ 1234\n"
@@ -1782,6 +1794,11 @@ struct HostVfsBuilder {
             "#define static_assert _Static_assert\n";
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
+        }
+        if (!is_kernel) {
+            pd += "#define __GNUC__ 4\n"
+                  "#define __GNUC_MINOR__ 6\n"
+                  "#define __GNUC_PATCHLEVEL__ 0\n";
         }
         if (is_kernel) {
             pd += "#define __GNUC__ 13\n"

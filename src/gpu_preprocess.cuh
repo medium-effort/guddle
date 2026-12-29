@@ -7252,6 +7252,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
     };
 
     auto push_file = [&](int32_t fid) {
+        if (inc_sp >= (int)PP_MAX_INC_DEPTH || total_includes >= 8192) st.err_code = -12;
         if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < 8192) {
             int same_cnt = 0;
             for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == fid) same_cnt++;
@@ -8932,6 +8933,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             }
         };
         auto push_file_scalar = [&](int32_t fid, bool warp_checked_hit = false) {
+            if (inc_sp >= (int)PP_MAX_INC_DEPTH || total_includes >= 8192) lst.err_code = -12;
             if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < 8192) {
                 int same_cnt = 0;
                 for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == fid) same_cnt++;
@@ -11648,6 +11650,28 @@ inline void pp_release_cache() {
     g_pp_cache.release_all();
 }
 
+// Macro table size: follows the number of #define lines really present (windows.h alone brings
+// about 33,000), up to the 16-bit index limit. A full table is an error, see pp_check_states.
+inline uint32_t pp_macro_table_size(uint32_t num_defs, bool linux_hdrs) {
+    uint32_t n = linux_hdrs ? 49152u : 16384u;
+    uint32_t want = num_defs + num_defs / 4u + 2048u;
+    if (want > n) n = want;
+    return (n > 65535u) ? 65535u : n;
+}
+
+inline void pp_check_states(const PpTuState* d_states, const uint32_t* d_tu_ccnt, uint32_t num_tus, uint32_t max_chunks) {
+    std::vector<PpTuState> st(num_tus);
+    std::vector<uint32_t> cc(num_tus);
+    CUDA_CHECK(cudaMemcpy(st.data(), d_states, sizeof(PpTuState) * num_tus, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(cc.data(), d_tu_ccnt, sizeof(uint32_t) * num_tus, cudaMemcpyDeviceToHost));
+    for (uint32_t t = 0; t < num_tus; t++) {
+        if (st[t].err_code == -11) compile_fatal_tu(t, "too many macros (limit " + std::to_string(st[t].max_macros) + ")");
+        if (st[t].err_code == -12) compile_fatal_tu(t, "#include nested too deeply, or too many #include lines");
+        if (st[t].err_code != 0)   compile_fatal_tu(t, "preprocessor error " + std::to_string(st[t].err_code));
+        if (cc[t] >= max_chunks)   compile_fatal_tu(t, "source too large after preprocessing");
+    }
+}
+
 inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_hdrs) {
     GpuPpCache& C = g_pp_cache;
     uint32_t want_hash_cap = linux_hdrs ? 8192u : 4096u;
@@ -11891,7 +11915,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 
     // Build Template Snapshot (CLI -D predefs + -include forced headers ONCE!)
     uint32_t once_words = (vfs.num_files + 31) / 32 + 1;
-    uint32_t tmpl_max_macros = linux_hdrs ? 49152u : 16384u;
+    uint32_t tmpl_max_macros = pp_macro_table_size(C.num_vmd_defs, linux_hdrs);
     C.tmpl_hash_cap   = want_hash_cap;
     C.tmpl_once_words = once_words;
 
@@ -12096,9 +12120,9 @@ inline void run_gpu_preprocessor(
     if (tr) cudaEventRecord(et0);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
-    const uint32_t max_macros_per_tu = linux_hdrs ? 49152u : 16384u;
+    const uint32_t max_macros_per_tu = pp_macro_table_size(C.num_vmd_defs, linux_hdrs);
     const uint32_t once_words        = C.tmpl_once_words;
-    const uint32_t max_chunks_per_tu = (num_tus <= 16u) ? 65536u : (linux_hdrs ? 16384u : 8192u);
+    const uint32_t max_chunks_per_tu = (num_tus <= 16u) ? 65536u : ((linux_hdrs || C.num_vmd_defs > 12000u) ? 32768u : 8192u);
     const uint32_t sm_cnt            = (uint32_t)gpu_dev_info().sm_count;
     const uint32_t max_w2            = sm_cnt * 2u;
     const uint32_t max_w16           = sm_cnt * 16u;
@@ -12262,6 +12286,7 @@ inline void run_gpu_preprocessor(
     uint32_t* d_tu_coff_f = C.tu_coff_final.ensure<uint32_t>(num_tus + 1);
     CUDA_CHECK(cudaMemset(d_split_cnt + raw_total, 0, sizeof(uint32_t)));
 
+    pp_check_states(d_states, d_tu_ccnt, num_tus, max_chunks_per_tu);
     k_pp_compact_chunks<<<num_tus, 128>>>(d_raw_chunks, d_tu_ccnt, d_tu_coff, num_tus, max_chunks_per_tu, d_raw_flat);
 
     // Zero-scan O(1) Pass 1.5: expand raw gaps via Pass 0's pre-split VfsSubChunk table! (<0.6ms on Linux 695!)
@@ -12560,7 +12585,7 @@ inline void run_gpu_pp_refresh_pch_states(
     pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
-    const uint32_t max_macros_per_tu = linux_hdrs ? 49152u : 16384u;
+    const uint32_t max_macros_per_tu = pp_macro_table_size(C.num_vmd_defs, linux_hdrs);
     const uint32_t once_words        = C.tmpl_once_words;
     const uint32_t max_chunks_per_tu = 65536u;
     const uint32_t skel_scratch_sz   = 65536u;
@@ -12629,6 +12654,7 @@ inline void run_gpu_pp_refresh_pch_states(
         (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
         (const uint8_t*)C.file_pure_guard.ptr,
         d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, nullptr, nullptr, p1h, once_words, iffb);
+    pp_check_states(d_states, d_tu_ccnt, num_pchs, max_chunks_per_tu);
 
     uint16_t*   dp_hash   = C.pch_hash.ensure<uint16_t>((size_t)num_pchs * hash_cap_per_tu);
     PpMacroVer* dp_macros = C.pch_macros.ensure<PpMacroVer>((size_t)num_pchs * max_macros_per_tu);

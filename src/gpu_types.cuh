@@ -717,7 +717,7 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
     if (padded == 0) padded = align;
     if (single_threaded) {
         uint32_t off = (*size_ptr + align - 1u) & ~(align - 1u);
-        if (off + padded > cap) return 0;
+        if (off + padded > cap) { *size_ptr = cap + 1u; return 0; } // size > cap marks the overflow
         *size_ptr = off + padded;
         return off;
     }
@@ -729,7 +729,7 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
     while (true) {
         uint32_t off = (old + align - 1u) & ~(align - 1u);
         uint32_t nxt = off + padded;
-        if (nxt > cap) return 0;
+        if (nxt > cap) { atomicMax(size_ptr, cap + 1u); return 0; }
         uint32_t prev = atomicCAS(size_ptr, old, nxt);
         if (prev == old) return off;
         old = prev;

@@ -16,17 +16,30 @@
 .PARAMETER Clean
   Rebuild everything.
 
+.PARAMETER Jobs
+  Processor threads the GPU code optimizer may use (default: all but two).
+
+.PARAMETER BuildDir
+  Output folder (default: build).
+
+.PARAMETER Only
+  Rebuild just these units (e.g. main,host_coff) and link with the existing objects of the
+  others. For quick host-side changes; run a normal build before relying on the result.
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 #>
 param(
     [string]$Arch = "",
-    [switch]$Clean
+    [switch]$Clean,
+    [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
+    [string]$BuildDir = "build",
+    [string[]]$Only
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root "src"
-$build = Join-Path $root "build"
+$build = Join-Path $root $BuildDir
 
 # ---- MSVC environment (vcvars64) ----
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
@@ -78,10 +91,12 @@ $common = @("-arch=$Arch", "-std=c++17",
             "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",
             "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
             "-diag-suppress=177,550")
+if ($Jobs -gt 1) { $common += "--split-compile=$Jobs" }
 $units = @(
     @{ name = "frontend"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "arch_d";   flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2") },
-    @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") }
+    @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") },
+    @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") }
 )
 
 # Any header change rebuilds every unit (same granularity as the Makefile).
@@ -90,10 +105,11 @@ $hdrTime = (Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", "
 
 $procs = @()
 foreach ($u in $units) {
-    $cu = Join-Path $src "$($u.name).cu"
+    $cu = Join-Path $src "$($u.name)$(if ($u.ext) { $u.ext } else { ".cu" })"
     $obj = Join-Path $build "$($u.name).obj"
     $log = Join-Path $build "$($u.name).log"
-    if (-not $Clean -and (Test-Path $obj)) {
+    if ($Only) { if ($Only -notcontains $u.name) { continue } }
+    elseif (-not $Clean -and (Test-Path $obj)) {
         $ot = (Get-Item $obj).LastWriteTime
         if ($ot -gt (Get-Item $cu).LastWriteTime -and $ot -gt $hdrTime) { Write-Host "  up to date: $($u.name)"; continue }
     }

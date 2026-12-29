@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <string>
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
     if (_err != cudaSuccess) { \
@@ -13,6 +14,11 @@
         exit(1); \
     } \
 } while (0)
+
+// Stops the compile with an error and removes this run's (possibly empty or partial) output files.
+// A program must never be missing code without the user being told.
+[[noreturn]] void compile_fatal(const std::string& msg);
+[[noreturn]] void compile_fatal_tu(uint32_t tu_in_wave, const std::string& msg); // names the source file
 
 struct GpuDevInfo {
     int    sm_count;

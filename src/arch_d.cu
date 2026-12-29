@@ -4987,6 +4987,43 @@ struct ArchDPool {
 
 static ArchDPool g_arch_d_pool;
 
+// Per-file tables have fixed sizes. When one fills up, the whole stage runs again with the next
+// size; when the largest is full too, the compile stops with an error. 0 = by input size.
+static int g_table_tier = 0;
+static int g_pch_table_tier = 0;
+static constexpr int MAX_TABLE_TIER = 2;
+
+static const char* full_table_name(const TuEnv& e) {
+    if (e.num_syms        >= e.max_syms)        return "symbols";
+    if (e.num_types       >= e.max_types)       return "types";
+    if (e.num_fields      >= e.max_fields)      return "struct fields";
+    if (e.num_params      >= e.max_params)      return "function parameters";
+    if (e.rodata_size     >  e.rodata_cap)      return "bytes of constants";
+    if (e.data_size       >  e.data_cap)        return "bytes of initialized data";
+    if (e.num_data_relocs >= e.max_data_relocs) return "addresses in initialized data";
+    if (e.synth_used      >  e.synth_cap)       return "generated names";
+    if (e.asm_text_used   >  e.asm_text_cap)    return "bytes of inline assembly";
+    if (e.num_custom_secs >  e.max_custom_secs) return "custom sections";
+    if (e.num_cdata_items >  e.max_cdata_items) return "custom section items";
+    return nullptr;
+}
+
+// Returns the first file with a full table, or -1.
+static int find_full_table(const TuEnv* d_envs, const uint32_t* d_fcnt, uint32_t n, uint32_t max_jobs, std::string& what) {
+    std::vector<TuEnv> envs(n);
+    CUDA_CHECK(cudaMemcpy(envs.data(), d_envs, sizeof(TuEnv) * n, cudaMemcpyDeviceToHost));
+    std::vector<uint32_t> fc(n, 0u);
+    if (d_fcnt) CUDA_CHECK(cudaMemcpy(fc.data(), d_fcnt, sizeof(uint32_t) * n, cudaMemcpyDeviceToHost));
+    for (uint32_t t = 0; t < n; t++) {
+        // `static inline` functions stop 4096 entries before the end of the function table
+        const uint32_t jlim = (max_jobs > 4096u) ? (max_jobs - 4096u) : max_jobs;
+        const char* w = full_table_name(envs[t]);
+        if (!w && d_fcnt && fc[t] >= jlim) w = "functions";
+        if (w) { what = w; return (int)t; }
+    }
+    return -1;
+}
+
 void gpu_arch_d_release_pool() {
     g_arch_d_pool.release_all();
 }
@@ -5019,8 +5056,8 @@ void gpu_build_multi_pch(
     // Single-slab VRAM allocation for ALL K PCH TuEnvs (per-PCH token average + compact K>=8 sizing!)
     auto ta0 = std::chrono::high_resolution_clock::now();
     uint32_t avg_pch_toks = out_pch.pch_ts.total_tokens / (K ? K : 1u);
-    bool small_pch = (avg_pch_toks < 60000u);
-    bool wide_pch  = (!small_pch && K >= 8u);
+    bool small_pch = (avg_pch_toks < 60000u) && g_pch_table_tier == 0;
+    bool wide_pch  = (!small_pch && K >= 8u) && g_pch_table_tier < 2;
     const uint32_t P_TYPES  = small_pch ? 8192  : (wide_pch ? 32768 : 49152);
     const uint32_t P_FIELDS = small_pch ? 16384 : (wide_pch ? 65536 : 98304);
     const uint32_t P_PARAMS = small_pch ? 16384 : (wide_pch ? 65536 : 98304);
@@ -5170,6 +5207,15 @@ void gpu_build_multi_pch(
     k_tag_pch_env_offsets<<<K, 256>>>(
         (TuEnv*)out_pch.d_pch_envs, (FuncJob*)out_pch.d_pch_raw_jobs, out_pch.d_pch_fcnt, K, P_JOBS);
 
+    std::string full_what;
+    if (find_full_table((const TuEnv*)out_pch.d_pch_envs, out_pch.d_pch_fcnt, K, P_JOBS, full_what) >= 0) {
+        if (g_pch_table_tier >= MAX_TABLE_TIER) compile_fatal("too many " + full_what + " in the shared headers");
+        g_pch_table_tier++;
+        cudaFree(d_ptus);
+        gpu_release_multi_pch(out_pch);
+        gpu_build_multi_pch(vfs, synth_pch_fids, compile_flags, out_pch, out_ms);
+        return;
+    }
     std::vector<TuEnv> hp_post(K);
     CUDA_CHECK(cudaMemcpy(hp_post.data(), out_pch.d_pch_envs, sizeof(TuEnv) * K, cudaMemcpyDeviceToHost));
     uint32_t max_syms = 0;
@@ -5228,17 +5274,20 @@ void gpu_run_backend_arch_d(
     uint32_t avg_tok = ts.total_tokens / (num_tus ? num_tus : 1);
     bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.total_tokens > 200000);
     bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
-    bool wide_heavy = heavy_tu && (num_tus >= 200);
-    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
+    if (g_table_tier >= 1) heavy_tu = true;
+    if (g_table_tier >= 2) single_giant = true;
+    bool wide_heavy = heavy_tu && (num_tus >= 200) && g_table_tier == 0;
+    const uint32_t big = (g_table_tier >= 2) ? 2u : 1u;
+    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 * big : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
+    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 * big : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
+    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 * big : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
+    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 * big : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
     const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024));
     const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024));
     const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (heavy_tu ? 16384 : 4096);
     const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
     const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024);
-    const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096);
+    const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 * big : 4096);
 
     TypeRec*      d_all_types   = P.types.ensure<TypeRec>((size_t)num_tus * MAX_TYPES_TU);
     FieldRec*     d_all_fields  = P.fields.ensure<FieldRec>((size_t)num_tus * MAX_FIELDS_TU);
@@ -5490,6 +5539,20 @@ void gpu_run_backend_arch_d(
     CUDA_CHECK(cudaEventElapsedTime(&fms, P.ev0, P.ev1));
     prof.gpu_decl_pass_ms = fms;
     prof.total_funcs = total_funcs;
+    auto rerun_with_bigger_tables = [&](const uint32_t* fcnt) -> bool {
+        std::string what;
+        int bad = find_full_table(d_envs, fcnt, num_tus, MAX_JOBS_TU, what);
+        if (bad < 0) return false;
+        if (g_table_tier >= MAX_TABLE_TIER) compile_fatal_tu((uint32_t)bad, "too many " + what + " in one source file");
+        g_table_tier++;
+        if (tr) fprintf(stderr, "[TRACE] table full (%s, file %d): again with table size %d\n", what.c_str(), bad, g_table_tier);
+        out.start_bg_pin = nullptr; // already started
+        gpu_run_backend_arch_d(ts, d_tus, num_tus, prof, out, compile_flags, pch, d_tu_pch_id);
+        return true;
+    };
+    if (h_3a_cnts[0] > max_deferred || h_3a_cnts[1] > max_def_structs || h_3a_cnts[8] > max_def_inits)
+        compile_fatal("too many declarations in one batch; compile fewer files at once");
+    if (rerun_with_bigger_tables(d_fcnt)) return;
     if (tr) {
         uint32_t dt[6] = {};
         CUDA_CHECK(cudaMemcpy(dt, d_bumps + 24, sizeof(uint32_t) * 6, cudaMemcpyDeviceToHost));
@@ -6218,9 +6281,9 @@ void gpu_run_backend_arch_d(
     uint32_t ir_used = 0;
     CUDA_CHECK(cudaMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (ir_used > IR_ARENA_CAP) {
-        fprintf(stderr, "gpucc WARNING: IR_ARENA_CAP overflow (%u > %u)!\n", ir_used, IR_ARENA_CAP);
-        ir_used = IR_ARENA_CAP;
+        compile_fatal("not enough room for the intermediate code; compile fewer files at once");
     }
+    if (rerun_with_bigger_tables(nullptr)) return; // function bodies add symbols and constants too
     uint32_t* d_ir_to_byte  = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
     uint8_t*  d_code_arena  = P.code_arena.ensure<uint8_t>(CODE_ARENA_CAP);
     RelocRec* d_reloc_arena = P.reloc_arena.ensure<RelocRec>(RELOC_ARENA_CAP);
@@ -6247,8 +6310,17 @@ void gpu_run_backend_arch_d(
     {
         uint32_t h_cr[2] = {0, 0};
         CUDA_CHECK(cudaMemcpy(h_cr, d_bumps + 2, sizeof(uint32_t) * 2, cudaMemcpyDeviceToHost));
-        if (h_cr[0] > CODE_ARENA_CAP)  fprintf(stderr, "gpucc WARNING: CODE_ARENA_CAP overflow (%u > %u)!\n", h_cr[0], CODE_ARENA_CAP);
-        if (h_cr[1] > RELOC_ARENA_CAP) fprintf(stderr, "gpucc WARNING: RELOC_ARENA_CAP overflow (%u > %u)!\n", h_cr[1], RELOC_ARENA_CAP);
+        if (h_cr[0] > CODE_ARENA_CAP || h_cr[1] > RELOC_ARENA_CAP)
+            compile_fatal("not enough room for the machine code; compile fewer files at once");
+        if (tr && total_funcs > 0) { // functions the GPU gave up on
+            std::vector<FuncJob> hj(total_funcs);
+            CUDA_CHECK(cudaMemcpy(hj.data(), d_jobs, sizeof(FuncJob) * total_funcs, cudaMemcpyDeviceToHost));
+            uint32_t nf = 0, shown = 0;
+            for (const FuncJob& j : hj) if (j.error_code != 0 && !(j.func_flags & 16u)) nf++;
+            fprintf(stderr, "[TRACE] functions with an error code: %u of %u\n", nf, total_funcs);
+            for (const FuncJob& j : hj) if (j.error_code != 0 && !(j.func_flags & 16u) && shown++ < 5)
+                fprintf(stderr, "[TRACE]   file %u symbol %u: error %d, %u bytes of code\n", j.tu_id, j.sym_id, j.error_code, j.code_len);
+        }
     }
 
     // Fast 8-byte GPU check for Mini-GAS (1) / Full-GAS (2): skips 945KB h_envs_post D2H on non-kernel builds!
@@ -6532,7 +6604,7 @@ void gpu_run_backend_arch_d(
 #if GPU2EXE_WIN64
                 std::vector<uint8_t> coff;
                 std::string cerr;
-                if (!host_coff::elf64_to_coff(data, sz, coff, cerr)) {
+                if (!host_coff::elf_to_coff(data, sz, coff, cerr)) {
                     fprintf(stderr, "gpu2exe: %s\n", cerr.c_str());
                     return false;
                 }

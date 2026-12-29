@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <thread>
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <errno.h>
 #if !defined(_WIN32)
@@ -325,7 +326,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
         std::vector<std::vector<uint8_t>> coff(n);
         for (size_t i = 0; i < n; i++) {
             std::string cerr;
-            if (!host_coff::elf64_to_coff(ptrs[i], sizes[i], coff[i], cerr)) {
+            if (!host_coff::elf_to_coff(ptrs[i], sizes[i], coff[i], cerr)) {
                 fprintf(stderr, "gpu2exe: %s: %s\n", j.sink.rel_names[i].c_str(), cerr.c_str());
                 err = true;
                 return;
@@ -356,7 +357,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
 #if GPU2EXE_WIN64
         std::vector<uint8_t> coff;
         std::string cerr;
-        if (!host_coff::elf64_to_coff(p, sz, coff, cerr)) {
+        if (!host_coff::elf_to_coff(p, sz, coff, cerr)) {
             fprintf(stderr, "gpu2exe: %s: %s\n", j.sink.paths[i].c_str(), cerr.c_str());
             ::close(fd);
             return false;
@@ -411,6 +412,21 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
 // ============================================================
 // Core Compilation Driver (works identically in Cold-Start AND Daemon Mode!)
 // ============================================================
+static std::function<void()> g_remove_outputs;             // set while a compile is running
+static std::function<std::string(uint32_t)> g_tu_name;     // source file of a TU in the current wave
+
+void compile_fatal(const std::string& msg) {
+    fprintf(stderr, "gpu2exe: error: %s\n", msg.c_str());
+    if (g_remove_outputs) g_remove_outputs();
+    fflush(stdout);
+    fflush(stderr);
+    _exit(1);
+}
+
+void compile_fatal_tu(uint32_t tu_in_wave, const std::string& msg) {
+    compile_fatal((g_tu_name ? g_tu_name(tu_in_wave) + ": " : std::string()) + msg);
+}
+
 static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     int out_dir_fd = -1;
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
@@ -786,6 +802,12 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     }
 
     std::thread writer_thr;
+    // A failed compile leaves no object files behind: an empty one would look up to date to a build tool.
+    g_remove_outputs = [&]() {
+        precreator.join_all();
+        if (writer_thr.joinable()) writer_thr.join();
+        for (const std::string& f : all_out_paths) { std::error_code ec; std::filesystem::remove(f, ec); }
+    };
     bool writer_err = false;
     double async_wait_ms = 0.0;
 
@@ -818,6 +840,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
         auto tw_s1 = std::chrono::high_resolution_clock::now();
 
+        g_tu_name = [&, w_start](uint32_t i) { return opt.inputs[wave_order[w_start + i]]; };
         CompileProfile wp{};
         gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
         auto tw_s2 = std::chrono::high_resolution_clock::now();
@@ -895,7 +918,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                 });
             } else {
                 if (!fn(sink, append_ar)) {
-                    precreator.join_all();
+                    g_remove_outputs();
                     join_bg_pin();
                     if (out_dir_fd >= 0) ::close(out_dir_fd);
                     return 1;
@@ -924,7 +947,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                 bool e1 = false;
                 write_all_parallel(job, e1);
                 if (e1) {
-                    precreator.join_all();
+                    g_remove_outputs();
                     join_bg_pin();
                     if (out_dir_fd >= 0) ::close(out_dir_fd);
                     return 1;
@@ -962,6 +985,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     if (out_dir_fd >= 0) ::close(out_dir_fd);
     tot.host_write_ms += async_wait_ms;
     if (writer_err) {
+        g_remove_outputs();
         join_bg_pin();
         return 1;
     }
