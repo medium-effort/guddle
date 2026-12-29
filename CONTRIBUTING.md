@@ -19,7 +19,7 @@ clearer error message, a corrected sentence. You do not need to know compilers o
 - Errors for invalid C that is accepted now, such as `p->(x)`
 - `u""` and `U""` strings, `#pragma comment(lib, ...)`, variables with `__declspec(dllimport)`
 - 128-bit division, computed `goto`, SSE and AVX intrinsics
-- Teach the optimizer to respect `noinline`, move work out of loops or divide by a constant without a division
+- Teach the optimizer to move work out of loops or divide by a constant without a division
 
 More: [known limits](README.md#known-limits) and [next steps for C](docs/c-progress.md#next).
 

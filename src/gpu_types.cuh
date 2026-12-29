@@ -170,7 +170,7 @@ struct SymRec {
     uint8_t  section;       // SymSection (0..4 standard, >=5 custom)
     uint8_t  is_defined;
     uint8_t  is_referenced; // set if referenced in global initializer (keeps static inline alive!)
-    uint8_t  is_weak;       // bit 0: __attribute__((weak)) -> STB_WEAK, bit 1: __declspec(dllexport)
+    uint8_t  is_weak;       // bit 0: __attribute__((weak)) -> STB_WEAK, bit 1: __declspec(dllexport), bit 2: noinline
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
     int64_t  val;           // enum value, or byte offset in section, or stack offset

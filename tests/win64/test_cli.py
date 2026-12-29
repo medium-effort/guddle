@@ -5,6 +5,7 @@
 import concurrent.futures
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,33 @@ MISTAKES = [
     ("label", "int main(void) { goto nope; return 0; }", "goto to a label that does not exist"),
     ("unresolved", "int foo(void);\nint main(void) { return foo(); }", "unresolved external symbol foo"),
 ]
+
+# All ways to say that a function may not be copied to its callers. Functions with and without `static` are read by
+# different parts of the compiler.
+NOINLINE = [
+    "__declspec(noinline) int F(int a) { BODY }",
+    "static __declspec(noinline) int F(int a) { BODY }",
+    "__declspec(noinline) static int F(int a) { BODY }",
+    "__attribute__((noinline)) int F(int a) { BODY }",
+    "static int __attribute__((__noinline__)) F(int a) { BODY }",
+    "static __attribute__((unused, noinline)) int F(int a) { BODY }",
+    "static int F(int a) __attribute__((noinline)); static int F(int a) { BODY }",
+    "__declspec(noinline) int F(int a); int F(int a) { BODY }",
+    "struct sF { int v; }; static __declspec(noinline) struct sF *F_(struct sF *p) { p->v++; return p; } "
+    "static __declspec(noinline) int F(int a) { struct sF s; s.v = a * 3; return F_(&s)->v; }",
+    "static __declspec(noinline) int F(a) int a; { BODY }",
+]
+
+
+def noinline_source(marked):
+    """A program with one function for each way, and how often it calls them."""
+    text = "\n".join(f.replace("F", f"f{i}").replace("BODY", "return a * 3 + 1;") for i, f in enumerate(NOINLINE))
+    if not marked:
+        for word in ("__declspec(noinline)", "__attribute__((noinline))", "__attribute__((__noinline__))", ", noinline"):
+            text = text.replace(word, "")
+    calls = " + ".join(f"f{i}(c)" for i in range(len(NOINLINE)))
+    return f"{text}\nint main(int c, char **v) {{ return {calls}; }}\n"
+
 
 HELLO = '#include <stdio.h>\nint main(void) { printf("hello\\n"); return 0; }\n'
 NOT_ERRORS = r'''
@@ -190,6 +218,18 @@ def objects(d):
     return builds(d, "object files", ["one.obj", "two.obj", "-o", "objs.exe"], "objs.exe", [], "42\n")
 
 
+def noinline(d):
+    counts = []
+    for marked in (False, True):
+        (d / f"noinline{marked}.c").write_text(noinline_source(marked))
+        r = subprocess.run([str(GPU2EXE), f"noinline{marked}.c"], cwd=d, env={**ENV, "GPUCC_TRACE": "1"}, capture_output=True, text=True)
+        m = re.search(r"Inlined (\d+) calls", r.stdout + r.stderr)
+        rc = program(d, f"noinline{marked}.exe")[0] if r.returncode == 0 else None
+        counts.append((int(m[1]) if m else None, rc))
+    want = len(NOINLINE) * 4
+    return "noinline", counts == [(len(NOINLINE) + 1, want), (0, want)], counts
+
+
 def main():
     temp = pathlib.Path(tempfile.gettempdir())
     before = set(temp.glob("gpu2exe_*"))
@@ -238,6 +278,7 @@ def main():
             (builds, d, "#include with a macro", ["-DCONFIG=\"wild/config.h\"", "-Iwild", "macro.c"], "macro.exe", [], "7 8\n"),
             (builds, d, "128-bit integers", ["int128.c"], "int128.exe", [], int128, 25),
             (dll, d),
+            *([] if "--server" in sys.argv else [(noinline, d)]),  # the background process keeps its trace to itself
             (objects, d),
         ] + [(mistake, d, *m) for m in MISTAKES]
         with concurrent.futures.ThreadPoolExecutor(3) as pool:  # each compile needs its own GPU memory
