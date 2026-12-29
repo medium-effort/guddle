@@ -156,7 +156,7 @@ struct Print : Sema {
     }
     // The name of a type as Microsoft's typeid(T).name() gives it.
     NI void words(const Tok& t) { src(t.off, t.len); }
-    NI void path(i32 e, u32 own) { const Ent& x = en(e); if (own) { class_name(own, false); s("::"); } else if (x.ns >= 0 && x.parent < 0) { path_ns(x.ns); } else if (x.parent >= 0) { path(x.parent, 0); s("::"); } if (x.flags & F_LAMBDA) { s("<lambda_"); num_((u32)e); c('>'); } else words(tk(x.name)); }
+    NI void path(i32 e, u32 own) { const Ent& x = en(e); if (own) { class_name(own, false); s("::"); } else if (x.ns >= 0 && x.parent < 0) { path_ns(x.ns); } else if (x.parent >= 0) { path(x.parent, 0); s("::"); } if ((x.flags & F_LAMBDA) && !x.type) { s("<lambda_"); num_((u32)e); c('>'); } else words(tk(x.name)); }
     NI void path_ns(i32 n) { const Ent& x = en(n); if (x.ns >= 0) path_ns(x.ns); words(tk(x.name)); s("::"); }
     NI void class_name(u32 t, bool key) {
         const Type x = ty(t); const Ent& e = en((i32)x.a); if (key) s(x.k == K_ENUM ? "enum " : (e.flags & F_UNION) ? "union " : (e.flags & F_LAMBDA) || isk(e.type, h_class) ? "class " : "struct "); path((i32)x.a, x.own); if (x.k != K_CLASS || !x.list || (e.flags & F_LAMBDA)) return; c('<'); bool any = false; type_list(x.list, any); if (D_last == '>') c(' '); c('>');

@@ -19,7 +19,7 @@ template <class F> __global__ void k_run(F f, u32 from, u32 n) { const u32 i = f
 #endif
 
 struct Machine { // memory and parallel loops on either processor
-    bool cpu;
+    bool cpu; int order = 0; // order in which the CPU runs the pieces: 1 is backwards, 2 is mixed. No order may change the result, since the GPU has none.
     template <class T> T* alloc(size_t n, int fill = 0) const {
         void* p = nullptr; const size_t b = n * sizeof(T) + 16;
 #ifdef __CUDACC__
@@ -46,6 +46,8 @@ struct Machine { // memory and parallel loops on either processor
 #ifdef __CUDACC__
         if (!cpu) { for (u32 at = 0; at < n; at += most) { const u32 k = n - at < most ? n - at : most; k_run<<<(k + 31) / 32, 32>>>(f, at, at + k); const cudaError_t e = cudaDeviceSynchronize(); if (e != cudaSuccess) { fprintf(stderr, "%s in %s, %u threads\n", cudaGetErrorString(e), typeid(F).name(), k); fflush(stderr); _Exit(9); } if (k < most) break; } return; }
 #endif
+        if (order == 1) { for (u32 i = n; i-- > 0;) f(i); return; }
+        if (order == 2) { u32 k = 1; while (k < n) k *= 2; for (u32 i = 0, x = 0; i < k; i++, x = (x * 5 + 7) & (k - 1)) if (x < n) f(x); return; }
         for (u32 i = 0; i < n; i++) f(i);
     }
     u32 sum(u32* p, u32 n) const { // each value becomes the sum of those before it; returns the total
@@ -80,10 +82,10 @@ struct IndexJob { // reads one declaration
     }
 };
 
-struct LambdaTest { Db* D; HD bool operator()(u32 i) const { Index x; x.D = D; return i && x.lambda_at(i); } };
+struct LambdaTest { Db* D; HD bool operator()(u32 i) const { Index x; x.D = D; return i && (x.lambda_at(i) || x.local_at(i)); } };
 struct LambdaJob { Db* D; const u32* at; u32 n; u32* cnt; bool dry; u32 e0, t0, p0; HD void operator()(u32 i) const {
     Index x; x.init(D, dry); const u32 m = n + 1; if (!dry) { x.ne = e0 + cnt[i]; x.nt = t0 + cnt[m + i]; x.np = p0 + cnt[2 * m + i]; }
-    x.lambda(at[i]); if (dry) { cnt[i] = x.ne; cnt[m + i] = x.nt; cnt[2 * m + i] = x.np; } if (x.bad) a_cas(D->cnt + C_ERR, 0, x.bad);
+    if (x.isp(at[i], '[')) x.lambda(at[i]); else x.local(at[i]); if (dry) { cnt[i] = x.ne; cnt[m + i] = x.nt; cnt[2 * m + i] = x.np; } if (x.bad) a_cas(D->cnt + C_ERR, 0, x.bad);
 } };
 
 struct Note { u32 state, tok, of, on; char msg[56]; }; // 0 not finished, 1 true, 2 false, 3 not understood

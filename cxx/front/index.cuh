@@ -342,6 +342,18 @@ struct Index : Core {
         if (!isp(i, '[') || isp(i + 1, '[')) return false; const u32 q = i - 1, e = tk(i).match + 1; if (!isp(e, '(') && !isp(e, '{')) return false;
         if (tk(q).kind == T_STR || tk(q).kind == T_NUM || isp(q, ')') || isp(q, ']')) return false; return !isid(q) || isk(q, h_return) || isk(q, h_else) || isk(q, h_do);
     }
+    NI bool in_code(u32 i) const { // does token i stand in the body of a function?
+        const u32 e = tk(i).encl; if (!e || !isp(e, '{')) return false; u32 p = e - 1; if (tk(p).kind == T_STR) return false;
+        if (isp(p, ')') || isp(p, ']') || isp(p, '}') || isp(p, '{') || isp(p, ';') || isp(p, ':') || isp(p, '&') || isp(p, ANDAND) || isp(p, '*') || isk(p, h_const) || isk(p, h_noexcept) || isk(p, h_override) || isk(p, h_else) || isk(p, h_do) || isk(p, H("mutable")) || isk(p, H("try"))) return true;
+        if (isk(p, h_final) && (isp(p - 1, ')') || isk(p - 1, h_const) || isk(p - 1, h_noexcept) || isk(p - 1, h_override))) return true;
+        for (const u32 o = tk(e).encl; p > o && !isp(p, ';') && !isp(p, '{') && !isp(p, '}'); p--) { if (isp(p, ARROW)) return true; if (isp(p, ')') || isp(p, ']')) p = tk(p).match; } return false; // `-> T {`, or the head of a class or namespace
+    }
+    // Is token i the first word of a class or enum that is defined inside a function?
+    NI bool local_at(u32 i) const {
+        if (!isk(i, h_struct) && !isk(i, h_class) && !isk(i, h_union) && !isk(i, h_enum)) return false; if (isk(i - 1, h_enum) || isp(i - 1, ARROW) || isp(i - 1, '<') || isp(i - 1, ',')) return false;
+        u32 q = i + 1; if (isk(i, h_enum) && (isk(q, h_class) || isk(q, h_struct))) q++; if (isid(q)) q++; if (isk(q, h_final)) q++; return (isp(q, '{') || isp(q, ':')) && in_code(i);
+    }
+    NI void local(u32 i) { Ent c{}; Where w{ mix(h_local, i), -1, -1, 0, 0, -1 }; bool defined; if (isk(i, h_enum)) enumeration(i, c, w, defined); else { c.flags = F_LAMBDA; klass(i, c, w, defined); } if (!defined) fail(i); }
     NI void lambda(u32 i) { // records a class with one field, for what is captured, and operator()
         const u64 u = mix(h_lambda, i); Ent c{}; c.kind = E_CLASS; c.flags = F_LAMBDA; c.h = u; c.sub = mix(u, 1); c.name = c.body = i; Where w{ u, -1, -1, 0, 0, -1 }; const i32 id = (i32)ent(c, w);
         Where in{ c.sub, id, -1, 0, 0, -1 }; Ent v{}; v.kind = E_VAR; v.flags = F_LAMBDA; v.h = mix(u, 2); v.name = i; ent(v, in);

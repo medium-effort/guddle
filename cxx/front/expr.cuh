@@ -54,9 +54,9 @@
         if (bad) return none(); if (ty(to).dep || (v.t && ty(v.t).dep)) return unknown(); const u32 b = nocv(to); const u32 kb = ty(b).k;
         if (v.cat == 4) { Pick k; u32 f = ty(b).k == K_PTR ? nocv(ty(b).a) : 0; if (!f || ty(f).k != K_FUNC || !by_type(v, f, k)) { err(at, "no function of this name fits the type"); return none(); } return made(b, 0, fn_node(k)); }
         if (is_class(v.t) && kb == K_PTR) if (const u32 f = as_pointer(v.t, b)) return made(b, 0, comma(v.n && nd(v.n).op != X_INIT ? v.n : 0, node(X_FN, b, f)));
-        if (v.cat == 5) { if (!is_class(b)) { Args a(*this); int n = 0; const int pk = packi; packi = v.pk; list((u32)v.e + 1, tk((u32)v.e).match, v.s, a, n); packi = pk; if (bad || n > 1) { err(at, "too many values"); return none(); } return n ? cvt(a[0], b, at) : val(b, 0); } const u32 h = node(X_HOLE, b); const u32 c = build(h, b, &v, 1, 2, at); return made(b, 0, node(X_INIT, b, c, h)); }
+        if (v.cat == 5) { if (!is_class(b) && kb != K_ARR) { Args a(*this); int n = 0; const int pk = packi; packi = v.pk; list((u32)v.e + 1, tk((u32)v.e).match, v.s, a, n); packi = pk; if (bad || n > 1) { err(at, "too many values"); return none(); } return n ? cvt(a[0], b, at) : val(b, 0); } const u32 h = node(X_HOLE, b); const u32 c = build(h, b, &v, 1, 2, at); return made(b, 0, node(X_INIT, b, c, h)); }
         if (kb == K_CLASS) {
-            if (nocv(v.t) == b && v.cat == 0) return v; if (nocv(v.t) != b && !derives(v.t, b) && is_class(v.t)) { Pick k; if (!ctor(b, &v, 1, k, false, expl) && !stopped() && conv_fn(v, to, &k) >= 0) return cvt(call_fn(k, &v, nullptr, 0, at, false), to, at); }
+            if (nocv(v.t) == b && v.cat == 0) return v; if (nocv(v.t) != b && !derives(v.t, b) && is_class(v.t)) { Pick k; if (!ctor(b, &v, 1, k, false, expl, expl) && !stopped() && conv_fn(v, to, &k) >= 0) return cvt(call_fn(k, &v, nullptr, 0, at, false), to, at); }
             const u32 h = node(X_HOLE, b); const u32 c = build(h, b, &v, 1, expl ? 1 : 3, at); return made(b, 0, node(X_INIT, b, c, h));
         }
         if (is_class(v.t)) { Pick k; if (conv_fn(v, to, &k, expl) < 0) { err(at, "this class cannot be converted to that type"); return none(); } return cvt(call_fn(k, &v, nullptr, 0, at, false), to, at); }
@@ -72,7 +72,7 @@
         if (v.cat == 4) { Pick k; u32 f = nocv(x); if (ty(f).k == K_PTR) f = nocv(ty(f).a); if (!by_type(v, f, k)) return err(at, "no function of this name fits the type"); if (ty(nocv(x)).k == K_PTR) { const u32 w = temp(nocv(x)); return then(assign(use(w), fn_node(k)), use(w), nocv(x)); } return node(X_DEREF, x, fn_node(k)); }
         if (rank(v, to) < 0) return err(at, "this cannot be bound to that reference");
         if (v.cat != 5) { const u32 a = uncv(v.t), b = uncv(x); const bool rel = a == b || derives(a, b) || (ty(b).k == K_UARR && ty(a).k == K_ARR); if (rel && (v.cat || (is_class(a) && !keep))) return to_base(as_lvalue(v), a, b); if (is_class(a) && !rel && !(is_class(b) && takes_ctors(b))) { Pick k; if (conv_fn(v, to, &k) >= 0) { const Val z = call_fn(k, &v, nullptr, 0, at, false); if (bad) return 0; if (z.cat) return bind(z, to, at, keep); } } }
-        const Val w = cvt(v, nocv(x), at); if (bad || !emit) return 0; const u32 t = nocv(x); u32 o; if (keep) { o = hidden(t, trivial(t, F_DTOR) ? 0 : LF_DTOR); *keep = o; } else o = temp(t); const u32 code = is_class(t) ? place(w.n, use(o)) : assign(use(o), value(w)); return then(keep ? code : built(o, code), use(o), t);
+        const Val w = cvt(v, nocv(x), at); if (bad || !emit) return 0; const u32 t = nocv(x); u32 o; if (keep) { o = hidden(t, trivial(t, F_DTOR) ? 0 : LF_DTOR); *keep = o; } else o = temp(t); const u32 code = is_class(t) || is_arr(t) ? place(w.n, use(o)) : assign(use(o), value(w)); return then(keep ? code : built(o, code), use(o), t);
     }
     NI u32 pass(const Val& v, u32 to, u32 at) { // as an argument for a parameter of type `to`
         if (isref(to)) { const u32 n = bind(v, to, at); return emit && !bad ? addr(n, ty(to).a) : 0; }
@@ -97,7 +97,7 @@
             if ((int)i < n) v = a[i]; else { const u32 d = default_arg(k.e, i < x.npar ? i : x.npar - 1); if (!d) { if (par_pack(D->par[x.par0 + (i < x.npar ? i : x.npar - 1)])) continue; err(at, "missing argument"); return none(); } const Keep kp = outside(cst); emit = kp.emit; throws_ = kp.throws_; branch = kp.branch; u32 q = d; const Scope ds = scope_of(k.e, k.cls, k.args); v = isp(q, '{') ? listval(q, &ds) : expr(q, ds, 1); code = bad ? 0 : pass(v, t, at); const u8 th = throws_; back(kp); throws_ = th; if (bad) return none(); goto have; }
             if (t) code = pass(v, t, at); else { if (is_class(v.t)) { err(at, "class given to `...`"); return none(); } const u32 q = decay(v.t); code = v.cat == 4 ? err(at, "function given to `...`") : value(cvt(v, q == K_FLOAT ? K_DOUBLE : q == K_NULLPTR ? mk(K_PTR, K_VOID) : is_int(q) && ty(q).k < K_INT ? K_INT : q, at)); }
         have:
-            if (bad) return none(); if (i < (u32)MAXA) { all &= v.known || (v.t && is_empty_class(v.t)); known[i] = v.known && t && !isref(t) ? fit(v.v, is_enum(t) ? underlying(t) : t) : v.v; }
+            if (bad) return none(); if (i < (u32)MAXA && cst && (x.flags & F_CONSTEXPR) && t && !v.known && v.cat == 1 && v.e > 0 && is_ptr(t) && is_arr(v.t) && (en(v.e).flags & F_CONSTEXPR)) known[i] = into_array(mkinst(v.e | EMIT, v.cls, v.args)); else if (i < (u32)MAXA) { all &= v.known || (v.t && is_empty_class(v.t)); known[i] = v.known && t && !isref(t) ? fit(v.v, is_enum(t) ? underlying(t) : t) : v.v; }
             if (emit) { code = arg(code); if (last) nd(last).next = code; else first = code; last = code; }
         }
         if (cst && (x.flags & F_CONSTEXPR) && all && (is_int(z.t) || is_enum(z.t) || is_ptr(z.t)) && np_ <= (u32)MAXA) run_constant(k, known, (int)np_, z, at);
@@ -143,6 +143,7 @@
         if (n == 1 && a[0].cat == 5) return build_list(to, t, a[0], at); if (n == 1 && a[0].cat == 0 && nocv(a[0].t) == c) return place(a[0].n, to);
         const bool same = n == 1 && a[0].t && base_depth(a[0].t, c) >= 0; Pick k; bool ok = takes_ctors(c) && ctor(c, a, n, k, how == 2, how != 3); if (stopped()) return err(at, "stopped");
         if (same && !copies(c)) { const int q = a[0].cat == 1 ? (cvof(a[0].t) & 1 ? 0 : 1) : 0; if (!ok || k.cost[0] > q || (k.cost[0] == q && (en(k.e).flags & F_TEMPLATE))) { if (!can_copy(c, a[0].cat != 1)) return err(at, "this class cannot be copied"); const u32 from = emit ? to_base(as_lvalue(a[0]), a[0].t, c) : 0; if (trivial(c, 0)) return is_empty(c) ? 0 : assign(to, from); return special(c, a[0].cat != 1 && (!(cvof(a[0].t) & 1)) ? 2 : 1, to, from); } }
+        if (ok && n == 1 && !same && k.cost[0] >= USER && is_class(a[0].t) && kind_of(k.e, c) >= 0) { Pick f; if (conv_fn(a[0], c, &f, how == 1) >= 0) { const Val z = call_fn(f, a, nullptr, 0, at, false); return bad ? 0 : build(to, t, &z, 1, how, at); } } // the class's own conversion gives the object; no copy
         if (ok) return construct(k, c, to, a, n, at);
         if (!n && !own_ctors(c)) { if (!constructible(c, nullptr, 0, at, emit && nd(to).op == X_BASE)) return err(at, "this class has no default constructor"); const u32 z = how ? node(X_ZERO, c, to) : 0; return trivial(c, F_CTOR) ? z : comma(z, special(c, 0, to, 0)); }
         return err(at, n || own_ctors(c) ? "no constructor fits" : "cannot be built");
@@ -201,7 +202,7 @@
     NI bool overloaded(u64 op, const Val* a, int n, const Scope& s, u32 at, Val& out, bool post = false) {
         bool any = false; for (int i = 0; i < n; i++) any |= a[i].t && (is_class(a[i].t) || is_enum(a[i].t)); if (!any || bad) return false; for (int i = 0; i < n; i++) if (a[i].t && ty(a[i].t).dep) { out = unknown(); return true; }
         const u64 h = h_oper(op); Pick m, f; bool im = false, jf = false; Val b[3]; for (int i = 0; i < n; i++) b[i] = a[i]; int nb = n; if (post) b[nb++] = val(K_INT, 0);
-        if (is_class(a[0].t) && def_of(a[0].t) >= 0) { Set S{}; const Name q = member(a[0].t, h, false); if (q.kind == N_ENT || q.kind == N_TMPL) in_scope(S, en(def_of(q.cls)).sub, h, q.cls); im = choose_fn(S, 0, b + 1, nb - 1, &a[0], m); }
+        if (is_class(a[0].t) && def_of(a[0].t) >= 0) { Set S{}; const Name q = member(a[0].t, h, false); if (q.kind == N_ENT || q.kind == N_TMPL) all_of(S, q, h); im = choose_fn(S, 0, b + 1, nb - 1, &a[0], m); }
         if (stopped()) { err(at, "stopped"); return true; }
         if (op != '=' && op != '[' && op != '(' && op != ARROW) { Set S{}; for (i32 ns = s.ns;; ns = en(ns).ns) { const int k = S.n; in_scope(S, ns_scope(ns), h, 0); if (S.n > k || ns < 0) break; } for (int i = 0; i < n; i++) if (a[i].t) near_(S, a[i].t, h); jf = choose_fn(S, 0, b, nb, nullptr, f); if (stopped()) { err(at, "stopped"); return true; } }
         if (im && jf) { bool x = false, y = false; const int c0 = m.cost[nb - 1]; if (c0 < f.cost[0]) x = true; if (c0 > f.cost[0]) y = true; for (int i = 1; i < nb; i++) { if (m.cost[i - 1] < f.cost[i]) x = true; if (m.cost[i - 1] > f.cost[i]) y = true; } if (x == y) { const bool tm = en(m.e).flags & F_TEMPLATE, tf = en(f.e).flags & F_TEMPLATE; if (tm != tf) { x = !tm; y = tm; } else { x = true; y = false; } } if (x) jf = false; else im = false; }
@@ -315,7 +316,7 @@
         }
         if (!isp(p, '(') || p == stop) { Val v{ 0, 4, false, 0 }; v.t = 0; v.e = n.e; v.cls = n.cls; v.args = n.args; Pick k; if (only_one(n, k)) { const u32 ft = fn_type(k); if (bad) return none(); v.t = ft; if (!(k.cls && !(en(k.e).flags & F_STATIC))) { v.cat = 1; v.n = emit ? node(X_DEREF, ft, fn_node(k)) : 0; v.e = 0; } } return v; }
         Args a(*this); int na = 0; const u32 e = tk(p).match; list(p + 1, e, &s, a, na); p = e + 1; if (bad) return none(); for (int i = 0; i < na; i++) if (a[i].t && ty(a[i].t).dep) return unknown();
-        Set S{}; if (n.cls) in_scope(S, en(def_of(n.cls)).sub, en(n.e).h, n.cls); else { in_scope(S, en(n.e).scope, en(n.e).h, 0); for (u32 l = locals; l; l = nd(l).b) if (nd(l).op == L_NS) in_scope(S, ns_scope((i32)nd(l).c), en(n.e).h, 0); if (adl && !obj) for (int i = 0; i < na; i++) if (a[i].t) near_(S, a[i].t, en(n.e).h); }
+        Set S{}; all_of(S, n, en(n.e).h); if (!n.cls) { for (u32 l = locals; l; l = nd(l).b) if (nd(l).op == L_NS) in_scope(S, ns_scope((i32)nd(l).c), en(n.e).h, 0); if (adl && !obj) for (int i = 0; i < na; i++) if (a[i].t) near_(S, a[i].t, en(n.e).h); }
         return call_set(S, n.args, obj, n.cls, a, na, at, direct);
     }
     NI Val call_set(const Set& S, u32 given, const Val* obj, u32 cls, const Val* a, int na, u32 at, bool direct) {
@@ -324,7 +325,7 @@
         const bool st = en(k.e).flags & F_STATIC; if (k.cls && !st && !obj && !(en(k.e).flags & F_FRIEND) && (emit || cst)) { err(at, "no object for this member function"); return none(); } return call_fn(k, st || !k.cls || (en(k.e).flags & F_FRIEND) ? nullptr : obj, a, na, at, direct);
     }
     NI bool only_one(const Name& n, Pick& k) { // a function name that can only mean one function
-        Set S{}; if (n.cls) in_scope(S, en(def_of(n.cls)).sub, en(n.e).h, n.cls); else in_scope(S, en(n.e).scope, en(n.e).h, 0); i32 f = -1; u32 cls = 0, l0 = 0; for (int h = 0; h < S.n; h++) for (i32 i = S.head[h]; i >= 0; i = en(i).next) if (en(i).kind == E_FUNC) { if ((en(i).flags & F_TEMPLATE) && !n.args) return false; const u32 sb = bad; const char* sm = msg; bad = 0; u32 ar = 0; if (en(i).flags & F_TEMPLATE) ar = infer(i, S.cls[h], n.args, nullptr, 0); const u32 l = (en(i).flags & F_TEMPLATE) && !ar ? 0 : sig(i, S.cls[h], ar); const bool ok = !bad && l; bad = sb; msg = sm; if (!ok) continue; if (f >= 0 && l != l0) return false; if (f < 0 || en(i).body) { f = i; k.args = ar; } cls = S.cls[h]; l0 = l; }
+        Set S{}; all_of(S, n, en(n.e).h); i32 f = -1; u32 cls = 0, l0 = 0; for (int h = 0; h < S.n; h++) for (i32 i = S.head[h]; i >= 0; i = en(i).next) if (en(i).kind == E_FUNC) { if ((en(i).flags & F_TEMPLATE) && !n.args) return false; const u32 sb = bad; const char* sm = msg; bad = 0; u32 ar = 0; if (en(i).flags & F_TEMPLATE) ar = infer(i, S.cls[h], n.args, nullptr, 0); const u32 l = (en(i).flags & F_TEMPLATE) && !ar ? 0 : sig(i, S.cls[h], ar); const bool ok = !bad && l; bad = sb; msg = sm; if (!ok) continue; if (f >= 0 && l != l0) return false; if (f < 0 || en(i).body) { f = i; k.args = ar; } cls = S.cls[h]; l0 = l; }
         if (f < 0) return false; k.e = f; k.cls = cls; k.pt = l0; k.n = 0; k.amb = false; return true;
     }
     NI u32 fn_type(const Pick& k) { const Ent& x = en(k.e); const u32 r = result(k.e, k.cls, k.args); if (!r) return 0; u32 fl = nothrow(k.e, k.cls, k.args) ? FF_NOEXCEPT : 0; if (x.flags & F_ELLIPSIS) fl |= FF_ELLIPSIS; if (x.flags & F_CONST) fl |= FF_CONST; if (x.flags & F_VOLATILE) fl |= FF_VOLATILE; if (x.flags & F_LREF) fl |= FF_LREF; if (x.flags & F_RREF) fl |= FF_RREF; return bad ? 0 : mk(K_FUNC, r, fl, k.pt); }
@@ -390,7 +391,7 @@
         if (isid(p) && !isp(p + 1, COLONS)) { const u32 l = find_local(T.h); if (l && nd(l).op != L_TYPE && nd(l).op != L_USE) { p++; return postfix(p, s, local_value(l, at)); } }
         // T(x), T{x}, or a name
         if (T.h != h_operator) { const u32 sb = bad; const char* sm = msg; bad = 0; u32 q = p; const u32 t = specs(q, s); if (stopped()) { err(at, "stopped"); return none(); } if (!bad && t && (isp(q, '(') || isp(q, '{')) && q != stop) { bad = sb; msg = sm; p = q; return postfix(p, s, type_call(t, p, s, at)); } bad = sb; msg = sm; }
-        const bool simple = isid(p) && !isp(p + 1, COLONS); u64 h = T.h; Name n{ N_NONE, 0, -1, 0, 0 };
+        const bool simple = isid(p) && !isp(p + 1, COLONS) && T.h != h_decltype; u64 h = T.h; Name n{ N_NONE, 0, -1, 0, 0 };
         if (T.h == h_operator) { h = oper_name(p); n = lookup(h, s, false); if (n.kind == N_NONE && isp(p, '(')) n.kind = N_NONE; }
         else if (simple && (isp(p + 1, '(') || (isp(p + 1, '<') && angles(p + 1) && isp(angles(p + 1), '('))) && !find_local(h) && lookup(h, s, false).kind == N_NONE && !bad) { // only found through the types of its arguments
             p++; u32 given = 0; if (isp(p, '<')) given = args(p, s); if (bad) return none(); Args a(*this); int na = 0; const u32 e = tk(p).match; list(p + 1, e, &s, a, na); p = e + 1; if (bad) return none(); Set S{}; for (int i = 0; i < na; i++) { if (a[i].t && ty(a[i].t).dep) return unknown(); if (a[i].t) near_(S, a[i].t, h); } if (!S.n) { err(at, "this name is not declared"); return none(); } const Val r = call_set(S, given, nullptr, 0, a, na, at, false); return bad ? none() : postfix(p, s, r);
@@ -410,7 +411,7 @@
             if (o == '(') { // calling a value: a function object or a function pointer
                 if (v.cat == 4) { Name n{}; n.kind = N_ENT; n.e = v.e; n.cls = v.cls; n.args = v.args; v = named(n, nullptr, p, s, at, false, false); continue; } // (f)(x)
                 Args a(*this); int n = 0; const u32 e = tk(p).match; list(p + 1, e, &s, a, n); p = e + 1; if (bad) break; bool dp = false; for (int i = 0; i < n; i++) dp |= a[i].t && ty(a[i].t).dep; if (dp) { v = unknown(); continue; }
-                if (is_class(v.t)) { const Name m = member(v.t, h_oper('('), false); if (m.kind == N_NONE) { err(at, "this object cannot be called"); break; } Set S{}; in_scope(S, en(def_of(m.cls)).sub, h_oper('('), m.cls); v = call_set(S, 0, &v, m.cls, a, n, at, false); continue; }
+                if (is_class(v.t)) { const Name m = member(v.t, h_oper('('), false); if (m.kind == N_NONE) { err(at, "this object cannot be called"); break; } Set S{}; all_of(S, m, h_oper('(')); v = call_set(S, 0, &v, m.cls, a, n, at, false); continue; }
                 u32 f = nocv(v.t); if (ty(f).k == K_PTR) f = nocv(ty(f).a); if (ty(f).k != K_FUNC || v.cat == 4) { err(at, "this cannot be called"); break; } const Type F = ty(f); const u32 np_ = ln(F.list); if ((u32)n < np_ || ((u32)n > np_ && !(F.n & FF_ELLIPSIS))) { err(at, "wrong number of arguments"); break; } if (throws_ && !(F.n & FF_NOEXCEPT)) throws_ = 2; u32 first = 0, last = 0;
                 for (int i = 0; i < n && !bad; i++) { const u32 c = i < (int)np_ ? pass(a[i], li(F.list, i), at) : value(cvt(a[i], nocv(a[i].t) == K_FLOAT ? K_DOUBLE : decay(a[i].t), at)); if (bad || !emit) continue; const u32 g = arg(c); if (last) nd(last).next = g; else first = g; last = g; } if (bad) break; const u32 r = F.a, fnn = v.n;
                 Val z{ noref(r), (u8)(ty(r).k == K_LREF ? 1 : ty(r).k == K_RREF ? 2 : 0), false, 0 }; if (emit) { if (is_class(r) && !isref(r)) { const u32 h = node(X_HOLE, nocv(r)); u32 c; if (by_ptr(r)) { const u32 q = arg(node(X_ADDR, mk(K_PTR, nocv(r)), h)); nd(q).next = first; c = node(X_CALL, K_VOID, fnn, q); } else c = assign(h, node(X_CALL, nocv(r), fnn, first)); z.n = node(X_INIT, nocv(r), c, h); } else { z.n = node(X_CALL, r, fnn, first); if (isref(r)) z.n = node(X_DEREF, z.t, z.n); } } v = z; continue;
@@ -427,9 +428,10 @@
         }
         return bad ? none() : v;
     }
-    NI bool fold(u32 p, const Scope&) const { const u32 e = tk(p).match; if (isp(p + 1, DOTS)) return true; for (u32 q = p + 1; q < e; q = skip(q)) { if (isp(q, DOTS) && !isk(q - 1, h_sizeof) && q > p + 1 && tk(q - 1).kind == T_P && !isp(q - 1, ')') && !isp(q - 1, ']')) return true; } return false; }
+    HD u32 over(u32 q) const { const u32 a = isp(q, '<') && isid(q - 1) ? angles(q) : 0; return a ? a : skip(q); } // past one token, or past ( ) and < >
+    NI bool fold(u32 p, const Scope&) const { const u32 e = tk(p).match; if (isp(p + 1, DOTS)) return true; for (u32 q = p + 1; q < e; q = over(q)) { if (isp(q, DOTS) && !isk(q - 1, h_sizeof) && q > p + 1 && tk(q - 1).kind == T_P && !isp(q - 1, ')') && !isp(q - 1, ']')) return true; } return false; }
     NI Val folded(u32 p, const Scope& s) { // (... op pack), (pack op ...), (first op ... op pack)
-        const u32 e = tk(p).match; u32 d = p + 1; while (!isp(d, DOTS)) d = skip(d); const bool left = d == p + 1; u32 a, b; u64 op; bool two = !left && d + 1 < e;
+        const u32 e = tk(p).match; u32 d = p + 1; while (!isp(d, DOTS)) d = over(d); const bool left = d == p + 1; u32 a, b; u64 op; bool two = !left && d + 1 < e;
         if (left) { op = tk(d + 1).h; a = d + 2; b = e; } else { op = tk(d - 1).h; a = p + 1; b = d - 1; } bool lfold = left; if (two && pack_len(a, b, s) == -1) { a = d + 2; b = e; lfold = true; }
         const int n = pack_len(a, b, s), pk = packi; if (n == -2) return unknown(); if (n < 0) { err(p, "no parameter pack here"); return none(); } u64 o2 = 0; u32 len = 0; const u32 ps = stop; stop = 0; const int pr = binary(left ? d + 1 : d - 1, o2, len); if (!pr) { err(d, "operator expected"); return none(); }
         Val r = none(); bool have = false; if (two) { u32 q = a == p + 1 ? d + 2 : p + 1; r = expr(q, s, 14); have = true; } if (!n && !have) { stop = ps; if (op == ANDAND || op == P2('|', '|')) return val(K_BOOL, op == ANDAND); if (op == ',') return made(K_VOID, 0, num(K_INT, 0)); err(p, "empty parameter pack"); return none(); }
@@ -440,7 +442,14 @@
         }
         packi = pk; stop = ps; if (n == 1 && !two && (pr == 3 || pr == 4) && !bad && !ty(r.t).dep) r = truth(r, p); return bad ? none() : r;
     }
-    NI Val constant(u32& p, const Scope& s, int min) { const bool em = emit, cs = cst; emit = false; cst = true; const u8 th = throws_; throws_ = 0; const Val v = expr(p, s, min); emit = em; cst = cs; throws_ = th; return v; }
+    NI Val constant(u32& p, const Scope& s, int min) {
+        const bool em = emit, cs = cst; emit = false; cst = true; const u8 th = throws_; throws_ = 0; const u32 p0 = p; Val v = expr(p, s, min);
+        if (!bad && !v.known && v.t && !ty(v.t).dep && (is_int(v.t) || is_enum(v.t)) && !v.e) { // such as table[1] or f(table + 1): the tree is run
+            const u32 nv = vars, sb = bad, lc = locals; const char* sm = msg; const int nt_ = ntemp; emit = true; u32 q = p0; const Val w = expr(q, s, min); emit = false; i64 r = 0; Env e; e.n = 0; e.steps = 0; e.ref = false;
+            if (!bad && w.n && ntemp == nt_ && eval(w.n, e, r)) { v.known = true; v.v = fit(r, is_enum(v.t) ? underlying(v.t) : v.t); v.cat = 0; } vars = nv; locals = lc; ntemp = nt_; if (!stopped()) { bad = sb; msg = sm; }
+        }
+        emit = em; cst = cs; throws_ = th; return v;
+    }
     enum : u32 { RT_MALLOC, RT_FREE, RT_MEMCPY, RT_MEMSET, RT_STRLEN, RT_WCSLEN, RT_MEMCMP, RT_MEMCHR, RT_WMEMCHR, RT_WMEMCMP, RT_INF, RT_INFF, RT_NAN, RT_NANF, RT_NANS, RT_NANSF }; // C functions, see library() in print.cuh
     NI Val builtin(u64 h, u32& p, const Scope& s, bool& f) {
         f = false; const u32 at = p, e = tk(p + 1).match; const u64 lib[] = { H("__builtin_strlen"), H("__builtin_wcslen"), H("__builtin_memcmp"), H("__builtin_char_memchr"), H("__builtin_wmemchr"), H("__builtin_wmemcmp"), H("__builtin_huge_val"), H("__builtin_huge_valf"), H("__builtin_nan"), H("__builtin_nanf"), H("__builtin_nans"), H("__builtin_nansf") };

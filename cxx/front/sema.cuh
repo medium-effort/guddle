@@ -6,7 +6,7 @@
 
 struct Scope { i32 te; u32 ta; u32 cls; i32 ns; }; // where tokens are read: template entity and its arguments, class, namespace
 enum NameKind : u32 { N_NONE, N_TYPE, N_VAL, N_NS, N_TMPL, N_ENT, N_DEP };
-struct Name { u32 kind, t; i32 e; u32 cls, args; }; // t: type or value; e: entity; cls: class it was found in; args: bound template arguments
+struct Name { u32 kind, t; i32 e; u32 cls, args; u64 at; u32 in; }; // t: type or value; e: entity; cls: class it was found in; args: bound template arguments
 // cat: 0 temporary, 1 lvalue, 2 xvalue, 3 a template parameter standing for itself (t), 4 functions of one name (e, cls, args), 5 { ... } (e: its token, s, pk: where it was read)
 struct Val { // lit: written as a number; n: its tree; decl: the type it was declared with, for decltype; loc: the local variable
     u32 t; u8 cat; bool known; i64 v; bool lit; u32 n; i32 e; u32 cls, args; int pk; const Scope* s; u32 decl, loc;
@@ -95,6 +95,9 @@ struct Sema : Index {
         else { t = specs(p, s); if (t) { if (x.decl) p = x.decl; u32 nm = 0; t = declarator(p, t, s, nm); } }
         back(k); if (!bad && !stopped() && t) remember({ e, cls, args, t, 0, 0, 0 }); return t;
     }
+    NI int using_packs(i32 e, const Scope& s) { // `using T::f...;`: how many names that is; -1 without a pack
+        const u32 p = en(e).type; u32 q = p; while (!isp(q, ';') && !isp(q, ',') && tk(q).kind != T_EOF) { const u32 a = isp(q, '<') ? angles(q) : 0; q = a ? a : skip(q); } if (!isp(q - 1, DOTS)) return -1; const int c = pack_len(p, q, s); return c < 0 ? 0 : c;
+    }
     NI Name classify(i32 e, u32 cls) {
         const Ent& x = en(e); Name n{ N_ENT, 0, e, cls, 0 };
         switch (x.kind) {
@@ -103,7 +106,7 @@ struct Sema : Index {
         case E_TYPEDEF: if (x.flags & F_TEMPLATE) { n.kind = N_TMPL; return n; } n.kind = N_TYPE; n.t = typedef_type(e, cls, 0); return n;
         case E_NS: n.kind = N_NS; return n;
         case E_NSALIAS: { u32 p = x.type; Scope s{ -1, 0, 0, x.ns }; return name(p, s); }
-        case E_USING: { u32 p = x.type; Scope s{ -1, 0, cls, x.ns }; Name r = name(p, s, true); return r; }
+        case E_USING: { u32 p = x.type; Scope s{ -1, 0, cls, x.ns }; const int pk = packi, c = using_packs(e, s); if (!c) return { N_NONE, 0, -1, 0, 0 }; if (c > 0) packi = 0; Name r = name(p, s, true); packi = pk; r.at = x.scope; r.in = cls; return r; }
         case E_VAR: case E_FUNC: if (x.flags & F_TEMPLATE) n.kind = N_TMPL; return n;
         }
         return n;
@@ -133,11 +136,12 @@ struct Sema : Index {
         u32 b[8]; const u32 n = bases(t, b); for (u32 i = 0; i < n; i++) { Name m = member(b[i], h, type); if (m.kind) return m; }
         return { N_NONE, 0, -1, 0, 0 };
     }
+    u32 inbase = 0; // the class in a function whose base classes are read right now
     NI u32 bases(u32 t, u32* b) {
         const i32 d = (i32)D->sel[t] - 1; u32 p = en(d).init, n = 0; if (!p) return 0;
         if (const Memo* m = recall(d | 0x10000000, t, 0)) { n = ln(m->t); for (u32 i = 0; i < n; i++) b[i] = li(m->t, i); return n; }
         if (later(d, t, 0, en(d).name)) return 0; if (low()) { err(en(d).name, "nested too deeply"); return 0; } Scope s{ en(d).ntp ? d : -1, D->selargs[t], ty(t).own, en(d).ns }; // not inside the class itself
-        const u32 e = en(d).body; const Keep k = outside(true);
+        const u32 e = en(d).body, ib = inbase; if (is_local(t)) { s = { -1, 0, t, outer(t).ns }; inbase = t; } const Keep k = outside(true);
         while (p < e && n < 8 && !bad) {
             while (isk(p, h_public) || isk(p, h_private) || isk(p, h_protected) || isk(p, h_virtual)) { if (isk(p, h_virtual)) err(p, "virtual base classes are not supported yet"); p++; }
             u32 q = p; for (; q < e && !isp(q, ',') && !isp(q, DOTS); q++) { const u32 a = isp(q, '<') ? angles(q) : 0; if (a) q = a - 1; }
@@ -145,7 +149,7 @@ struct Sema : Index {
             else { b[n] = nocv(ptype(p, s)); if (b[n]) n++; }
             if (isp(p, ',')) p++; else break;
         }
-        back(k); if (!bad && !stopped()) remember({ d | 0x10000000, t, 0, mklist(b, n), 0, 0, 0 }); return n;
+        back(k); inbase = ib; if (!bad && !stopped()) remember({ d | 0x10000000, t, 0, mklist(b, n), 0, 0, 0 }); return n;
     }
     // ------------------------------------------------------------ template parameters and arguments
     HD const TPar& tp(i32 e, u32 i) const { return D->tpar[en(e).tp0 + i]; }
@@ -163,16 +167,19 @@ struct Sema : Index {
         Name n{ N_NONE, 0, -1, 0, 0 }; if (param(s.te, s.ta, h, n)) return n;
         i32 ns = s.ns;
         for (u32 c = s.cls; c; c = ty(c).own) {
-            if (is_lambda(c)) return lookup(h, outer(c), type); n = member(c, h, type); if (n.kind) return n; if (!D->sel[c]) return n;
+            if (is_lambda(c)) { if (is_local(c) && c != inbase) { n = member(c, h, type); if (n.kind) return n; } return captured(c, h, n) ? n : lookup(h, outer(c), type); } n = member(c, h, type); if (n.kind) return n; if (!D->sel[c]) return n;
             if (param((i32)D->sel[c] - 1, D->selargs[c], h, n)) return n;
         }
         for (;; ns = en(ns).ns) { n = in_ns(ns_scope(ns), h, type); if (n.kind) return n; if (ns < 0) break; }
         for (u32 l = locals; l; l = nd(l).b) if (nd(l).op == L_NS) { n = in_ns(ns_scope((i32)nd(l).c), h, type); if (n.kind) return n; } return n; // using namespace, inside this function
     }
+    HD u32 expanded(u32 i, u32 q) const { // end of the list item at i if it has a `...` of its own, else 0. The packs in it are not those of the `...` around it
+        bool d = false; while (i < q && !isp(i, ',') && !isp(i, '>') && !isp(i, ')') && !isp(i, '}')) { d |= isp(i, DOTS); const u32 a = isp(i, '<') && isid(i - 1) ? angles(i) : 0; i = a ? a : skip(i); } return d ? i : 0;
+    }
     // Length of the packs used in tokens [p, q): -1 if there is none, -2 if a pack is not filled in yet.
     NI int pack_len(u32 p, u32 q, const Scope& s) {
-        const int pk = packi; packi = -1; int r = -1;
-        for (; p < q; p++) if (isid(p) && !isp(p - 1, COLONS) && !isp(p - 1, '.')) {
+        const int pk = packi; packi = -1; int r = -1; const u32 p0 = p;
+        for (; p < q; p++) if (const u32 z = p > p0 && (isp(p - 1, ',') || isp(p - 1, '<') || isp(p - 1, '(') || isp(p - 1, '{')) ? expanded(p, q) : 0) p = z - 1; else if (isid(p) && !isp(p - 1, COLONS) && !isp(p - 1, '.')) {
             if (isk(p, h_sizeof) && isp(p + 1, DOTS)) { p += 4; continue; }
             if (const u32 l = locals ? find_local(tk(p).h) : 0) { if (nd(l).op == L_PACK) r = (int)nd(l).c; continue; }
             Name n; bool f = param(s.te, s.ta, tk(p).h, n); for (u32 c = s.cls; !f && c; c = ty(c).own) { if (is_lambda(c)) { const Scope o = outer(c); f = param(o.te, o.ta, tk(p).h, n); c = o.cls; if (!c || f) break; if (is_lambda(c)) continue; } f = D->sel[c] && param((i32)D->sel[c] - 1, D->selargs[c], tk(p).h, n); }
@@ -238,13 +245,18 @@ struct Sema : Index {
     NI u32 holes(i32 e) { List32 a(*this); const u32 n = en(e).ntp < MAXT ? en(e).ntp : MAXT; for (u32 i = 0; i < n; i++) a[i] = mk(K_TPARAM, i, tp(e, i).pack); return mklist(a, n); } // parameters standing for themselves
 
     // Does pattern P fit type A? Fills b with what each parameter stands for.
+    NI u32 spread(u32 l) { // arguments as they were written: packs are not one argument but many
+        const u32 n = ln(l); u32 i = 0; while (i < n && ty(li(l, i)).k != K_PACK) i++; if (i == n) return l; List32 a(*this); u32 k = 0;
+        for (i = 0; i < n; i++) { const Type x = ty(li(l, i)); const u32 m = x.k == K_PACK ? ln(x.list) : 1; for (u32 j = 0; j < m; j++) { if (k >= MAXT) { err(1, "too many template arguments"); return l; } a[k++] = x.k == K_PACK ? li(x.list, j) : li(l, i); } } return mklist(a, k);
+    }
     NI bool unify(u32 P, u32 A, u32* b) {
         if (P == A && !ty(P).dep) return true; if (!P || !A) return false; const Type x = ty(P), y = ty(A);
         if (!x.dep) return false;
         switch (x.k) {
         case K_DEP: return true;
         case K_TPARAM:
-            if (x.list) { if (y.k != K_CLASS || !y.list) return false; const u32 t = mk(K_TMPL, y.a, 0, 0, y.own); if (b[x.a] && b[x.a] != t) return false; b[x.a] = t; return unify_list(x.list, y.list, b); }
+            if (x.list) { if ((y.k != K_CLASS && y.k != K_TPARAM) || !y.list) return false; const u32 t = y.k == K_TPARAM ? mk(K_TPARAM, y.a) : mk(K_TMPL, y.a, 0, 0, y.own); // the parameter of another pattern, when two are compared
+                if (b[x.a] && b[x.a] != t) return false; b[x.a] = t; return unify_list(x.list, spread(y.list), b); }
             if (b[x.a]) return b[x.a] == A || (ty(b[x.a]).k == K_VALUE && y.k == K_VALUE && ty(b[x.a]).val == y.val); b[x.a] = A; return true;
         case K_CV: { const u32 q = cvof(A); if ((q & x.n) != x.n) return false; const u32 r = q & ~x.n; return unify(x.a, mkcv(uncv(A), r), b); }
         case K_PTR: case K_LREF: case K_RREF: case K_UARR: return y.k == x.k && unify(x.a, y.a, b);
@@ -262,22 +274,26 @@ struct Sema : Index {
             const u32 p = li(P, i);
             if (ty(p).k == K_EXPAND || (ty(p).k == K_TPARAM && ty(p).n)) {
                 if (ty(p).k == K_TPARAM) { if (i >= m || b[p ? ty(p).a : 0]) return i < m && b[ty(p).a] == li(A, i); b[ty(p).a] = li(A, i); continue; } // a whole pack against a whole pack
-                const u32 pat = ty(p).a; List32 got(*this); u32 own = 0xFFFFFFFFu, c = 0; pack_of(pat, own); if (own >= MAXT) return true;
-                for (; i < m; i++) { List32 t(*this); for (u32 j = 0; j < MAXT; j++) t[j] = b[j]; t[own] = 0; if (!unify(pat, li(A, i), t) || c >= MAXT) return false; got[c++] = t[own]; for (u32 j = 0; j < MAXT; j++) if (j != own) b[j] = t[j]; }
-                const u32 pk = mk(K_PACK, 0, 0, mklist(got, c)); if (b[own] && b[own] != pk) return false; b[own] = pk; return true;
+                const u32 pat = ty(p).a; Packs w(*this, pat); u32 c = 0; if (!w.n) return true; // all packs of a pattern grow together
+                for (; i < m; i++) { List32 t(*this); for (u32 j = 0; j < MAXT; j++) t[j] = w.has(j) ? 0 : b[j]; if (!unify(pat, li(A, i), t) || c >= MAXT) return false; w.take(t, c++); for (u32 j = 0; j < MAXT; j++) if (!w.has(j)) b[j] = t[j]; }
+                for (int j = 0; j < w.n; j++) { const u32 pk = mk(K_PACK, 0, 0, mklist(w.got + j * MAXT, c)); if (b[w.at[j]] && b[w.at[j]] != pk) return false; b[w.at[j]] = pk; } return !bad;
             }
             if (i >= m || !unify(p, li(A, i), b)) return false;
         }
         return i >= m;
     }
-    NI void pack_of(u32 t, u32& own) const { const Type& x = ty(t); if (x.k == K_TPARAM && x.n) { own = x.a; return; } if (!x.dep || x.k == K_DEP) return; if (x.k != K_CLASS && x.k != K_ENUM && x.a) pack_of(x.a, own); if (x.list) for (u32 i = 0; i < ln(x.list); i++) pack_of(li(x.list, i), own); if (x.own) pack_of(x.own, own); }
+    static constexpr int MAXP = 4; struct Packs { u64 own; int n, at[MAXP]; Room<u32, MAXP * MAXT> got; // the packs in a pattern before `...`, and what each gets
+        NI Packs(Sema& s, u32 pat) : own(0), n(0), got(s) { s.pack_of(pat, own); for (u32 j = 0; j < MAXT; j++) if (has(j)) { if (n == MAXP) { s.err(1, "too many parameter packs in one pattern"); break; } at[n++] = (int)j; } }
+        HD bool has(u32 j) const { return own >> j & 1; } HD void take(const u32* t, u32 c) { for (int j = 0; j < n; j++) got[j * MAXT + c] = t[at[j]]; }
+    };
+    NI void pack_of(u32 t, u64& own) const { const Type& x = ty(t); if (x.k == K_EXPAND) return; if (x.k == K_TPARAM && x.n) { own |= 1ull << x.a; return; } if (!x.dep || x.k == K_DEP) return; if (x.k != K_CLASS && x.k != K_ENUM && x.a) pack_of(x.a, own); if (x.list) for (u32 i = 0; i < ln(x.list); i++) { const Type& y = ty(li(x.list, i)); if (x.k == K_CLASS && y.k == K_TPARAM && y.n && i < en((i32)x.a).ntp && tp((i32)x.a, i).pack) continue; /* given as a whole */ pack_of(li(x.list, i), own); } if (x.own) pack_of(x.own, own); }
     HD u32 spec_args(i32 e) const { return en(e).kind == E_SPEC ? en(e).decl : en(e).aux; }
 
     // Of the specializations of template e that fit `args`, the most specialized one, or e itself. `out`: its own arguments.
     NI i32 specialize(i32 e, u32 args_, u32 cls, u32& out) {
         i32 best = -1; u32 bestp = 0; out = args_; const u32 kind = en(e).kind == E_CLASS ? E_SPEC : E_VARSPEC; const Keep k = outside(true);
         for (i32 i = find(en(e).scope, en(e).h); i >= 0; i = en(i).next) {
-            if (en(i).kind != kind || !spec_args(i) || (kind == E_SPEC && !en(i).body && find_body(i))) continue;
+            if (en(i).kind != kind || !spec_args(i)) continue;
             const u32 sb = bad; const char* sm = msg; bad = 0; const Ent& x = en(i); u32 p = spec_args(i); Scope s{ x.ntp ? i : -1, x.ntp ? holes(i) : 0, cls, x.ns };
             u32 P = args(p, s); if (P) P = bind(e, P, cls, spec_args(i)); bool ok = P && !bad; List32 b(*this, true); u32 a = 0;
             if (ok && !x.ntp) ok = P == args_;
@@ -287,12 +303,12 @@ struct Sema : Index {
                 if (ok) { a = mklist(b, x.ntp); s.ta = a; p = spec_args(i); u32 Q = args(p, s); if (Q) Q = bind(e, Q, cls, p); ok = Q == args_ && !bad; } // fill in and compare: this is where SFINAE happens
             }
             bad = sb; msg = sm; if (!ok) continue;
-            if (best >= 0) { List32 c(*this, true); if (en(best).ntp == 0) continue; if (x.ntp && !unify_list(bestp, P, c)) continue; }
+            if (best >= 0 && P == bestp) { if (!x.body || en(best).body) continue; } // declared more than once: the one with a body counts, in whatever order the threads added them
+            else if (best >= 0) { List32 c(*this, true); if (en(best).ntp == 0) continue; if (x.ntp && !unify_list(bestp, P, c)) continue; }
             best = i; bestp = P; out = a;
         }
         back(k); return best < 0 ? e : best;
     }
-    NI bool find_body(i32) const { return false; }
     NI bool define(u32 t) { // finds the definition of a class type; false if there is none
         if (D->sel[t]) return true; const Type x = ty(t); if (x.k != K_CLASS || x.dep) return false;
         if (low()) { err(0, "templates nested too deeply"); return false; }
@@ -364,6 +380,7 @@ struct Sema : Index {
             else if (h == h_wchar_t) b = K_WCHAR; else if (h == h_char16_t) b = K_CHAR16; else if (h == h_char32_t) b = K_CHAR32;
             else if (b || t || un || si || lg || sh || i) break;
             else if (h == h_class || h == h_struct || h == h_union || h == h_enum) {
+                const i32 ld = local_def(p); if (ld >= 0) { t = local_type(p, s, ld); if (!t) return 0; continue; }
                 p++; if (isk(p, h_class) || isk(p, h_struct)) p++;
                 if (isp(p, '{')) { Name n = lookup(mix(0xA0A0, p), s, true); if (n.kind != N_TYPE) return err(p, "unnamed type not found"); t = n.t; p = tk(p).match; continue; }
                 Name n = name(p, s, true); if (n.kind != N_TYPE) return err(p, "type not found"); t = n.t;
@@ -431,10 +448,14 @@ struct Sema : Index {
     }
     NI u32 underlying(u32 t) { t = nocv(t); if (ty(t).k != K_ENUM) return 0; const Ent& e = en((i32)ty(t).a); if (!e.init) return K_INT; u32 p = e.init; Scope s{ -1, 0, ty(t).own, e.ns }; return nocv(ptype(p, s)); }
     HD bool in_parens(u32 init) const { return init && isp(init, '(') && !isp(init - 1, '='); } // T x(1);
+    NI u32 counted(u32 t, u32 init, const Scope& s) { // T x[] = ...: the array gets as many items as it is given
+        if (ty(nocv(t)).k != K_UARR) return t; const u32 el = ty(nocv(t)).a; u32 q = init; const bool br = isp(q, '{'); if (br && !(tk(q + 1).kind == T_STR && ty(nocv(el)).k <= K_CHAR32 && !is_ptr(el))) return mk(K_ARR, el, count_list(q, s)); q += br;
+        const Val v = expr(q, s, 1); return !bad && v.t && is_arr(v.t) ? mk(K_ARR, el, ty(nocv(v.t)).n) : t;
+    }
     NI u32 var_type(const Name& n) {
         const Ent& x = en(n.e); if (x.kind == E_ENUMR) return mk(K_ENUM, x.aux, 0, 0, n.cls); if (x.flags & F_LAMBDA) return (u32)la(n.cls, LA_CAPS);
         u32 a = n.args; i32 e = n.e; if (n.args && (x.flags & F_TEMPLATE)) e = specialize(n.e, n.args, n.cls, a);
-        Scope s = scope_of(e, n.cls, a); u32 p = en(e).type, nm = 0; const Keep k = outside(true); u32 t = specs(p, s); if (t) { if (en(e).decl) p = en(e).decl; t = in_parens(en(e).init) ? declarator_result(p, t, s) : declarator(p, t, s, nm); } if (has_auto(t) && en(e).init) { u32 q = en(e).init; const bool br = isp(q, '{'); const Val v = expr(br ? ++q : q, s, 1); t = auto_type(t, v, en(e).name); } back(k);
+        Scope s = scope_of(e, n.cls, a); u32 p = en(e).type, nm = 0; const Keep k = outside(true); u32 t = specs(p, s); if (t) { if (en(e).decl) p = en(e).decl; t = in_parens(en(e).init) ? declarator_result(p, t, s) : declarator(p, t, s, nm); } if (has_auto(t) && en(e).init) { u32 q = en(e).init; const bool br = isp(q, '{'); const Val v = expr(br ? ++q : q, s, 1); t = auto_type(t, v, en(e).name); } if (t && en(e).init) t = counted(t, en(e).init, s); back(k);
         if (t && (en(e).flags & F_CONSTEXPR)) t = mkcv(t, 1); return t;
     }
     NI Val var_value(const Name& n, u32 at) {

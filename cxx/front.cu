@@ -2,7 +2,7 @@
 #include "front/main.cuh"
 int main(int ac, char** av) {
     Front f{}; std::vector<const char*> a;
-    for (int i = 1; i < ac; i++) if (!strcmp(av[i], "--cpu")) f.m.cpu = true; else if (!strcmp(av[i], "--stack") && i + 1 < ac) f.stack = (u32)atoi(av[++i]); else if (!strcmp(av[i], "--all")) f.show = ~0u; else a.push_back(av[i]);
+    for (int i = 1; i < ac; i++) if (!strcmp(av[i], "--cpu")) f.m.cpu = true; else if (!strcmp(av[i], "--stack") && i + 1 < ac) f.stack = (u32)atoi(av[++i]); else if (!strcmp(av[i], "--order") && i + 1 < ac) f.m.order = atoi(av[++i]); else if (!strcmp(av[i], "--all")) f.show = ~0u; else a.push_back(av[i]);
     if (a.empty()) { fprintf(stderr, "front [--cpu] [--all] in.cpp out.c     translates\nfront [--cpu] [--all] in.cpp           only checks the static_asserts\n"); return 2; }
 #ifdef __CUDACC__
     if (!f.m.cpu) CK(cudaDeviceSetLimit(cudaLimitStackSize, STACK));

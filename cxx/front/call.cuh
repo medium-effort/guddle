@@ -2,7 +2,7 @@
     static constexpr int MAXA = 12; // most arguments of a call
     using Args = Room<Val, MAXA>;
     struct Pick { i32 e; u32 cls, args, pt; int n, cost[MAXA + 1]; bool amb; };
-    struct Set { i32 head[8]; u32 cls[8]; int n; u32 one, inh; bool whole; }; // inh: a bit for constructors that come from a base class
+    static constexpr int MAXH = 16; struct Set { i32 head[MAXH]; u32 cls[MAXH]; int n; u32 one, inh; bool whole; }; // inh: a bit for constructors that come from a base class
     // // functions of one name; each head starts a chain. one: a bit for each head that stands alone: a friend defined inside a class
     enum : int { NO = -1, PROMOTE = 16, CONVERT = 32, USER = 256, DOTDOT = 4096 };
 
@@ -72,9 +72,9 @@
         for (u32 i = 0; i < ln(P); i++) {
             const u32 t = li(P, i); if (ty(t).k != K_EXPAND) { if (k < n && !deduce(t, a[k], b, true)) return 0; k++; continue; }
             if (i + 1 < ln(P)) continue; // a pack that is not last is not deduced
-            u32 own = 0xFFFFFFFFu; const u32 pat = ty(t).a; pack_of(pat, own); if (own >= MAXT) return 0; List32 got(*this); u32 c = 0;
-            for (; k < n; k++) { List32 z(*this); for (u32 j = 0; j < MAXT; j++) z[j] = b[j]; z[own] = 0; if (!deduce(pat, a[k], z, true) || c >= MAXT) return 0; got[c++] = z[own]; for (u32 j = 0; j < MAXT; j++) if (j != own) b[j] = z[j]; }
-            if (!b[own]) b[own] = mk(K_PACK, 0, 0, mklist(got, c));
+            const u32 pat = ty(t).a; Packs w(*this, pat); if (!w.n || bad) return 0; u32 c = 0;
+            for (; k < n; k++) { List32 z(*this); for (u32 j = 0; j < MAXT; j++) z[j] = w.has(j) ? 0 : b[j]; if (!deduce(pat, a[k], z, true) || c >= MAXT) return 0; w.take(z, c++); for (u32 j = 0; j < MAXT; j++) if (!w.has(j)) b[j] = z[j]; }
+            for (int j = 0; j < w.n; j++) if (!b[w.at[j]]) b[w.at[j]] = mk(K_PACK, 0, 0, mklist(w.got + j * MAXT, c));
         }
         for (u32 i = 0; i < x.ntp; i++) {
             const TPar& T = tp(e, i); if (b[i]) { if (T.kind == 1 && ty(b[i]).k == K_VALUE) { b[i] = to_param(e, i, b, cls); if (!b[i]) return 0; } continue; } if (T.pack) { b[i] = mk(K_PACK, 0, 0, mklist(b, 0)); continue; }
@@ -119,9 +119,15 @@
         }
         if (B.k == K_MEMPTR) return a == K_NULLPTR || (v.known && !v.v && v.lit) ? CONVERT : NO; if (B.k == K_NULLPTR) return v.known && !v.v && v.lit ? CONVERT : NO; return NO;
     }
+    NI bool narrows(const Val& v, u32 to) { // would { v } lose something as a `to`? Then it is an error
+        const u32 a = decay(v.t), b = nocv(to), x = is_enum(a) ? underlying(a) : a; if (ty(b).k == K_BOOL && (ty(a).k == K_PTR || ty(a).k == K_MEMPTR)) return true; if (!is_arith(x) || !is_arith(b) || x == b) return false;
+        if (is_float(b)) return is_float(x) ? ty(b).k == K_FLOAT && ty(x).k != K_FLOAT && !v.known : !v.known; if (is_float(x)) return true; if (v.known) return fit(v.v, b) != v.v || (v.v < 0 && is_unsigned(x) != is_unsigned(b)); if (ty(b).k == K_BOOL) return true;
+        u32 al; const u32 sa = sizeof_type(x, 0, al), sb = sizeof_type(b, 0, al); return is_unsigned(b) ? !is_unsigned(x) || sb < sa : is_unsigned(x) ? sb <= sa : sb < sa;
+    }
     NI int rank_list(const Val& v, u32 to) { // { ... } given to a parameter; v.e is its token
         if (const u32 el = list_elem(to)) return isref(to) && ty(to).k == K_LREF && cvof(ty(to).a) != 1 ? NO : rank_values(v, el); const u32 p = (u32)v.e, e = tk(p).match; u32 t = nocv(noref(to)); if (is_class(t) && takes_ctors(t)) { Pick k; if (list_ctor(t, v, k)) return USER + (ty(to).k == K_LREF ? 2 : 0); if (stopped()) return NO; } if (isref(to) && ty(to).k == K_LREF && cvof(ty(to).a) != 1) return NO; Args a(*this); int n = 0; const bool em = emit; emit = false; const u32 sb = bad; const char* sm = msg; bad = 0; const int pk = packi; packi = v.pk; list(p + 1, e, v.s, a, n); packi = pk; emit = em; const bool ok = !bad; bad = sb; msg = sm; if (!ok) return NO;
         const int l = ty(to).k == K_LREF ? 2 : 0; // T&& fits a new object better than const T&
+        if (ty(t).k == K_ARR) { if ((u32)n > ty(t).n) return NO; int w = 0; for (int i = 0; i < n; i++) { const int c = rank(a[i], ty(t).a); if (c < 0 || narrows(a[i], ty(t).a)) return NO; if (c > w) w = c; } return w + l; }
         if (ty(t).k != K_CLASS) { if (n > 1) return NO; const int c = n ? rank(a[0], t) : 0; return c < 0 ? NO : c + l; } if (n == 1 && nocv(a[0].t) == t) return l; Pick k; if (ctor(t, a, n, k, true, false)) return USER + l; return aggregate(t) ? USER + l : NO;
     }
     NI int conv_fn(const Val& v, u32 to, Pick* out, bool expl = false) { // conversion functions of v's class and its bases
@@ -171,9 +177,10 @@
         return any;
     }
     NI bool explicit_(i32 e, u32 cls) { const Ent& x = en(e); if (x.flags & F_EXPLICIT) return true; (void)cls; return false; } // explicit(condition) is checked by the caller through SFINAE overloads
-    NI void add_head(Set& s, i32 e, u32 cls, bool one = false) const { if (e < 0 || s.n >= 8) return; for (int i = 0; i < s.n; i++) if (s.head[i] == e && (s.one >> i & 1) == (u32)one && s.cls[i] == cls) return; if (one) s.one |= 1u << s.n; s.head[s.n] = e; s.cls[s.n++] = cls; }
+    NI void add_head(Set& s, i32 e, u32 cls, bool one = false) { if (e < 0) return; for (int i = 0; i < s.n; i++) if (s.head[i] == e && (s.one >> i & 1) == (u32)one && s.cls[i] == cls) return; if (s.n >= MAXH) { full = true; err(1, "this name comes from too many classes or namespaces"); return; } if (one) s.one |= 1u << s.n; s.head[s.n] = e; s.cls[s.n++] = cls; }
+    NI void all_of(Set& s, const Name& n, u64 h) { if (n.at) in_scope(s, n.at, h, n.in); else in_scope(s, n.cls ? en(def_of(n.cls)).sub : en(n.e).scope, h, n.cls); } // every function that this name can mean
     NI void in_scope(Set& s, u64 scope, u64 h, u32 cls, int depth = 0) { // functions h in this namespace or class, also those brought in by `using`
-        const i32 e = find(scope, h); bool f = false; for (i32 i = e; i >= 0; i = en(i).next) { if (en(i).kind == E_FUNC) f = true; if (en(i).kind == E_USING && depth < 4) { u32 p = en(i).type; const Name n = name(p, Scope{ -1, 0, cls, en(i).ns }, false); if (n.kind == N_ENT || n.kind == N_TMPL) in_scope(s, en(n.e).scope, h, n.cls, depth + 1); } } if (f) add_head(s, e, cls);
+        const i32 e = find(scope, h); bool f = false; for (i32 i = e; i >= 0; i = en(i).next) { if (en(i).kind == E_FUNC) f = true; if (en(i).kind == E_USING && depth < 4) { const Scope us{ -1, 0, cls, en(i).ns }; const int pk = packi, c = using_packs(i, us); for (int j = 0; j < (c < 0 ? 1 : c); j++) { if (c >= 0) packi = j; u32 p = en(i).type; const Name n = name(p, us, false); if (n.kind == N_ENT || n.kind == N_TMPL) in_scope(s, en(n.e).scope, h, n.cls, depth + 1); } packi = pk; } } if (f) add_head(s, e, cls);
         if (!cls && depth < 4) for (i32 u = find(scope, H("using namespace")); u >= 0; u = en(u).next) if (en(u).sub) in_scope(s, en(u).sub, h, 0, depth + 1);
     }
     NI void near_(Set& s, u32 t, u64 h, int depth = 0) { // functions in the namespaces that belong to an argument's type
