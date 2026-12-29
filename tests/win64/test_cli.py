@@ -164,6 +164,8 @@ def objects(d):
 def main():
     temp = pathlib.Path(tempfile.gettempdir())
     before = set(temp.glob("gpu2exe_*"))
+    if "--server" in sys.argv:  # run the same checks through the background process
+        subprocess.run([str(GPU2EXE), "--server-start"], check=True)
     with tempfile.TemporaryDirectory(prefix="gpu2exe test ") as t:
         d = pathlib.Path(t)  # the folder name contains spaces on purpose
         (d / "hello.c").write_text(HELLO)
@@ -210,7 +212,8 @@ def main():
         ] + [(mistake, d, *m) for m in MISTAKES]
         with concurrent.futures.ThreadPoolExecutor(3) as pool:  # each compile needs its own GPU memory
             results = list(pool.map(lambda j: j[0](*j[1:]), jobs))
-    results.append(("temporary files are removed", not set(temp.glob("gpu2exe_*")) - before, ""))
+    left = [p for p in set(temp.glob("gpu2exe_*")) - before if p.is_dir()]  # files belong to a background process
+    results.append(("temporary files are removed", not left, left))
     failed = 0
     for name, ok, detail in results:
         print(f"ok      {name}" if ok else f"FAILED  {name}\n        {detail}")

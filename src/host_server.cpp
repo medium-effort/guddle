@@ -1,0 +1,310 @@
+#include "host_server.hpp"
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <io.h>
+#include <mutex>
+#include "platform_stat.hpp"
+
+#pragma comment(lib, "advapi32.lib")
+
+namespace host_server {
+namespace {
+
+constexpr DWORD IDLE_MS = 15 * 60 * 1000;    // stop after 15 minutes without a compile
+constexpr DWORD MESSAGE_MS = 10 * 1000;      // a command must send its request, and read the answer, in this time
+constexpr DWORD START_MS = 30 * 1000;
+constexpr uint32_t MAX_MESSAGE = 256u << 20;
+
+HANDLE g_pipe = INVALID_HANDLE_VALUE;        // background process only
+std::mutex g_answer_mutex;
+bool g_answered = true;
+
+std::string exe_path() {
+    char buf[32768];
+    const DWORD n = GetModuleFileNameA(nullptr, buf, sizeof(buf));
+    return n < sizeof(buf) ? std::string(buf, n) : std::string();
+}
+
+std::string user_sid() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
+    alignas(TOKEN_USER) char buf[512];
+    DWORD n = 0;
+    std::string r;
+    if (GetTokenInformation(token, TokenUser, buf, sizeof(buf), &n)) {
+        char* s = nullptr;
+        if (ConvertSidToStringSidA(((TOKEN_USER*)buf)->User.Sid, &s)) { r = s; LocalFree(s); }
+    }
+    CloseHandle(token);
+    return r;
+}
+
+// A normal program must not be able to use an administrator's process, so those never take part.
+bool is_elevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return true;
+    TOKEN_ELEVATION e{};
+    DWORD n = 0;
+    const bool ok = GetTokenInformation(token, TokenElevation, &e, sizeof(e), &n) != 0;
+    CloseHandle(token);
+    return !ok || e.TokenIsElevated != 0;
+}
+
+// The same for all commands of one user, session and build of gpu2exe.exe.
+const std::string& instance_name() {
+    static const std::string name = [] {
+        const std::string exe = exe_path();
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        GetFileAttributesExA(exe.c_str(), GetFileExInfoStandard, &a);
+        DWORD session = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &session);
+        const std::string key = user_sid() + "|" + std::to_string(session) + "|" + exe + "|" + std::to_string(a.nFileSizeLow) + "|" +
+                                std::to_string(a.ftLastWriteTime.dwHighDateTime) + "|" + std::to_string(a.ftLastWriteTime.dwLowDateTime);
+        uint64_t h = 14695981039346656037ull;
+        for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
+        char buf[32];
+        snprintf(buf, sizeof(buf), "gpu2exe-%016llx", (unsigned long long)h);
+        return std::string(buf);
+    }();
+    return name;
+}
+std::string pipe_name() { return "\\\\.\\pipe\\" + instance_name(); }
+std::string stop_event_name() { return "Local\\" + instance_name() + "-stop"; }
+
+// Access for the current user only.
+struct OwnerOnly {
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+    bool ok;
+    OwnerOnly() {
+        const std::string sid = user_sid();
+        ok = !sid.empty() && ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            ("O:" + sid + "D:P(A;;GA;;;" + sid + ")").c_str(), SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr);
+    }
+    ~OwnerOnly() { if (sa.lpSecurityDescriptor) LocalFree(sa.lpSecurityDescriptor); }
+};
+
+bool owned_by_us(HANDLE h) {
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS) return false;
+    char* s = nullptr;
+    const bool same = ConvertSidToStringSidA(owner, &s) && user_sid() == s;
+    if (s) LocalFree(s);
+    LocalFree(sd);
+    return same;
+}
+
+// Reads or writes exactly n bytes; fails after `timeout` ms without progress.
+bool transfer(HANDLE h, void* data, size_t n, bool write, DWORD timeout) {
+    HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return false;
+    char* p = (char*)data;
+    bool ok = true;
+    while (n > 0 && ok) {
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        const DWORD part = (DWORD)(n < (1u << 20) ? n : (1u << 20));
+        DWORD done = 0;
+        const BOOL now = write ? WriteFile(h, p, part, nullptr, &ov) : ReadFile(h, p, part, nullptr, &ov);
+        if (!now && GetLastError() != ERROR_IO_PENDING) { ok = false; break; }
+        if (WaitForSingleObject(ev, timeout) != WAIT_OBJECT_0) CancelIoEx(h, &ov);
+        ok = GetOverlappedResult(h, &ov, &done, TRUE) && done > 0;
+        p += done;
+        n -= done;
+    }
+    CloseHandle(ev);
+    return ok;
+}
+bool send(HANDLE h, const std::string& s, DWORD timeout) {
+    uint32_t n = (uint32_t)s.size();
+    return s.size() <= MAX_MESSAGE && transfer(h, &n, 4, true, timeout) && transfer(h, (void*)s.data(), n, true, timeout);
+}
+bool receive(HANDLE h, std::string& s, DWORD timeout) {
+    uint32_t n = 0;
+    if (!transfer(h, &n, 4, false, timeout) || n > MAX_MESSAGE) return false;
+    s.resize(n);
+    return transfer(h, &s[0], n, false, timeout);
+}
+
+bool spawn(DWORD* pid, HANDLE* process) {
+    const std::string exe = exe_path();
+    std::string cmd = "\"" + exe + "\" --server-run";
+    char temp[MAX_PATH + 1] = "";
+    GetTempPathA(sizeof(temp), temp); // its current folder cannot be deleted, so do not use the user's
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    if (!CreateProcessA(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, temp, &si, &pi) &&
+        !CreateProcessA(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, flags, nullptr, temp, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    if (pid) *pid = pi.dwProcessId;
+    if (process) *process = pi.hProcess; else CloseHandle(pi.hProcess);
+    return true;
+}
+
+void answer(const std::string& response) {
+    std::lock_guard<std::mutex> lock(g_answer_mutex);
+    if (g_answered) return;
+    g_answered = true;
+    if (send(g_pipe, response, MESSAGE_MS)) { // wait until it has been read, or disconnecting would discard it
+        char c;
+        transfer(g_pipe, &c, 1, false, MESSAGE_MS);
+    }
+    DisconnectNamedPipe(g_pipe);
+}
+
+} // namespace
+
+bool running() { return WaitNamedPipeA(pipe_name().c_str(), 1) || GetLastError() == ERROR_SEM_TIMEOUT; }
+
+bool call(const std::string& request, std::string& response) {
+    if (is_elevated()) return false;
+    HANDLE h;
+    while ((h = CreateFileA(pipe_name().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr)) == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_PIPE_BUSY) return false;
+        if (!WaitNamedPipeA(pipe_name().c_str(), 60 * 1000) && GetLastError() != ERROR_SEM_TIMEOUT) return false; // another compile is running
+    }
+    const bool ok = owned_by_us(h) && send(h, request, MESSAGE_MS) && receive(h, response, INFINITE);
+    CloseHandle(h);
+    return ok;
+}
+
+bool start() {
+    if (is_elevated()) {
+        fprintf(stderr, "gpu2exe: error: the background process does not run as administrator; use a normal command prompt\n");
+        return false;
+    }
+    if (running()) return true;
+    HANDLE process = nullptr;
+    if (!spawn(nullptr, &process)) { fprintf(stderr, "gpu2exe: error: cannot start the background process\n"); return false; }
+    const ULONGLONG t0 = GetTickCount64();
+    bool ok = false;
+    while (!(ok = running()) && GetTickCount64() - t0 < START_MS && WaitForSingleObject(process, 10) == WAIT_TIMEOUT) {}
+    if (!ok) {
+        TerminateProcess(process, 1);
+        fprintf(stderr, "gpu2exe: error: the background process did not start\n");
+    }
+    CloseHandle(process);
+    return ok;
+}
+
+bool stop() {
+    HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, stop_event_name().c_str());
+    if (!ev) return true; // not running
+    SetEvent(ev);
+    CloseHandle(ev);
+    const ULONGLONG t0 = GetTickCount64();
+    while (GetTickCount64() - t0 < 10 * 1000) { // the event disappears with the process
+        Sleep(20);
+        ev = OpenEventA(SYNCHRONIZE, FALSE, stop_event_name().c_str());
+        if (!ev) return true;
+        CloseHandle(ev);
+    }
+    return false;
+}
+
+static DWORD WINAPI stop_thread(void* ev) {
+    WaitForSingleObject((HANDLE)ev, INFINITE);
+    TerminateProcess(GetCurrentProcess(), 0); // nothing to clean up, and a compile may be running
+    return 0;
+}
+
+int serve(const Handler& handler) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); // no message boxes
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    if (is_elevated()) return 1;
+    OwnerOnly access;
+    if (!access.ok) return 1;
+
+    // The process that this one replaces may need a moment to disappear.
+    for (int tries = 0; tries < 500; tries++) {
+        g_pipe = CreateNamedPipeA(pipe_name().c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                                  PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                  1, 1 << 16, 1 << 16, 0, &access.sa);
+        if (g_pipe != INVALID_HANDLE_VALUE) break;
+        Sleep(20);
+    }
+    if (g_pipe == INVALID_HANDLE_VALUE) return 1;
+    HANDLE stop_ev = CreateEventA(&access.sa, TRUE, FALSE, stop_event_name().c_str());
+    if (!stop_ev) return 1;
+    CloseHandle(CreateThread(nullptr, 0, stop_thread, stop_ev, 0, nullptr));
+
+    HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    while (true) {
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        ResetEvent(ev);
+        if (!ConnectNamedPipe(g_pipe, &ov)) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(ev, IDLE_MS) != WAIT_OBJECT_0) return 0; // idle for too long
+                DWORD n = 0;
+                if (!GetOverlappedResult(g_pipe, &ov, &n, FALSE)) { DisconnectNamedPipe(g_pipe); continue; }
+            } else if (err != ERROR_PIPE_CONNECTED) {
+                DisconnectNamedPipe(g_pipe);
+                continue;
+            }
+        }
+        std::string request;
+        if (!receive(g_pipe, request, MESSAGE_MS)) { DisconnectNamedPipe(g_pipe); continue; }
+        g_answered = false;
+        answer(handler(request));
+    }
+}
+
+void answer_and_replace(const std::string& response) {
+    answer(response);
+    CloseHandle(g_pipe);
+    spawn(nullptr, nullptr);
+}
+
+} // namespace host_server
+
+// ---- stat() for platform.hpp ----
+
+// Fills in what identifies a file's contents. Used to decide whether a cached copy is still right, so
+// it must notice every change:
+// - st_mtim has the full 100 ns precision of the file system.
+// - st_ino also covers the change time, which programs that restore old time stamps do not reset.
+// - Time stamps advance in steps of up to 16 ms (2 s on FAT). A file that changed this recently could change
+//   again without a new time stamp, so it gets a time that never compares equal.
+static bool fill_stat(HANDLE h, PlatStat* out) {
+    BY_HANDLE_FILE_INFORMATION bi;
+    FILE_BASIC_INFO fb;
+    if (!GetFileInformationByHandle(h, &bi) || !GetFileInformationByHandleEx(h, FileBasicInfo, &fb, sizeof(fb))) return false;
+    const int64_t EPOCH = 116444736000000000ll; // 1601 -> 1970
+    const int64_t mtime = fb.LastWriteTime.QuadPart;
+    out->dir = (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->dev = bi.dwVolumeSerialNumber;
+    out->ino = ((uint64_t)bi.nFileIndexHigh << 32 | bi.nFileIndexLow) ^ ((uint64_t)fb.ChangeTime.QuadPart * 0x9E3779B97F4A7C15ull);
+    out->size = (int64_t)((uint64_t)bi.nFileSizeHigh << 32 | bi.nFileSizeLow);
+    out->mtime_sec = (mtime - EPOCH) / 10000000;
+    out->mtime_nsec = (long)((mtime - EPOCH) % 10000000 * 100);
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    const int64_t now = (int64_t)((uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime);
+    const int64_t recent = mtime % 10000000 == 0 ? 40000000 : 1000000; // 4 s for whole seconds, else 0.1 s
+    if (now - mtime < recent) {
+        static std::atomic<long> unique{0};
+        out->mtime_nsec = 1000000000 + unique.fetch_add(1) % 1000000000;
+    }
+    return true;
+}
+
+bool plat_stat_path(const char* path, PlatStat* out) {
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const bool ok = fill_stat(h, out);
+    CloseHandle(h);
+    return ok;
+}
+bool plat_stat_fd(int fd, PlatStat* out) { return fill_stat((HANDLE)_get_osfhandle(fd), out); }

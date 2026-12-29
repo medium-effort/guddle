@@ -1,6 +1,7 @@
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
 #include "host_link.hpp"
+#include "host_server.hpp"
 #include <future>
 #include <chrono>
 #include <filesystem>
@@ -11,14 +12,6 @@
 #include <functional>
 #include <mutex>
 #include <errno.h>
-#if !defined(_WIN32)
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
-#endif
 
 static std::string self_exe_path() {
 #if defined(_WIN32)
@@ -153,6 +146,8 @@ static void print_usage(FILE* fp) {
         "  -shared                Make a DLL\n"
         "  -Wl,/<option>          Pass an option to Microsoft's linker\n"
         "  --profile              Show how long each step takes\n"
+        "  --server-start         Keep gpu2exe ready in the background, which makes every compile faster\n"
+        "  --server-stop          Stop that (also happens after 15 minutes without a compile)\n"
         "  --version, -h, --help\n"
         "\n"
         "Optimization and warning options such as -O2 and -Wall are accepted and ignored.\n"
@@ -168,8 +163,6 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
-        if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
-        if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
         if (a == "--version") { printf("gpu2exe " GPU2EXE_VERSION "\n"); exit(0); }
         if (a == "-E" || a == "-S" || a == "-M" || a == "-MM" || a == "-m32") {
             fprintf(stderr, "gpu2exe: error: option %s is not supported\n", a.c_str());
@@ -436,6 +429,7 @@ static std::function<std::string(uint32_t)> g_tu_name;     // source file of a T
 
 static std::function<std::string(const std::string&)> g_find_marked_line; // "file:line: " of a marked line
 static std::string g_tmp_dir;                              // object files on their way to the linker
+static void (*g_before_fatal_exit)() = nullptr;            // set in the background process
 
 void compile_fatal(const std::string& msg) {
     fprintf(stderr, "gpu2exe: error: %s\n", msg.c_str());
@@ -443,6 +437,7 @@ void compile_fatal(const std::string& msg) {
     if (!g_tmp_dir.empty()) { std::error_code ec; std::filesystem::remove_all(g_tmp_dir, ec); }
     fflush(stdout);
     fflush(stderr);
+    if (g_before_fatal_exit) g_before_fatal_exit();
     _exit(1);
 }
 
@@ -457,7 +452,9 @@ void compile_fatal_tu(uint32_t tu_in_wave, const std::string& msg) {
     compile_fatal((g_tu_name ? g_tu_name(tu_in_wave) + ": " : std::string()) + msg);
 }
 
-static int run_compile(const CliOpts& opt, DaemonState* daemon) {
+// `exit_when_done`: end the process after a successful compile instead of returning.
+static int run_compile(const CliOpts& opt, DaemonState* daemon, bool exit_when_done = true) {
+    struct ForgetLocals { ~ForgetLocals() { g_remove_outputs = nullptr; g_tu_name = nullptr; g_find_marked_line = nullptr; } } forget_locals;
     int out_dir_fd = -1;
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
         out_dir_fd = ::open(opt.out_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1067,325 +1064,171 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         return 0;
     }
 
-    // Fast teardown on cold start (skips ~100-170ms of CUDA context/pool teardown & C++ static destructors!)
-    if (!getenv("GPUCC_CLEAN_EXIT")) {
-        _exit(0);
-    }
-
+    // Nothing is freed here: the process is about to end, and that takes care of it much faster.
+    if (exit_when_done) _exit(0);
     join_bg_pin();
-    if (local_ts.d_src) cudaFree(local_ts.d_src);
-    if (local_ts.d_kind) {
-        cudaFree(local_ts.d_kind); cudaFree(local_ts.d_off); cudaFree(local_ts.d_len); cudaFree(local_ts.d_val);
-        cudaFree(local_ts.d_flags); cudaFree(local_ts.d_match); cudaFree(local_ts.d_depth); cudaFree(local_ts.d_line);
-    }
-    if (d_tu_pch_id) cudaFree(d_tu_pch_id);
-    gpu_release_multi_pch(local_pch_ctx);
-    cudaFree(d_tus);
-    if (h_pinned[0]) { if (h_pinned_registered) cudaHostUnregister(h_pinned[0]); if (h_pinned_is_mmap) ::munmap(h_pinned[0], h_pinned_cap); else cudaFreeHost(h_pinned[0]); }
-    if (h_pinned[1]) { if (h_pinned_registered) cudaHostUnregister(h_pinned[1]); if (h_pinned_is_mmap) ::munmap(h_pinned[1], h_pinned_cap); else cudaFreeHost(h_pinned[1]); }
-    gpu_arch_d_release_pool();
-    gpu_frontend_release_cache();
-    HostVfsBuilder::free_gpu(vfs);
     return 0;
 }
 
 // ============================================================
-// Resident GPU Compiler Daemon & Ultra-Fast Unix-Socket Client
-// Turns 400-570ms CUDA startup into <0.5ms IPC!
-// (POSIX only for now: Unix sockets, fork/setsid, memfd.)
+// Compiling in the background process (see host_server.hpp)
 // ============================================================
-#if !defined(_WIN32)
-static constexpr uint32_t DAEMON_MAGIC = 0x47505543u; // "GPUC"
-static constexpr uint32_t DCMD_COMPILE = 1u;
-static constexpr uint32_t DCMD_STOP    = 2u;
+static const char* const FORWARDED_ENV[] = {
+    "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH", "GPUCC_KEEP_ASM",
+    "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_NO_ICF", "GPUCC_NO_PAR_SPLIT", "GPUCC_AS", "PATH"
+};
 
-static std::string default_daemon_sock() {
-    if (const char* e = getenv("GPUCC_DAEMON_SOCK")) {
-        if (e[0]) return std::string(e);
+static void put(std::string& b, const std::string& s) {
+    const uint32_t n = (uint32_t)s.size();
+    b.append((const char*)&n, 4);
+    b.append(s);
+}
+static void put(std::string& b, const std::vector<std::string>& v) {
+    put(b, std::to_string(v.size()));
+    for (const auto& s : v) put(b, s);
+}
+struct Reader {
+    const std::string& b;
+    size_t pos = 0;
+    bool ok = true;
+    std::string str() {
+        uint32_t n = 0;
+        if (!ok || b.size() - pos < 4) { ok = false; return {}; }
+        memcpy(&n, b.data() + pos, 4);
+        pos += 4;
+        if (b.size() - pos < n) { ok = false; return {}; }
+        pos += n;
+        return b.substr(pos - n, n);
     }
-    char buf[128];
-    snprintf(buf, sizeof(buf), "/tmp/gpucc_daemon_%u.sock", (unsigned)getuid());
-    return std::string(buf);
+    long long num() { return atoll(str().c_str()); }
+    std::vector<std::string> list() {
+        std::vector<std::string> v;
+        for (long long n = num(); ok && n > 0; n--) v.push_back(str());
+        return v;
+    }
+};
+
+// Everything that run_compile() uses. The linker always runs in the command itself.
+static std::string pack_request(const CliOpts& o) {
+    std::string b;
+    char cwd[4096];
+    put(b, ::getcwd(cwd, sizeof(cwd)) ? cwd : "");
+    for (const char* k : FORWARDED_ENV) { const char* v = getenv(k); put(b, v ? v : ""); }
+    for (const auto* v : {&o.inputs, &o.inc_dirs, &o.after_inc_dirs, &o.defines, &o.force_includes}) put(b, *v);
+    for (const auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc}) put(b, *v);
+    for (long long v : {(long long)o.arch, (long long)o.batch_size, (long long)o.profile, (long long)o.compile_only,
+                        (long long)o.nostdinc, (long long)o.is_c11, (long long)o.compile_flags}) put(b, std::to_string(v));
+    return b;
+}
+static bool unpack_request(const std::string& b, CliOpts& o) {
+    Reader r{b};
+    const std::string cwd = r.str();
+    for (const char* k : FORWARDED_ENV) ::setenv(k, r.str().c_str(), 1);
+    for (auto* v : {&o.inputs, &o.inc_dirs, &o.after_inc_dirs, &o.defines, &o.force_includes}) *v = r.list();
+    for (auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc}) *v = r.str();
+    o.arch = (GpuArchMode)r.num();
+    o.batch_size = (uint32_t)r.num();
+    o.profile = r.num() != 0;
+    o.compile_only = r.num() != 0;
+    o.nostdinc = r.num() != 0;
+    o.is_c11 = r.num() != 0;
+    o.compile_flags = (uint32_t)r.num();
+    return r.ok && r.pos == b.size() && _chdir(cwd.c_str()) == 0;
 }
 
-static bool write_all_fd(int fd, const void* buf, size_t n) {
-    const uint8_t* p = (const uint8_t*)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t w = ::write(fd, p + done, n - done);
-        if (w < 0) { if (errno == EINTR) continue; return false; }
-        if (w == 0) return false;
-        done += (size_t)w;
-    }
+// Runs the compile in the background process. False if there is none or it broke off; the caller then
+// compiles by itself. Also hands over where the linker is, which takes a while to find.
+static bool compile_in_background(const CliOpts& opt, int& rc, host_link::Toolchain* tc) {
+    std::string resp;
+    if (!host_server::call(pack_request(opt), resp)) return false;
+    Reader r{resp};
+    const int code = (int)r.num();
+    const std::string out = r.str(), err = r.str(), linker = r.str();
+    const std::vector<std::string> lib_dirs = r.list();
+    if (!r.ok) return false;
+    rc = code;
+    if (tc) { tc->linker = linker; tc->lib_dirs = lib_dirs; }
+    fwrite(out.data(), 1, out.size(), stdout);
+    fflush(stdout);
+    fwrite(err.data(), 1, err.size(), stderr);
     return true;
 }
 
-static bool read_all_fd(int fd, void* buf, size_t n) {
-    uint8_t* p = (uint8_t*)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = ::read(fd, p + done, n - done);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        done += (size_t)r;
-    }
-    return true;
-}
+// ---- in the background process ----
+static int g_capture[2] = {-1, -1}; // files that receive what a compile prints to stdout and stderr
+static host_link::Toolchain g_toolchain;
 
-static void write_u32(std::vector<uint8_t>& b, uint32_t v) {
-    uint8_t t[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
-    b.insert(b.end(), t, t + 4);
-}
-static void write_str(std::vector<uint8_t>& b, const std::string& s) {
-    write_u32(b, (uint32_t)s.size());
-    b.insert(b.end(), s.begin(), s.end());
-}
-
-static bool read_u32_fd(int fd, uint32_t& out) {
-    uint8_t t[4];
-    if (!read_all_fd(fd, t, 4)) return false;
-    out = (uint32_t)t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
-    return true;
-}
-static bool read_str_fd(int fd, std::string& out) {
-    uint32_t len = 0;
-    if (!read_u32_fd(fd, len) || len > (64u << 20)) return false;
-    out.resize(len);
-    if (len > 0 && !read_all_fd(fd, &out[0], len)) return false;
-    return true;
-}
-
-static int connect_daemon_sock(const std::string& sock_path) {
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (sock_path.size() >= sizeof(addr.sun_path)) { ::close(fd); return -1; }
-    memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-    if (::connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        ::close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-static int run_daemon_client(int argc, char** argv, const std::string& sock_path, bool stop_cmd) {
-    int fd = connect_daemon_sock(sock_path);
-    if (fd < 0 && !stop_cmd) {
-        // Auto-spawn detached resident daemon in background!
-        char exe_path[4096];
-        ssize_t el = ::readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-        if (el > 0) {
-            exe_path[el] = '\0';
-            pid_t pid = ::fork();
-            if (pid == 0) {
-                ::setsid();
-                int devnull = ::open("/dev/null", O_RDWR);
-                if (devnull >= 0) {
-                    ::dup2(devnull, STDIN_FILENO);
-                    ::dup2(devnull, STDOUT_FILENO);
-                    ::dup2(devnull, STDERR_FILENO);
-                    if (devnull > 2) ::close(devnull);
-                }
-                ::unsetenv("GPUCC_DAEMON");
-                char* dargv[] = { exe_path, (char*)"--daemon", (char*)"--daemon-sock", (char*)sock_path.c_str(), nullptr };
-                ::execv(exe_path, dargv);
-                _exit(127);
-            }
-            // Wait up to 10s for daemon socket to come up
-            for (int tries = 0; tries < 2000; tries++) {
-                usleep(5000);
-                fd = connect_daemon_sock(sock_path);
-                if (fd >= 0) break;
-            }
+static std::string finish_response(int rc) {
+    std::string b;
+    put(b, std::to_string(rc));
+    fflush(stdout);
+    fflush(stderr);
+    for (int fd : g_capture) {
+        std::string s;
+        const off_t n = ::lseek(fd, 0, SEEK_END);
+        if (n > 0) {
+            s.resize((size_t)n);
+            ::lseek(fd, 0, SEEK_SET);
+            const ssize_t got = ::read(fd, &s[0], s.size());
+            s.resize(got > 0 ? (size_t)got : 0);
         }
+        _chsize_s(fd, 0);
+        ::lseek(fd, 0, SEEK_SET);
+        put(b, s);
     }
-    if (fd < 0) {
-        if (stop_cmd) return 0; // already stopped
-        fprintf(stderr, "gpucc --client: cannot connect to daemon at %s\n", sock_path.c_str());
-        return 1;
-    }
-
-    std::vector<uint8_t> req;
-    req.reserve(1024);
-    write_u32(req, DAEMON_MAGIC);
-    write_u32(req, stop_cmd ? DCMD_STOP : DCMD_COMPILE);
-
-    if (!stop_cmd) {
-        char cwdbuf[4096];
-        std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
-        write_str(req, cwd);
-
-        static const char* ENV_KEYS[] = {
-            "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-            "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
-        };
-        std::vector<std::pair<std::string, std::string>> envs;
-        for (const char* k : ENV_KEYS) {
-            if (const char* v = getenv(k)) envs.emplace_back(k, v);
-        }
-        write_u32(req, (uint32_t)envs.size());
-        for (const auto& kv : envs) { write_str(req, kv.first); write_str(req, kv.second); }
-
-        write_u32(req, (uint32_t)argc);
-        for (int i = 0; i < argc; i++) write_str(req, argv[i]);
-    }
-
-    if (!write_all_fd(fd, req.data(), req.size())) {
-        ::close(fd);
-        return 1;
-    }
-
-    uint32_t rc_u = 1;
-    std::string out_s, err_s;
-    if (!read_u32_fd(fd, rc_u) || !read_str_fd(fd, out_s) || !read_str_fd(fd, err_s)) {
-        ::close(fd);
-        return 1;
-    }
-    ::close(fd);
-    if (!out_s.empty()) write_all_fd(STDOUT_FILENO, out_s.data(), out_s.size());
-    if (!err_s.empty()) write_all_fd(STDERR_FILENO, err_s.data(), err_s.size());
-    _exit((int)(int32_t)rc_u);
+    put(b, g_toolchain.linker);
+    put(b, g_toolchain.lib_dirs);
+    return b;
 }
 
-static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon);
+// The first compile loads the GPU code and allocates memory, so do one before the first request.
+static void warm_up(DaemonState& state) {
+    const std::string base = plat_temp_dir() + "/gpu2exe_" + std::to_string(::getpid()) + "_warm";
+    { std::ofstream f(base + ".c"); f << "#include <stdio.h>\nint main(void) { return puts(\"\") < 0; }\n"; }
+    CliOpts opt;
+    opt.inputs.push_back(base + ".c");
+    opt.out_file = base + ".obj";
+    opt.compile_only = true;
+    const std::string h = bundled_headers(opt.builtin_inc);
+    if (!h.empty()) opt.after_inc_dirs.push_back(h);
+    run_compile(opt, &state);
+    std::error_code ec;
+    std::filesystem::remove(base + ".c", ec);
+    std::filesystem::remove(base + ".obj", ec);
+    finish_response(0); // forget what it printed
+}
 
-static int run_daemon_server(const std::string& sock_path) {
-    signal(SIGPIPE, SIG_IGN);
-    setenv("CUDA_MODULE_LOADING", "LAZY", 0);
-
-    DaemonState daemon;
-    daemon.init_once();
-
-    ::unlink(sock_path.c_str());
-    int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (srv < 0) { perror("gpucc --daemon socket"); return 1; }
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (sock_path.size() >= sizeof(addr.sun_path)) {
-        fprintf(stderr, "gpucc --daemon: socket path too long\n");
-        ::close(srv);
-        return 1;
+static int run_background_process() {
+    for (int i = 0; i < 2; i++) {
+        const std::string path = plat_temp_dir() + "/gpu2exe_" + std::to_string(::getpid()) + (i ? "_err.txt" : "_out.txt");
+        g_capture[i] = _open(path.c_str(), _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY | _O_TEMPORARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+        if (g_capture[i] < 0 || _dup2(g_capture[i], i + 1) != 0) return 1;
     }
-    memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-    if (::bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        perror("gpucc --daemon bind");
-        ::close(srv);
-        return 1;
-    }
-    if (::listen(srv, 64) != 0) {
-        perror("gpucc --daemon listen");
-        ::close(srv);
-        return 1;
-    }
-
-    int orig_out = ::dup(STDOUT_FILENO);
-    int orig_err = ::dup(STDERR_FILENO);
-    int mf_out = (int)::syscall(SYS_memfd_create, "gpucc_out", 0);
-    int mf_err = (int)::syscall(SYS_memfd_create, "gpucc_err", 0);
-
-    static const char* ENV_KEYS[] = {
-        "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-        "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
-    };
-
-    while (true) {
-        int cfd = ::accept(srv, nullptr, nullptr);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        uint32_t magic = 0, cmd = 0;
-        if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
-            ::close(cfd);
-            continue;
-        }
-        if (cmd == DCMD_STOP) {
-            std::vector<uint8_t> resp;
-            write_u32(resp, 0);
-            write_str(resp, "");
-            write_str(resp, "");
-            write_all_fd(cfd, resp.data(), resp.size());
-            ::close(cfd);
-            break;
-        }
-        if (cmd != DCMD_COMPILE) { ::close(cfd); continue; }
-
-        std::string cwd;
-        uint32_t nenv = 0, rargc = 0;
-        if (!read_str_fd(cfd, cwd) || !read_u32_fd(cfd, nenv)) { ::close(cfd); continue; }
-        std::vector<std::pair<std::string, std::string>> envs(nenv);
-        bool ok = true;
-        for (uint32_t i = 0; i < nenv && ok; i++) ok = read_str_fd(cfd, envs[i].first) && read_str_fd(cfd, envs[i].second);
-        if (ok) ok = read_u32_fd(cfd, rargc);
-        std::vector<std::string> args(rargc);
-        for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
-        if (!ok) { ::close(cfd); continue; }
-
-        // Apply client env & cwd
-        for (const char* k : ENV_KEYS) ::unsetenv(k);
-        for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
-        if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
-
-        // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds (zero memfd_create per call!)
-        if (::ftruncate(mf_out, 0) != 0) {}
-        ::lseek(mf_out, 0, SEEK_SET);
-        if (::ftruncate(mf_err, 0) != 0) {}
-        ::lseek(mf_err, 0, SEEK_SET);
-        fflush(stdout); fflush(stderr);
-        ::dup2(mf_out, STDOUT_FILENO);
-        if (!getenv("GPUCC_DAEMON_DEBUG")) ::dup2(mf_err, STDERR_FILENO);
-
-        std::vector<char*> cargv(rargc);
-        for (uint32_t i = 0; i < rargc; i++) cargv[i] = &args[i][0];
+    static DaemonState state;
+    state.init_once();
+    g_toolchain = host_link::find_toolchain();
+    warm_up(state);
+    // An error in the code ends a compile at once, wherever it is, which can leave anything half done.
+    // So report it, and let a new process take over.
+    g_before_fatal_exit = [] { host_server::answer_and_replace(finish_response(1)); };
+    atexit([] { _exit(1); }); // CUDA_CHECK calls exit(): do not run destructors while threads are busy
+    const int rc = host_server::serve([](const std::string& request) {
         CliOpts opt;
-        int rc = 1;
-        if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
-            print_usage(opt.show_help ? stdout : stderr);
-            rc = opt.show_help ? 0 : 1;
-        } else {
-            rc = run_compile_and_link(opt, &daemon);
-        }
-
-        fflush(stdout); fflush(stderr);
-        ::dup2(orig_out, STDOUT_FILENO);
-        ::dup2(orig_err, STDERR_FILENO);
-
-        auto read_memfd = [](int mfd) -> std::string {
-            off_t sz = ::lseek(mfd, 0, SEEK_END);
-            std::string s;
-            if (sz > 0) {
-                s.resize((size_t)sz);
-                ::lseek(mfd, 0, SEEK_SET);
-                read_all_fd(mfd, &s[0], (size_t)sz);
-            }
-            return s;
-        };
-        std::string out_s = read_memfd(mf_out);
-        std::string err_s = read_memfd(mf_err);
-
-        std::vector<uint8_t> resp;
-        resp.reserve(16 + out_s.size() + err_s.size());
-        write_u32(resp, (uint32_t)(int32_t)rc);
-        write_str(resp, out_s);
-        write_str(resp, err_s);
-        write_all_fd(cfd, resp.data(), resp.size());
-        ::close(cfd);
-    }
-
-    ::close(srv);
-    ::unlink(sock_path.c_str());
-    _exit(0);
+        int code = 1;
+        if (unpack_request(request, opt)) code = run_compile(opt, &state);
+        else fprintf(stderr, "gpu2exe: error: the background process did not understand the request\n");
+        const int left = _chdir(plat_temp_dir().c_str()); // do not keep the user's folder in use
+        (void)left;
+        return finish_response(code);
+    });
+    _exit(rc);
 }
-#endif // !_WIN32
 
-static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
+static int run_compile_and_link(const CliOpts& opt) {
     bool auto_link = !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
                      !has_suffix(opt.out_file, ".o") && !has_suffix(opt.out_file, ".obj");
-    if (!auto_link) return run_compile(opt, daemon);
-
-    // Takes about 60 ms, so do it while the GPU compiles.
-    std::future<host_link::Toolchain> toolchain = std::async(std::launch::async, host_link::find_toolchain);
+    int rc = 0;
+    if (!auto_link) return compile_in_background(opt, rc, nullptr) ? rc : run_compile(opt, nullptr);
 
     static std::atomic<uint64_t> link_seq{0};
     const std::string tmp_dir = plat_temp_dir() + "/gpu2exe_" + std::to_string(::getpid()) + "_" +
@@ -1398,11 +1241,15 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     comp_opt.out_file.clear();
     comp_opt.out_dir = tmp_dir;
 
-    // Prevent run_compile from calling _exit(0) before the linker has run
-    const bool had_clean_exit = (getenv("GPUCC_CLEAN_EXIT") != nullptr);
-    if (!daemon && !had_clean_exit) setenv("GPUCC_CLEAN_EXIT", "1", 1);
-    int rc = opt.inputs.empty() ? 0 : run_compile(comp_opt, daemon);
-    if (!daemon && !had_clean_exit) unsetenv("GPUCC_CLEAN_EXIT");
+    host_link::Toolchain toolchain;
+    if (opt.inputs.empty() || !compile_in_background(comp_opt, rc, &toolchain)) {
+        // Finding the linker takes about 60 ms, so do it while the GPU compiles.
+        std::future<host_link::Toolchain> found = std::async(std::launch::async, host_link::find_toolchain);
+        rc = opt.inputs.empty() ? 0 : run_compile(comp_opt, nullptr, false);
+        toolchain = found.get();
+    } else if (toolchain.linker.empty() || getenv("VCToolsInstallDir") || !std::filesystem::exists(toolchain.linker, ec)) {
+        toolchain = host_link::find_toolchain(); // quick in a developer prompt, whose choice of tools counts
+    }
 
     if (rc == 0) {
         host_link::Options lo;
@@ -1423,7 +1270,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         lo.response_file = tmp_dir + "/link.rsp";
 
         const auto t0 = std::chrono::steady_clock::now();
-        rc = host_link::link(toolchain.get(), lo);
+        rc = host_link::link(toolchain, lo);
         if (opt.profile) {
             const std::chrono::duration<double, std::milli> ms = std::chrono::steady_clock::now() - t0;
             printf("Linking (link.exe): %.1f ms\n", ms.count());
@@ -1432,40 +1279,23 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     }
 
     std::filesystem::remove_all(tmp_dir, ec);
-    if (!daemon && !had_clean_exit) { fflush(stdout); fflush(stderr); _exit(rc); }
     return rc;
 }
 
 int main(int argc, char** argv) {
-    // Check daemon / client / stop mode BEFORE any CUDA initialization (client takes <0.5ms!)
-    bool is_daemon = false, is_client = false, is_stop = false;
-#if defined(_WIN32)
-    for (int i = 1; i < argc; i++) {
-        std::string a = argv[i];
-        if (a == "--daemon" || a == "--client" || a == "--daemon-stop") {
-            fprintf(stderr, "gpu2exe: error: option %s is not supported\n", a.c_str());
-            return 1;
+    if (argc == 2) { // no CUDA needed, except in the background process itself
+        const std::string a = argv[1];
+        if (a == "--server-run") {
+            setenv("CUDA_MODULE_LOADING", "LAZY", 0);
+            return run_background_process();
         }
+        if (a == "--server-start") {
+            if (!host_server::start()) return 1;
+            printf("gpu2exe stays ready in the background. It stops after 15 idle minutes, or with --server-stop.\n");
+            return 0;
+        }
+        if (a == "--server-stop") return host_server::stop() ? 0 : 1;
     }
-    (void)is_daemon; (void)is_client; (void)is_stop;
-#else
-    std::string sock_path = default_daemon_sock();
-    for (int i = 1; i < argc; i++) {
-        std::string a = argv[i];
-        if (a == "--daemon") is_daemon = true;
-        else if (a == "--client") is_client = true;
-        else if (a == "--daemon-stop") is_stop = true;
-        else if (a == "--daemon-sock" && i + 1 < argc) sock_path = argv[++i];
-    }
-    if (!is_daemon && !is_stop && !is_client) {
-        const char* env_d = getenv("GPUCC_DAEMON");
-        if (env_d && env_d[0] && env_d[0] != '0') is_client = true;
-    }
-
-    if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
-    if (is_client) return run_daemon_client(argc, argv, sock_path, false);
-    if (is_daemon) return run_daemon_server(sock_path);
-#endif
 
     // Enable lazy CUDA module loading BEFORE first CUDA runtime call!
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
@@ -1480,5 +1310,8 @@ int main(int argc, char** argv) {
         const std::string h = bundled_headers(resolve_builtin_inc());
         if (!h.empty()) opt.after_inc_dirs.push_back(h);
     }
-    return run_compile_and_link(opt, nullptr);
+    const int rc = run_compile_and_link(opt);
+    fflush(stdout);
+    fflush(stderr);
+    _exit(rc); // skips the slow shutdown of CUDA
 }

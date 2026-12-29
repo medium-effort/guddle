@@ -42,6 +42,7 @@
 #include <intrin.h>
 #include <chrono>
 #include <thread>
+#include "platform_stat.hpp"
 
 typedef int64_t  ssize_t;
 typedef uint32_t dev_t;
@@ -104,7 +105,7 @@ inline ssize_t writev(int fd, const struct iovec* iov, int cnt) {
     return total;
 }
 
-// ---- stat (st_mtim has 1 s resolution here; it only feeds --daemon cache checks) ----
+// ---- stat (see fill_stat in host_server.cpp for how changed files are noticed) ----
 #define S_IFMT  _S_IFMT
 #define S_IFDIR _S_IFDIR
 #define S_IFREG _S_IFREG
@@ -118,26 +119,18 @@ struct stat {
     off_t    st_size;
     struct timespec st_mtim;
 };
-inline void gpucc_fill_stat(const struct _stat64& s, struct stat* out) {
-    out->st_dev = (dev_t)s.st_dev;
-    out->st_ino = (ino_t)s.st_ino;
-    out->st_mode = (unsigned)s.st_mode;
-    out->st_size = (off_t)s.st_size;
-    out->st_mtim.tv_sec = s.st_mtime;
-    out->st_mtim.tv_nsec = 0;
-}
-inline int stat(const char* path, struct stat* out) {
-    struct _stat64 s;
-    if (_stat64(path, &s) != 0) return -1;
-    gpucc_fill_stat(s, out);
+inline int plat_to_stat(bool ok, const PlatStat& s, struct stat* out) {
+    if (!ok) { errno = ENOENT; return -1; }
+    out->st_dev = s.dev;
+    out->st_ino = s.ino;
+    out->st_mode = s.dir ? S_IFDIR : S_IFREG;
+    out->st_size = s.size;
+    out->st_mtim.tv_sec = s.mtime_sec;
+    out->st_mtim.tv_nsec = s.mtime_nsec;
     return 0;
 }
-inline int fstat(int fd, struct stat* out) {
-    struct _stat64 s;
-    if (_fstat64(fd, &s) != 0) return -1;
-    gpucc_fill_stat(s, out);
-    return 0;
-}
+inline int stat(const char* path, struct stat* out) { PlatStat s; return plat_to_stat(plat_stat_path(path, &s), s, out); }
+inline int fstat(int fd, struct stat* out) { PlatStat s; return plat_to_stat(plat_stat_fd(fd, &s), s, out); }
 inline int fstatat(int, const char*, struct stat*, int) { errno = ENOTSUP; return -1; }
 
 // ---- directories ----

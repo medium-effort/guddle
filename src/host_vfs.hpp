@@ -1203,8 +1203,14 @@ struct HostVfsBuilder {
                 if (target >= 0) {
                     resolved_all.push_back(target);
                     if (rq_vec[r].pre_def) resolved_pre.push_back(target);
-                } else if (rq_vec[r].kind == VfsIncReq::INCLUDE && !payloads[fid].incs_ptr) {
-                    payloads[fid].owned_bytes.data()[rq_vec[r].hash_pos] = LINE_MARK;
+                } else if (rq_vec[r].kind == VfsIncReq::INCLUDE) {
+                    FilePayload& pl = payloads[fid];
+                    if (pl.ptr != pl.owned_bytes.data()) { // the cached copy is shared with later compiles
+                        pl.owned_bytes.alloc_uninit(pl.len);
+                        memcpy(pl.owned_bytes.data(), pl.ptr, pl.len);
+                        pl.ptr = pl.owned_bytes.data();
+                    }
+                    pl.owned_bytes.data()[rq_vec[r].hash_pos] = LINE_MARK;
                 }
             }
             file_direct_incs[fid] = std::move(resolved_all);

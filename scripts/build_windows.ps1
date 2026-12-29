@@ -97,7 +97,8 @@ $units = @(
     @{ name = "arch_d";   flags = $gpu + @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2,--device-function-maxrregcount=64") },
     @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") },
     @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") },
-    @{ name = "host_link"; ext = ".cpp"; flags = @("-O2") }
+    @{ name = "host_link"; ext = ".cpp"; flags = @("-O2") },
+    @{ name = "host_server"; ext = ".cpp"; flags = @("-O2") }
 )
 
 # Any header change rebuilds every unit (same granularity as the Makefile).
@@ -133,6 +134,10 @@ if ($failed.Count -gt 0) { throw "Compilation failed: $($failed -join ', ') (ful
 
 $objs = $units | ForEach-Object { "`"$(Join-Path $build "$($_.name).obj")`"" }
 $exe = Join-Path $build "gpu2exe.exe"
+if (Test-Path $exe) {
+    Start-Process $exe "--server-stop" -Wait -WindowStyle Hidden  # a running background process locks the file
+    for ($i = 0; $i -lt 50 -and (Test-Path $exe); $i++) { try { Remove-Item $exe } catch { Start-Sleep -Milliseconds 100 } }
+}
 # setargv.obj expands wildcards such as *.c, which Windows shells leave to the program.
 & $nvcc "-arch=$Arch" @($objs | ForEach-Object { $_.Trim('"') }) -Xlinker setargv.obj -Xlinker /NOIMPLIB -Xlinker /NOEXP -o $exe
 if ($LASTEXITCODE -ne 0) { throw "Link failed" }

@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Checks the background process (gpu2exe --server-start): it must give the same results as a normal
+compile, notice every changed file, and never be the reason that a compile fails.
+
+    python tests/win64/test_server.py
+"""
+import concurrent.futures
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+GPU2EXE = ROOT / "build" / "gpu2exe.exe"
+TESTS = pathlib.Path(__file__).resolve().parent
+
+
+def run(d, *args, exe=GPU2EXE):
+    r = subprocess.run([str(exe), *map(str, args)], cwd=d, capture_output=True, text=True, timeout=60)
+    return r.returncode, r.stdout + r.stderr
+
+
+def used_background(out):
+    return "[Daemon]" in out
+
+
+def exit_code(d, exe):
+    return subprocess.run([str(d / exe)], cwd=d, timeout=20).returncode
+
+
+def main():
+    results = []
+    check = lambda name, ok, detail="": results.append((name, bool(ok), str(detail)[:400]))
+    temp = pathlib.Path(tempfile.gettempdir())
+    run(ROOT, "--server-stop")
+    before = set(temp.glob("gpu2exe_*"))
+    with tempfile.TemporaryDirectory(prefix="gpu2exe server ") as t:
+        d = pathlib.Path(t)
+        many = d / "many"
+        many.mkdir()
+        for i in range(24):  # 16 files or more share precompiled headers
+            (many / f"m{i}.c").write_text(f"#include <stdio.h>\n#include <string.h>\nint f{i}(char *s) {{ return (int)strlen(s) + {i} + printf(\"%d \", {i}); }}\n")
+        (many / "main.c").write_text("".join(f"int f{i}(char *s);\n" for i in range(24)) + "int main(void) { return (" +
+                                     " + ".join(f"f{i}(\"ab\")" for i in range(24)) + ") & 255; }\n")
+
+        # Object files are not compared: the order of functions in them differs from run to run.
+        def behaviour(tag):
+            """Exit code, messages and output of a few programs built now."""
+            r = []
+            for name, src in [*((f, [TESTS / f"{f}.c"]) for f in ("lang", "headers", "runtime", "atomics")), ("many", sorted(many.glob("*.c")))]:
+                r.append(run(d, *src, "-o", f"{tag}_{name}.exe"))
+                if r[-1][0] == 0:
+                    p = subprocess.run([str(d / f"{tag}_{name}.exe")], cwd=d, capture_output=True, text=True, timeout=20)
+                    r.append((name, p.returncode, p.stdout))
+            return r
+
+        cold = behaviour("cold")
+        rc, out = run(d, "--server-start")
+        check("starts", rc == 0, out)
+        check("starting twice is fine", run(d, "--server-start")[0] == 0)
+        warm = [behaviour(f"warm{i}") for i in range(3)]
+        check("programs behave like normally compiled ones, three times", len(cold) == 10 and all(w == cold for w in warm), (cold, warm))
+
+        (d / "hello.c").write_text("int main(void) { return 7; }\n")
+        rc, out = run(d, "--profile", "hello.c", "-o", "hello.exe")
+        check("is really used", rc == 0 and used_background(out) and exit_code(d, "hello.exe") == 7, out)
+
+        # Same size, no pause: only an exact check of the files notices these changes.
+        wrong = []
+        for i in range(10, 40):
+            (d / "value.h").write_text(f"#define VALUE {i}\n")
+            (d / "edit.c").write_text(f"#include \"value.h\"\nint main(void) {{ return VALUE + {i}; }}\n")
+            rc, out = run(d, "edit.c", "-o", "edit.exe")
+            if rc or exit_code(d, "edit.exe") != 2 * i:
+                wrong.append((i, rc, out))
+        check("notices 30 quick edits of the same size", not wrong, wrong)
+
+        time.sleep(0.3)
+        run(d, "edit.c", "-o", "edit.exe")
+        st = os.stat(d / "value.h")
+        (d / "value.h").write_text("#define VALUE 55\n")
+        os.utime(d / "value.h", ns=(st.st_atime_ns, st.st_mtime_ns))
+        run(d, "edit.c", "-o", "edit.exe")
+        check("notices a change behind an old time stamp", exit_code(d, "edit.exe") == 55 + 39, exit_code(d, "edit.exe"))
+
+        (d / "first").mkdir()
+        (d / "second").mkdir()
+        (d / "second" / "pick.h").write_text("#define PICK 2\n")
+        (d / "pick.c").write_text("#include <pick.h>\nint main(void) { return PICK; }\n")
+        picks = []
+        for step in range(3):
+            time.sleep(0.3)
+            if step == 1:
+                (d / "first" / "pick.h").write_text("#define PICK 1\n")
+            if step == 2:
+                (d / "first" / "pick.h").unlink()
+            for _ in range(2):
+                run(d, "-Ifirst", "-Isecond", "pick.c", "-o", "pick.exe")
+                picks.append(exit_code(d, "pick.exe"))
+        check("notices added and removed headers", picks == [2, 2, 1, 1, 2, 2], picks)
+
+        (d / "bad.c").write_text("int main(void) { return nope; }\n")
+        rc, out = run(d, "bad.c", "-o", "bad.exe")
+        check("reports errors", rc == 1 and "not declared: nope" in out and not (d / "bad.exe").exists(), out)
+        check("compiles right after an error", run(d, "hello.c", "-o", "h2.exe")[0] == 0 and exit_code(d, "h2.exe") == 7)
+        for _ in range(100):
+            rc, out = run(d, "--profile", "-c", "hello.c", "-o", "h3.obj")
+            if used_background(out):
+                break
+            time.sleep(0.1)
+        check("is back after an error", used_background(out), out)
+
+        def one(i):
+            (d / f"p{i}.c").write_text(f"int main(void) {{ return {i}; }}\n")
+            return run(d, f"p{i}.c", "-o", f"p{i}.exe")[0] == 0 and exit_code(d, f"p{i}.exe") == i
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            check("eight commands at a time", all(pool.map(one, range(1, 25))))
+
+        sub = d / "sub"
+        sub.mkdir()
+        (sub / "rel.c").write_text("#include \"../value.h\"\nint main(void) { return VALUE; }\n")
+        rc, out = run(sub, "rel.c")
+        check("uses the command's own folder", rc == 0 and exit_code(sub, "rel.exe") == 55, out)
+        try:
+            shutil.rmtree(sub)
+            check("does not keep folders in use", True)
+        except OSError as e:
+            check("does not keep folders in use", False, e)
+
+        # The process disappears in the middle of compiles: the commands must finish by themselves.
+        def survive(i):
+            return run(d, "-c", TESTS / "lang.c", "-o", f"s{i}.obj")
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(survive, i) for i in range(6)]
+            time.sleep(0.1)
+            stopped = run(d, "--server-stop")
+            done = [j.result() for j in jobs]
+        check("commands survive when it is stopped", stopped[0] == 0 and all(r[0] == 0 for r in done) and
+              all(run(d, f"s{i}.obj", "-o", f"s{i}.exe")[0] == 0 and exit_code(d, f"s{i}.exe") == 0 for i in range(6)), (stopped, done))
+        rc, out = run(d, "--profile", "hello.c", "-o", "hello.exe")
+        check("is not used after stopping", rc == 0 and not used_background(out), out)
+        check("stopping twice is fine", run(d, "--server-stop")[0] == 0)
+    check("temporary files are removed", not set(temp.glob("gpu2exe_*")) - before, set(temp.glob("gpu2exe_*")) - before)
+
+    failed = 0
+    for name, ok, detail in results:
+        print(f"ok      {name}" if ok else f"FAILED  {name}\n        {detail}")
+        failed += not ok
+    print(f"{len(results) - failed} of {len(results)} checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
