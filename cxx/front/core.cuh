@@ -94,17 +94,30 @@ enum TypeKind : u32 {
 };
 enum FuncFlags : u32 { FF_ELLIPSIS = 1, FF_NOEXCEPT = 2, FF_CONST = 4, FF_VOLATILE = 8, FF_LREF = 16, FF_RREF = 32 };
 struct Type { u32 k, a, n, own, list, dep; i64 val; };
-struct Inst { i32 ent; u32 cls, args, ret, status, errtok, on, body_n, proto_n; const char* msg; }; // one function to write
+struct Inst { i32 ent; u32 cls, args, ret, status, errtok, on, root, vars, params, sig; const char* msg; }; // one function to write
 enum InstStatus : u32 { I_NEW, I_DONE, I_RETRY, I_ERROR };
 
 struct Memo { i32 ent; u32 cls, args, t, cat, known; i64 v; }; // a constant or alias that has been worked out
 
-enum Counter { C_ENT, C_TPAR, C_PAR, C_TYPE, C_LIST, C_INST, C_MEMO, C_ERR, C_FULL, C_N };
+// ---------------------------------------------------------------- the tree of a function
+// Printed as C for now. `next` links the statements of a block and the arguments of a call.
+enum Op : u32 {
+    X_NONE, X_INT /* a, b: value */, X_TOK /* a: number */, X_STR /* a: first token, b: how many */, X_LOCAL /* a: L_VAR */, X_GLOBAL /* a: instance */, X_FN /* a: instance */,
+    X_EXT /* a: name */, X_SELF, X_UN /* a, c: operator */, X_POST, X_BIN /* a, b, c: operator */, X_ASSIGN, X_COND /* a, b, c */, X_COMMA /* a, b */, X_CALL /* a: function, b: arguments */,
+    X_FIELD /* a: object, b: member */, X_BASE /* a: object, b: number of the base, c: 1 if it takes no room */, X_DEREF, X_ADDR, X_CAST, X_ZERO /* a: object */, X_HOLE /* a: the object, filled in later */,
+    X_INIT /* a class value that has no place yet. a: expression that builds it, b: its X_HOLE */, X_VPTR /* a: object */, X_SLOT /* a: object, b: number */, X_VTABLE /* a: instance */, X_COPYSTR /* a: array, b: string */,
+    S_EXPR, S_IF, S_WHILE, S_DO, S_FOR, S_RET, S_BREAK, S_CONT, S_BLOCK, S_SWITCH, S_CASE, S_DEFAULT, S_LABEL, S_GOTO, S_ONCE /* a: L_VAR, b: statement run the first time */,
+    L_VAR /* a: name, b: previous local, c: LocalFlags, d: number, e: next of all locals */, L_TYPE, L_PACK /* c: how many, d: first element, linked by next */
+};
+enum LocalFlags : u32 { LF_BYPTR = 1 /* the variable holds the address */, LF_DTOR = 2, LF_KNOWN = 4 /* next: X_INT */, LF_STATIC = 8, LF_PARAM = 16, LF_MAYBE = 32 /* a flag says if it was built */ };
+struct Node { u32 op, t, a, b, c, d, next, e; };
+
+enum Counter { C_ENT, C_TPAR, C_PAR, C_TYPE, C_LIST, C_INST, C_MEMO, C_NODE, C_ERR, C_FULL, C_N };
 struct Db {
     const char* src; Tok* tok; Ent* ent; TPar* tpar; Par* par; u32* names;  // names: hash table of entities
     Type* type; u32* types; u32* list; u32* lists; Inst* inst; u32* insts;
     u32 *sel, *selargs; // per class type: the entity that defines it (plus 1), and the arguments of that entity
-    Memo* memo; u32* memos;
+    Memo* memo; u32* memos; Node* node; u32 cap_node;
     u32* cnt;
     u32 nsrc, ntok, cap_tok, cap_ent, cap_tpar, cap_par, cap_type, cap_list, cap_inst, cap_memo, mask, stack;
 };

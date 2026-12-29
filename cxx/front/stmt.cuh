@@ -1,0 +1,278 @@
+    // Part of struct Sema: function bodies, constructors and destructors, virtual tables, constexpr functions.
+    static constexpr u32 SPECIAL = 0xFFFFFF00u; // instead of template arguments: a function the compiler writes itself
+    enum : u32 { SP_CTOR, SP_COPY, SP_MOVE, SP_ASSIGN, SP_MOVE_ASSIGN, SP_DTOR, SP_VTABLE };
+    struct Chain { u32 first, last; };
+    HD void add(Chain& c, u32 n) const { if (!n) return; if (c.last) nd(c.last).next = n; else c.first = n; while (nd(n).next) n = nd(n).next; c.last = n; }
+    HD void addx(Chain& c, u32 code) { if (code) add(c, node(S_EXPR, 0, full_expr(code, 0))); }
+
+    // ------------------------------------------------------------ copying, assigning, destroying
+    NI u32 special(u32 c, u32 k, u32 to, u32 from) { if (!emit) return 0; const u32 a = arg(addr(to, c)); if (from) nd(a).next = arg(addr(from, c)); return node(X_CALL, K_VOID, node(X_FN, 0, mkinst(def_of(c), nocv(c), SPECIAL + k)), a); }
+    NI int kind_of(i32 e, u32 cls) { // which special function is this member? -1: none
+        const Ent& x = en(e); if (x.kind != E_FUNC || (x.flags & F_TEMPLATE)) return -1; if (x.flags & F_DTOR) return SP_DTOR; const bool c = x.flags & F_CTOR; if (!c && x.h != h_oper('=')) return -1; if (!x.npar) return c ? SP_CTOR : -1; if (c && x.npar > 1 && !D->par[x.par0 + 1].def) return -1;
+        const u32 l = sig(e, cls, 0); if (!l || !ln(l)) return -1; const u32 t = li(l, 0); if (uncv(noref(t)) != nocv(cls)) return -1; return (c ? SP_COPY : SP_ASSIGN) + (ty(t).k == K_RREF);
+    }
+    NI i32 declared(u32 c, int k) { const i32 d = def_of(c); if (d < 0) return -1; const u64 h = k == SP_DTOR ? h_dtor : k >= SP_ASSIGN ? h_oper('=') : h_ctor; for (i32 i = find(en(d).sub, h); i >= 0; i = en(i).next) if (kind_of(i, nocv(c)) == k) return i; return -1; }
+    HD bool copies(u32 c) { return declared(c, SP_COPY) >= 0 || declared(c, SP_MOVE) >= 0; }
+    NI bool each_part(u32 c, int what, bool rv) { // can every base and field be copied (0) or assigned (1)?
+        const i32 d = def_of(c); if (d < 0) return false; u32 b[8]; const u32 n = bases(nocv(c), b); for (u32 i = 0; i < n; i++) if (!(what ? can_assign(b[i], rv) : can_copy(b[i], rv))) return false;
+        for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) { u32 t = var_type(field_name(m, nocv(c))); if (!t) return false; if (what && (isref(t) || (cvof(t) & 1))) return false; if (isref(t)) continue; while (ty(nocv(t)).k == K_ARR) t = ty(nocv(t)).a; if (is_class(t) && !(what ? can_assign(t, rv) : can_copy(t, rv))) return false; } return true;
+    }
+    NI bool can_copy(u32 c, bool rv) {
+        c = nocv(c); if (!is_class(c)) return true; if (def_of(c) < 0) return false;
+        if (copies(c)) { Val v{ rv ? c : mkcv(c, 1), (u8)(rv ? 2 : 1), false, 0 }; Pick k; return ctor(c, &v, 1, k, false, true) && !(en(k.e).flags & F_DELETED); } if (declared(c, SP_MOVE_ASSIGN) >= 0) return false; return each_part(c, 0, rv);
+    }
+    NI bool can_assign(u32 c, bool rv) {
+        c = nocv(c); if (!is_class(c)) return true; if (def_of(c) < 0) return false; i32 e = rv ? declared(c, SP_MOVE_ASSIGN) : -1; if (e < 0) e = declared(c, SP_ASSIGN); if (e >= 0) return !(en(e).flags & F_DELETED) && (!(en(e).flags & F_DEFAULTED) || each_part(c, 1, rv));
+        if (declared(c, SP_MOVE) >= 0 || declared(c, SP_MOVE_ASSIGN) >= 0) return false; return each_part(c, 1, rv);
+    }
+    NI bool constructible(u32 t, const u32* a, u32 n, u32 at) { // __is_constructible, given the types of the arguments
+        if (ty(nocv(t)).k == K_ARR) { while (ty(nocv(t)).k == K_ARR) t = ty(nocv(t)).a; return n == 0 && constructible(t, a, 0, at); } if (nocv(t) == K_VOID || ty(t).k == K_FUNC || ty(nocv(t)).k == K_UARR || n > (u32)MAXA) return false;
+        Val v[MAXA]; for (u32 i = 0; i < n; i++) { if (nocv(a[i]) == K_VOID) return false; v[i] = Val{ noref(a[i]), (u8)(ty(a[i]).k == K_LREF ? 1 : 2), false, 0 }; }
+        if (!is_class(t)) { if (!n) return !isref(t); if (n > 1) return false; if (isref(t)) return rank(v[0], t) >= 0 || (is_class(v[0].t) && conv_fn(v[0], t, nullptr, true) >= 0); if (is_enum(t)) return is_class(v[0].t) ? rank(v[0], t) >= 0 : nocv(v[0].t) == nocv(t); if (is_class(v[0].t)) return conv_fn(v[0], t, nullptr, true) >= 0; if (nocv(t) == K_BOOL && nocv(v[0].t) == K_NULLPTR) return true; return rank(v[0], t) >= 0; }
+        const u32 c = nocv(t); if (abstract(c)) return false; if (def_of(c) < 0) { err(at, "class without a definition"); return false; } Pick k; if (own_ctors(c) && ctor(c, v, (int)n, k, false, true)) { const Ent& x = en(k.e); if (x.flags & F_DELETED) return false; if (n || !(x.flags & F_DEFAULTED)) return true; }
+        if (n == 1 && base_depth(v[0].t, c) >= 0) return !copies(c) && can_copy(c, v[0].cat != 1) && !(cvof(v[0].t) & 2); if (n == 1 && conv_fn(v[0], c, nullptr, true) >= 0) return true; if (n) return false;
+        if (own_ctors(c) && declared(c, SP_CTOR) < 0) return false; const i32 d = def_of(c); u32 b[8]; const u32 nb = bases(c, b); for (u32 i = 0; i < nb; i++) if (!constructible(b[i], nullptr, 0, at)) return false; if (en(d).flags & F_UNION) return true;
+        for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC) && !en(m).init) { const u32 f = var_type(field_name(m, c)); if (!f || isref(f) || ((cvof(f) & 1) && !is_class(f))) return false; if (is_class(f) && !constructible(f, nullptr, 0, at)) return false; } return true;
+    }
+    NI bool nothrow_build(u32 t, const u32* a, u32 n) { // only called when it can be built
+        while (ty(nocv(t)).k == K_ARR) t = ty(nocv(t)).a; const u8 th = throws_; const bool em = emit, cs = cst; emit = cst = false; throws_ = 1; Val v[MAXA]; for (u32 i = 0; i < n; i++) v[i] = Val{ noref(a[i]), (u8)(ty(a[i]).k == K_LREF ? 1 : 2), false, 0 }; bool r = nothrow_parts(t, v, (int)n); if (throws_ != 1) r = false; throws_ = th; emit = em; cst = cs; return r;
+    }
+    NI bool nothrow_parts(u32 t, const Val* v, int n) {
+        if (!is_class(t)) { if (n) build(0, t, v, n, 1, 1); return true; } const u32 c = nocv(t); const i32 u = declared(c, SP_DTOR); if (u >= 0 && en(u).bits && !nothrow(u, c, 0)) return false; Pick k; if (own_ctors(c) && ctor(c, v, n, k, false, true) && !(en(k.e).flags & F_DEFAULTED)) return nothrow(k.e, c, k.args);
+        const i32 d = def_of(c); u32 b[8]; const u32 nb = bases(c, b); for (u32 i = 0; i < nb; i++) { Val x = n ? v[0] : Val{}; x.t = mkcv(b[i], n ? cvof(v[0].t) : 0); if (!nothrow_parts(b[i], &x, n)) return false; }
+        for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) { u32 f = var_type(field_name(m, c)); if (isref(f)) continue; while (ty(nocv(f)).k == K_ARR) f = ty(nocv(f)).a; if (!is_class(f)) { if (!n && en(m).init) { field_default(0, f, m, c, 1); } continue; } Val x = n ? v[0] : Val{}; x.t = mkcv(nocv(f), n ? cvof(v[0].t) : 0); if (!nothrow_parts(f, &x, n)) return false; } return true;
+    }
+    NI u32 destroy(u32 n, u32 t, bool dynamic) { // code that destroys object n; dynamic: its real class may be a derived one
+        if (isref(t) || trivial(t, F_DTOR)) return 0; const Type T = ty(nocv(t)); if (T.k == K_ARR) { if (T.n > 64) return err(1, "arrays of more than 64 objects with a destructor are not supported yet"); u32 c = 0; for (u32 i = T.n; i > 0; i--) c = comma(c, destroy(item_at(n, T.a, i - 1), T.a, false)); return c; }
+        const u32 c = nocv(t); const i32 d = def_of(c); if (d < 0) return err(1, "class without a definition"); if (!emit) return 0;
+        if (dynamic && poly(c)) { const int s = dtor_slot(c); if (s >= 0) { const u32 f = node(X_SLOT, K_VOID, n, (u32)s, mklist(nullptr, 0)); return node(X_CALL, K_VOID, f, arg(addr(n, c))); } }
+        const i32 u = declared(c, SP_DTOR); if (u >= 0 && !(en(u).flags & F_DEFAULTED)) return node(X_CALL, K_VOID, node(X_FN, 0, mkinst(u, c, 0)), arg(addr(n, c))); return special(c, SP_DTOR, n, 0);
+    }
+
+    // ------------------------------------------------------------ virtual functions
+    struct Slots { i32 e[40]; u32 cls[40], pt[40]; int n; };
+    NI void slots(u32 c, Slots& s) { // the virtual functions of a class in order; overriding ones replace those of the base
+        const i32 d = def_of(c); if (d < 0) return; u32 b[8]; const u32 n = bases(c, b); s.n = 0; int np_ = 0; for (u32 i = 0; i < n; i++) if (poly(b[i])) { if (np_++ || !base_at_start(c, b[i])) { err(en(d).name, "this kind of multiple inheritance with virtual functions is not supported yet"); return; } slots(b[i], s); }
+        for (int i = 0; i < s.n; i++) if (s.e[i] == -2) s.cls[i] = c; else if (en(s.e[i]).flags & F_DTOR) { const i32 u = declared(c, SP_DTOR); s.e[i] = u >= 0 ? u : -2; s.cls[i] = c; }
+        for (i32 m = en(d).child; m >= 0; m = en(m).sib) {
+            const Ent& x = en(m); if (x.kind != E_FUNC || (x.flags & (F_TEMPLATE | F_STATIC | F_CTOR))) continue; if (x.flags & F_DTOR) { bool have = false; for (int i = 0; i < s.n; i++) have |= s.e[i] == m || s.e[i] == -2; if (have || !(x.flags & F_VIRTUAL)) continue; if (s.n < 40) { s.e[s.n] = m; s.cls[s.n] = c; s.pt[s.n++] = mklist(nullptr, 0); } continue; }
+            const bool maybe = x.flags & F_VIRTUAL || s.n; if (!maybe) continue; int at = -1; u32 P = 0; for (int i = 0; i < s.n; i++) if (s.e[i] >= 0 && en(s.e[i]).h == x.h && ((en(s.e[i]).flags ^ x.flags) & F_CONST) == 0) { if (!P) P = sig(m, c, 0); if (P == s.pt[i]) { at = i; break; } }
+            if (at < 0) { if (!(x.flags & F_VIRTUAL)) continue; if (s.n >= 40) { err(x.name, "too many virtual functions"); return; } at = s.n++; } s.e[at] = m; s.cls[at] = c; s.pt[at] = P ? P : sig(m, c, 0);
+        }
+    }
+    NI int slot_index(u32 c, i32 e, u32 pt, bool) { Slots s; s.n = 0; slots(c, s); for (int i = 0; i < s.n; i++) if (s.e[i] == e && s.pt[i] == pt) return i; return -1; }
+    NI int dtor_slot(u32 c) { Slots s; s.n = 0; slots(c, s); for (int i = 0; i < s.n; i++) if (s.e[i] == -2 || (en(s.e[i]).flags & F_DTOR)) return i; return -1; }
+    HD u32 slot_of(const Pick& k) { return (u32)slot_index(k.cls, k.e, k.pt, true); }
+    NI void run_vtable(Inst& I) { Slots s; s.n = 0; slots(I.cls, s); Chain c{ 0, 0 }; for (int i = 0; i < s.n && !bad; i++) { u32 f; if (s.e[i] == -2) f = trivial(I.cls, F_DTOR) ? num(K_INT, 0) : node(X_FN, 0, mkinst(def_of(I.cls), I.cls, SPECIAL + SP_DTOR)); else if (en(s.e[i]).flags & F_PURE) f = num(K_INT, 0); else { Pick k; k.e = s.e[i]; k.cls = s.cls[i]; k.args = 0; f = member_fn(k); } add(c, f); } I.root = c.first; }
+    NI u32 member_fn(const Pick& k) { const Ent& x = en(k.e); if (x.flags & F_DEFAULTED) { const int w = kind_of(k.e, k.cls); if (w >= 0) return node(X_FN, 0, mkinst(def_of(k.cls), k.cls, SPECIAL + (u32)w)); } return node(X_FN, 0, mkinst(k.e, k.cls, k.args)); }
+
+    // ------------------------------------------------------------ full expressions and scopes
+    NI u32 full_expr(u32 n, u32 t) { // n with everything that must happen after it. t: type of the value that is needed, 0 if none
+        if (!emit || bad) { ntemp = 0; return n; } if (t == 0 && n && nd(n).op == X_INIT) { const u32 w = temp(nd(n).t); n = built(w, place(n, use(w))); } if (!ntemp) return n;
+        u32 before = 0, after = 0, r = 0; for (int i = ntemp; i-- > 0;) { const u32 w = temps[i]; u32 d = destroy(use(w), nd(w).t, false); if (nd(w).c & LF_MAYBE) { const u32 fl = node(X_LOCAL, K_BOOL, w, 1); before = comma(before, node(X_ASSIGN, K_BOOL, fl, num(K_BOOL, 0), '=')); d = node(X_COND, K_VOID, node(X_LOCAL, K_BOOL, w, 1), node(X_CAST, K_VOID, d), node(X_CAST, K_VOID, num(K_INT, 0))); } after = comma(after, d); }
+        ntemp = 0; if (t) { r = hidden(t); n = assign(use(r), n); } n = comma(comma(before, n), after); return t ? comma(n, use(r)) : n;
+    }
+    NI u32 cond_expr(u32& p, u32 e, const Scope& s, Chain& pre) { // a condition; it may declare a variable
+        Val v; if (is_decl(p, s)) { const u32 mark = locals; (void)mark; declaration(p, s, pre, true); if (bad) return 0; v = local_value(locals, p); } else v = expr(p, s, 0); if (!bad && p != e) err(p, "')' expected"); v = truth(v, p); if (bad) return 0; return full_expr(value(v), K_BOOL);
+    }
+    NI void leave(Chain& c, u32 mark) { for (u32 l = locals; l && l != mark && !bad; l = nd(l).b) if (nd(l).op == L_VAR && (nd(l).c & LF_DTOR) && !(nd(l).c & LF_STATIC)) { const u32 t = noref(nd(l).t); const u32 o = nd(l).c & LF_BYPTR ? node(X_DEREF, t, use(l)) : use(l); const u32 d = destroy(o, t, false); if (d) add(c, node(S_EXPR, 0, d)); } }
+    NI bool is_decl(u32 p, const Scope& s) {
+        if (!isid(p) && !isp(p, COLONS)) return false; const u64 h = tk(p).h; if (is_spec(p) || h == h_const || h == h_volatile || h == h_auto) return true; if (h == h_struct || h == h_class || h == h_union || h == h_enum) return true; if (is_builtin_type(p)) { u32 q = p; while (is_builtin_type(q)) q++; return !isp(q, '(') && !isp(q, '{'); }
+        if (h == h_this || h == h_operator || h == h_new || h == h_delete || h == h_sizeof || h == h_throw || h == h_true || h == h_false || h == h_nullptr || h == h_static_cast || h == h_reinterpret_cast || h == h_const_cast || h == h_noexcept) return false; if (!isp(p + 1, COLONS) && h != h_decltype && h != h_typename) { const u32 l = find_local(h); if (l && nd(l).op != L_TYPE) return false; }
+        const u32 sb = bad; const char* sm = msg; bad = 0; const bool em = emit; emit = false; u32 q = p; const u32 t = specs(q, s); emit = em; const bool ok = t && !bad; bad = sb; msg = sm; if (!ok) return false; while (isp(q, '*') || isp(q, '&') || isp(q, ANDAND) || isk(q, h_const)) q++; if (isp(q, '(') && isp(q + 1, '*') && isid(q + 2) && isp(q + 3, ')')) return true; if (isp(q, '[') && isid(q + 1)) return true;
+        return isid(q) && (isp(q + 1, '=') || isp(q + 1, ';') || isp(q + 1, ',') || isp(q + 1, '(') || isp(q + 1, '{') || isp(q + 1, '[') || isp(q + 1, ':') || isp(q + 1, ')'));
+    }
+    NI u32 auto_type(u32 t, const Val& v, u32 at) { // the type that `auto` in t stands for when it is given v
+        if (!has_auto(t)) return t; if (bad) return 0; if (v.cat == 5) return err(at, "auto from { } is not supported yet"); if (v.t && ty(v.t).dep) return mk(K_DEP); if (!v.t) return err(at, "the type of this value is not known"); const Type x = ty(t);
+        if (t == K_AUTO) return decay(v.t); if (t == K_DAUTO) return v.cat == 1 && !v.decl ? mkref(v.t, false, at) : v.decl ? v.decl : v.cat == 1 ? mkref(v.t, false, at) : v.cat == 2 ? mkref(v.t, true, at) : v.t;
+        if (x.k == K_CV) return mkcv(auto_type(x.a, v, at), x.n); if (x.k == K_LREF || x.k == K_RREF) { if (x.k == K_RREF && x.a == K_AUTO) return mkref(v.t, v.cat != 1, at); if (x.a == K_AUTO) return mkref(v.t, x.k == K_RREF, at); if (ty(x.a).k == K_CV && ty(x.a).a == K_AUTO) return mkref(mkcv(v.t, ty(x.a).n), x.k == K_RREF, at); return mkref(auto_type(x.a, v, at), x.k == K_RREF, at); }
+        if (x.k == K_PTR) { const u32 d = decay(v.t); if (ty(d).k != K_PTR) return err(at, "auto* needs a pointer"); Val in = v; in.t = ty(d).a; const u32 a = ty(x.a).k == K_CV && ty(x.a).a == K_AUTO ? mkcv(ty(d).a, ty(x.a).n) : x.a == K_AUTO ? ty(d).a : auto_type(x.a, in, at); return mkptr(a, at); } return err(at, "this use of auto is not supported yet");
+    }
+    NI void declaration(u32& p, const Scope& s, Chain& c, bool one = false) { // local variables. one: inside a condition or a range-for
+        bool cx = false, st = false; for (u32 q = p; isid(q) && (is_spec(q) || isk(q, h_const)); q++) { cx |= isk(q, h_constexpr); st |= isk(q, h_static) || isk(q, h_thread_local); if (isk(q, h_extern)) { err(q, "local extern is not supported yet"); return; } }
+        const u32 base = specs(p, s); if (!base) return;
+        for (;;) {
+            const u32 at = p; u32 t = base; if (isp(p, '(') || memptr_at(p)) { u32 nm = 0; t = declarator(p, t, s, nm); if (!t) return; var_init(p, s, c, t, nm, cx, st, at, one); if (bad || one) return; if (isp(p, ',')) { p++; continue; } return; }
+            t = declarator_result(p, t, s); if (!t) return; if (isp(p, '[') && has_auto(t)) { bindings(p, s, c, t); return; } if (!isid(p)) { err(p, "name expected"); return; } const u32 nm = p; p++;
+            if (isp(p, '[')) { if (isp(p + 1, ']')) { u32 q = p + 2; if (isp(q, '[')) { t = suffix(q, t, s); } p = q; t = t ? mk(K_UARR, t) : 0; } else t = suffix(p, t, s); if (!t) return; }
+            var_init(p, s, c, t, nm, cx, st, at, one); if (bad || one) return; if (isp(p, ',')) { p++; continue; } return;
+        }
+    }
+    NI u32 count_list(u32 p, const Scope& s) { u32 n = 0; const u32 e = tk(p).match; for (p++; p < e;) { const u32 q = arg_end(p, e); if (isp(q - 1, DOTS)) { const int c = pack_len(p, q - 1, s); n += c > 0 ? c : 0; } else n++; p = q + (isp(q, ',') ? 1 : 0); } return n; }
+    NI void var_init(u32& p, const Scope& s, Chain& c, u32 t, u32 nm, bool cx, bool st, u32 at, bool one) {
+        if (cx) t = mkcv(t, 1); Val a[MAXA]; int n = 0, how = 0; const u32 init = p; if (isp(p, '=')) { how = 3; p++; a[0] = isp(p, '{') ? listval(p, &s) : expr(p, s, 1); n = 1; } else if (isp(p, '{')) { how = 2; a[0] = listval(p, &s); n = 1; if (has_auto(t)) { u32 q = init + 1; a[0] = expr(q, s, 1); how = 1; } } else if (isp(p, '(') && !one) { how = 1; list(p + 1, tk(p).match, &s, a, n); p = tk(p).match + 1; }
+        if (bad) return; if (has_auto(t)) { if (n != 1) { err(at, "auto needs a value"); return; } t = auto_type(t, a[0], at); if (!t) return; }
+        if (ty(t).k == K_UARR) { if (n != 1) { err(at, "array of unknown length"); return; } const u32 q = how == 2 ? init : init + 1; if (isp(q, '{')) t = mk(K_ARR, ty(t).a, count_list(q, s)); else if (is_arr(a[0].t)) t = mk(K_ARR, ty(t).a, ty(nocv(a[0].t)).n); else { err(at, "array of unknown length"); return; } } if (ty(t).dep) { err(at, "this type depends on a template parameter"); return; } if (!isref(t) && nocv(t) == K_VOID) { err(at, "a variable of type void"); return; }
+        const u32 v = local(nm, t, st ? LF_STATIC : 0); nd(v).b = nd(v).b; const u32 o = use(v); u32 code = 0;
+        if (isref(t)) { if (n != 1) { err(at, "a reference needs a value"); return; } u32 keep = 0; if (a[0].cat == 5) { err(at, "a reference to { } is not supported yet"); return; } const u32 r = bind(a[0], t, at, &keep); if (bad) return; code = assign(o, addr(r, ty(t).a)); if (keep) { nd(keep).b = nd(v).b; nd(v).b = keep; } }
+        else {
+            if ((cx || (cvof(t) & 1)) && (is_int(t) || is_enum(t) || is_ptr(t)) && how) { Val k = a[0]; if (cx) { const u32 sb = bad; const char* sm = msg; bad = 0; u32 q = how == 3 ? init + 1 : init + 1; const u32 lo = locals; locals = nd(v).b; if (!isp(q, '{')) k = constant(q, s, 1); locals = lo; if (bad && !stopped()) { bad = sb; msg = sm; k.known = false; } } if (k.known && k.cat != 5) { nd(v).c |= LF_KNOWN; nd(v).next = lnode(X_INT, nocv(t)); const i64 w = fit(k.v, is_enum(t) ? underlying(t) : t); nd(nd(v).next).a = (u32)(u64)w; nd(nd(v).next).b = (u32)((u64)w >> 32); } }
+            code = build(o, t, a, n, how, at); if (bad) return; if (!trivial(t, F_DTOR)) { nd(v).c |= LF_DTOR; if (st) { err(at, "a static local with a destructor is not supported yet"); return; } }
+        }
+        if (st) { code = full_expr(code, 0); add(c, node(S_ONCE, 0, v, code ? node(S_EXPR, 0, code) : 0)); } else addx(c, code);
+    }
+    NI void bindings(u32& p, const Scope& s, Chain& c, u32 t) { // auto [a, b] = x;
+        const u32 at = p, e = tk(p).match; p = e + 1; Val v; if (isp(p, '=')) { p++; v = expr(p, s, 1); } else if (isp(p, '{') || isp(p, '(')) { u32 q = p + 1; v = expr(q, s, 1); p = tk(p).match + 1; } else { err(p, "'=' expected"); return; } if (bad) return; t = auto_type(t, v, at); if (!t) return;
+        const u32 o = local(0, t, 0); u32 keep = 0; if (isref(t)) { const u32 r = bind(v, t, at, &keep); if (bad) return; if (keep) { nd(keep).b = nd(o).b; nd(o).b = keep; } addx(c, assign(use(o), addr(r, ty(t).a))); } else { const u32 code = build(use(o), t, &v, 1, 3, at); if (bad) return; if (!trivial(t, F_DTOR)) nd(o).c |= LF_DTOR; addx(c, code); }
+        const u32 ot = noref(t); if (!is_class(ot) && !is_arr(ot)) { err(at, "this cannot be taken apart"); return; } const Val me = made(ot, 1, emit ? (isref(t) ? node(X_DEREF, ot, use(o)) : use(o)) : 0); u32 i = 0; i32 m = is_class(ot) ? next_field(en(def_of(ot)).child) : -1;
+        for (u32 q = at + 1; q < e; q += 2, i++) { Val f; if (is_arr(ot)) { const Type A = ty(nocv(ot)); if (i >= A.n) { err(q, "too many names"); return; } f = made(A.a, 1, item_at(me.n, A.a, i)); } else { if (m < 0) { err(q, "too many names"); return; } f = field(me, field_name(m, nocv(ot)), q); m = next_field(en(m).sib); } if (bad) return; const u32 x = local(q, mkref(f.t, false, q), 0); addx(c, assign(use(x), addr(f.n, f.t))); }
+    }
+
+    // ------------------------------------------------------------ statements
+    struct Loop { u32 brk, cont; };
+    Loop loop; u32 rtype, retv; // marks for break and continue; the type and place of the result
+    NI u32 block(u32 p, const Scope& s) { Chain c{ 0, 0 }; const u32 mark = locals; u32 e = tk(p).match; for (p++; p < e && !bad;) stmt(p, s, c); if (!bad) leave(c, mark); locals = mark; return node(S_BLOCK, 0, c.first); }
+    NI u32 sub_stmt(u32& p, const Scope& s) { Chain c{ 0, 0 }; const u32 mark = locals; stmt(p, s, c); if (!bad) leave(c, mark); locals = mark; return node(S_BLOCK, 0, c.first); }
+    HD u32 skip_stmt(u32 p) const { // the end of a statement that is not used
+        for (;;) { if (isp(p, '{')) return tk(p).match + 1; if (isk(p, h_if)) { p++; if (isk(p, h_constexpr)) p++; p = skip_stmt(tk(p).match + 1); if (isk(p, h_else)) { p++; continue; } return p; } if (isk(p, h_for) || isk(p, h_while) || isk(p, h_switch)) { p = tk(p + 1).match + 1; continue; } if (isk(p, h_do)) { p = skip_stmt(p + 1); return past(p, ';') + 1; } return past(p, ';') + 1; }
+    }
+    NI void stmt(u32& p, const Scope& s, Chain& c) {
+        if (low()) { err(p, "nested too deeply"); return; } const u32 at = p; const u64 h = isid(p) ? tk(p).h : 0;
+        if (isp(p, ';')) { p++; return; } if (isp(p, '{')) { const u32 e = tk(p).match; add(c, block(p, s)); p = e + 1; return; }
+        if (h == h_if) {
+            p++; const bool cx = isk(p, h_constexpr); if (cx) p++; const u32 e = tk(p).match, mark = locals; u32 q = p + 1; Chain o{ 0, 0 }; const u32 semi = past(q, ';'); if (semi < e) { stmt(q, s, o); if (bad) return; }
+            if (cx) { Val v = constant(q, s, 0); if (!bad && ty(v.t).dep) { err(at, "this condition depends on a template parameter"); return; } if (!bad) { const bool cs = cst; cst = true; const bool em = emit; emit = false; v = truth(v, at); cst = cs; emit = em; } if (bad) return; if (!v.known) { err(at, "this is not a constant"); return; } p = e + 1; if (v.v) { add(o, sub_stmt(p, s)); if (bad) return; if (isk(p, h_else)) p = skip_stmt(p + 1); } else { p = skip_stmt(p); if (isk(p, h_else)) { p++; add(o, sub_stmt(p, s)); } } if (bad) return; leave(o, mark); locals = mark; add(c, node(S_BLOCK, 0, o.first)); return; }
+            const u32 k = cond_expr(q, e, s, o); if (bad) return; p = e + 1; const u32 a = sub_stmt(p, s); if (bad) return; u32 b = 0; if (isk(p, h_else)) { p++; b = sub_stmt(p, s); if (bad) return; } add(o, node(S_IF, 0, k, a, b)); leave(o, mark); locals = mark; add(c, node(S_BLOCK, 0, o.first)); return;
+        }
+        if (h == h_while) { const u32 e = tk(p + 1).match, mark = locals; u32 q = p + 2; Chain o{ 0, 0 }; const u32 k = cond_expr(q, e, s, o); if (bad) return; if (locals != mark) { err(at, "a variable in the condition of while is not supported yet"); return; } p = e + 1; const Loop sv = loop; loop = { locals, locals }; const u32 b = sub_stmt(p, s); loop = sv; add(c, node(S_WHILE, 0, k, b)); return; }
+        if (h == h_do) { p++; const Loop sv = loop; loop = { locals, locals }; const u32 b = sub_stmt(p, s); loop = sv; if (bad) return; if (!isk(p, h_while)) { err(p, "'while' expected"); return; } const u32 e = tk(p + 1).match; u32 q = p + 2; Chain o{ 0, 0 }; const u32 k = cond_expr(q, e, s, o); if (bad) return; p = e + 1; if (isp(p, ';')) p++; add(c, node(S_DO, 0, k, b)); return; }
+        if (h == h_for) { for_(p, s, c); return; }
+        if (h == h_return) { p++; return_(p, s, c, at); return; }
+        if (h == h_break || h == h_continue) { leave(c, h == h_break ? loop.brk : loop.cont); add(c, node(h == h_break ? S_BREAK : S_CONT)); p += 2; return; }
+        if (h == h_switch) { const u32 e = tk(p + 1).match, mark = locals; u32 q = p + 2; Chain o{ 0, 0 }; const u32 semi = past(q, ';'); if (semi < e) { stmt(q, s, o); if (bad) return; } Val v = expr(q, s, 0); if (!bad) v = scalar(v, at); if (bad) return; if (!is_int(v.t) && !is_enum(v.t)) { err(at, "switch on this type"); return; } const u32 k = full_expr(value(v), nocv(v.t)); p = e + 1; const Loop sv = loop; loop.brk = locals; const u32 st = swtype; swtype = nocv(v.t); const u32 b = sub_stmt(p, s); swtype = st; loop = sv; if (bad) return; add(o, node(S_SWITCH, 0, k, b)); leave(o, mark); locals = mark; add(c, node(S_BLOCK, 0, o.first)); return; }
+        if (h == h_case) { p++; const Val v = constant(p, s, 2); if (bad) return; if (!v.known || !isp(p, ':')) { err(at, "this is not a constant"); return; } p++; add(c, node(S_CASE, swtype, emit ? num(nocv(v.t), v.v) : 0)); return; } if (h == h_default) { p += 2; add(c, node(S_DEFAULT)); return; }
+        if (h == h_goto || (isid(p) && isp(p + 1, ':'))) { err(at, "goto is not supported yet"); return; } if (h == H("try")) { err(at, "exceptions are not supported yet"); return; } if (h == h_static_assert) { u32 q = p + 2; const Val v = constant(q, s, 1); if (bad) return; if (v.t && ty(v.t).dep) return; if (!v.known || !v.v) { err(at, v.known ? "static_assert failed" : "this is not a constant"); return; } p = past(p, ';') + 1; return; }
+        if (h == h_using || h == h_typedef) { if (h == h_using && isk(p + 1, h_namespace)) { err(at, "using namespace inside a function is not supported yet"); return; } if (h == h_using && !isp(p + 2, '=')) { err(at, "this using declaration is not supported yet"); return; } u32 nm = 0, t; if (h == h_using) { nm = p + 1; u32 q = p + 3; t = ptype(q, s); } else { u32 q = p + 1; t = specs(q, s); if (t) t = declarator(q, t, s, nm); } if (bad) return; locals = lnode(L_TYPE, t, nm, locals); p = past(p, ';') + 1; return; }
+        if ((h == h_struct || h == h_class || h == h_union || h == h_enum) && (isp(p + 1, '{') || isp(p + 2, '{') || isp(p + 2, ':'))) { err(at, "a class inside a function is not supported yet"); return; }
+        if (is_decl(p, s)) { declaration(p, s, c); if (!bad && !isp(p, ';')) err(p, "';' expected"); p++; return; } if (stopped()) { err(at, "stopped"); return; }
+        const Val v = expr(p, s, 0); if (bad) return; if (!isp(p, ';')) { err(p, "';' expected"); return; } p++; if (emit) { const u32 n = flat(v); add(c, node(S_EXPR, 0, full_expr(n, 0))); }
+    }
+    NI void for_(u32& p, const Scope& s, Chain& c) {
+        const u32 at = p, e = tk(p + 1).match, mark = locals; u32 q = p + 2; Chain o{ 0, 0 }; u32 r = q; while (r < e && !isp(r, ';') && !isp(r, ':')) { const u32 a = isp(r, '<') && isid(r - 1) ? angles(r) : 0; r = a ? a : skip(r); if (isp(r, '?')) break; } p = e + 1;
+        if (isp(r, ':')) { // for (declaration : range)
+            u32 z = r + 1; Val v = isp(z, '{') ? listval(z, &s) : expr(z, s, 0); if (bad) return; if (v.cat == 5) { err(at, "for over { } is not supported yet"); return; } const u32 rt_ = mkref(v.t, v.cat != 1, at); const u32 range = local(0, rt_, 0); u32 keep = 0; const u32 b = bind(v, rt_, at, &keep); if (bad) return; if (keep) { nd(keep).b = nd(range).b; nd(range).b = keep; } addx(o, assign(use(range), addr(b, v.t))); const Val R = made(v.t, 1, node(X_DEREF, v.t, use(range))); Val B, E;
+            if (is_arr(v.t)) { const u32 pt = decay(v.t); B = cvt(R, pt, at); E = arith(B, val(K_ULLONG, ty(nocv(v.t)).n), '+', 12, at); }
+            else { const u64 hb = H("begin"), he = H("end"); const Name m = member(v.t, hb, false); if (m.kind != N_NONE) { u32 x = 0; Set S{}; in_scope(S, en(def_of(m.cls)).sub, hb, m.cls); B = call_set(S, 0, &R, m.cls, nullptr, 0, at, false); if (bad) return; (void)x; const Name m2 = member(v.t, he, false); if (m2.kind == N_NONE) { err(at, "no end() for this class"); return; } Set S2{}; in_scope(S2, en(def_of(m2.cls)).sub, he, m2.cls); E = call_set(S2, 0, &R, m2.cls, nullptr, 0, at, false); } else { Set S{}; near_(S, v.t, hb); B = call_set(S, 0, nullptr, 0, &R, 1, at, false); if (bad) return; Set S2{}; near_(S2, v.t, he); E = call_set(S2, 0, nullptr, 0, &R, 1, at, false); } }
+            if (bad) return; const u32 bt = decay(B.t), et = decay(E.t); const u32 bv = local(0, bt, 0), ev = local(0, et, 0); if (!trivial(bt, F_DTOR)) nd(bv).c |= LF_DTOR; if (!trivial(et, F_DTOR)) nd(ev).c |= LF_DTOR; addx(o, build(use(bv), bt, &B, 1, 3, at)); if (bad) return; addx(o, build(use(ev), et, &E, 1, 3, at)); if (bad) return; const Val vb = made(bt, 1, use(bv)), ve = made(et, 1, use(ev));
+            const Val ab[2] = { vb, ve }; Val k; if (!overloaded(P2('!', '='), ab, 2, s, at, k) && !bad) k = arith(vb, ve, P2('!', '='), 8, at); k = truth(k, at); if (bad) return; const u32 ck = full_expr(value(k), K_BOOL); Val i; if (!overloaded(P2('+', '+'), &vb, 1, s, at, i) && !bad) i = step(vb, P2('+', '+'), false, at); if (bad) return; const u32 inc = full_expr(flat(i), 0);
+            const Loop sv = loop; loop = { locals, locals }; const u32 m2 = locals; Val x; if (!overloaded('*', &vb, 1, s, at, x) && !bad) x = deref(vb, at); if (bad) return; Chain body{ 0, 0 }; for_item(q, s, body, x, at); if (bad) return; stmt(p, s, body); if (!bad) leave(body, m2); locals = m2; loop = sv; add(o, node(S_FOR, 0, 0, ck, inc, node(S_BLOCK, 0, body.first))); if (!bad) leave(o, mark); locals = mark; add(c, node(S_BLOCK, 0, o.first)); return;
+        }
+        if (!isp(q, ';')) { stmt(q, s, o); if (bad) return; } else q++; u32 k = 0; const u32 m1 = locals; if (!isp(q, ';')) { const u32 z = past(q, ';'); k = cond_expr(q, z, s, o); if (bad) return; if (locals != m1) { err(at, "a variable in the condition of for is not supported yet"); return; } } q++; u32 inc = 0; if (q < e) { const Val v = expr(q, s, 0); if (bad) return; if (q != e) { err(q, "')' expected"); return; } inc = full_expr(flat(v), 0); }
+        const Loop sv = loop; loop = { locals, locals }; const u32 b = sub_stmt(p, s); loop = sv; if (bad) return; add(o, node(S_FOR, 0, 0, k, inc, b)); leave(o, mark); locals = mark; add(c, node(S_BLOCK, 0, o.first));
+    }
+    NI void for_item(u32 q, const Scope& s, Chain& c, const Val& v, u32 at) {
+        const u32 base = specs(q, s); if (!base) return; u32 t = declarator_result(q, base, s); if (!t) return; if (isp(q, '[')) { t = auto_type(t, v, at); if (!t) return; const u32 e = tk(q).match; const u32 o = local(0, t, 0); u32 keep = 0; if (isref(t)) { const u32 r = bind(v, t, at, &keep); if (bad) return; addx(c, assign(use(o), addr(r, ty(t).a))); } else { const u32 code = build(use(o), t, &v, 1, 3, at); if (bad) return; if (!trivial(t, F_DTOR)) nd(o).c |= LF_DTOR; addx(c, code); }
+            const u32 ot = noref(t); if (!is_class(ot)) { err(at, "this cannot be taken apart"); return; } const Val me = made(ot, 1, emit ? (isref(t) ? node(X_DEREF, ot, use(o)) : use(o)) : 0); i32 m = next_field(en(def_of(ot)).child); for (u32 z = q + 1; z < e; z += 2) { if (m < 0) { err(z, "too many names"); return; } const Val f = field(me, field_name(m, nocv(ot)), z); if (bad) return; m = next_field(en(m).sib); const u32 x = local(z, mkref(f.t, false, z), 0); addx(c, assign(use(x), addr(f.n, f.t))); } return; }
+        if (!isid(q)) { err(q, "name expected"); return; } t = auto_type(t, v, at); if (!t) return; const u32 l = local(q, t, 0); if (isref(t)) { u32 keep = 0; const u32 r = bind(v, t, at, &keep); if (bad) return; if (keep) { nd(keep).b = nd(l).b; nd(l).b = keep; } addx(c, assign(use(l), addr(r, ty(t).a))); } else { const u32 code = build(use(l), t, &v, 1, 3, at); if (bad) return; if (!trivial(t, F_DTOR)) nd(l).c |= LF_DTOR; addx(c, code); }
+    }
+    NI bool must_leave() { for (u32 l = locals; l; l = nd(l).b) if (nd(l).op == L_VAR && (nd(l).c & LF_DTOR) && !(nd(l).c & LF_STATIC)) return true; return false; }
+    NI void return_(u32& p, const Scope& s, Chain& c, u32 at) {
+        if (isp(p, ';')) { p++; if (has_auto(rtype)) rtype = K_VOID; if (rtype != K_VOID) { err(at, "a value must be returned"); return; } leave(c, 0); add(c, node(S_RET)); return; }
+        const u32 st = p; Val v = isp(p, '{') ? listval(p, &s) : expr(p, s, 0); if (bad) return; if (!isp(p, ';')) { err(p, "';' expected"); return; } p++; if (has_auto(rtype)) { const u32 l = v.loc; if (v.cat == 1 && l && rtype == K_DAUTO && st + 2 == p) rtype = nd(l).t; else { if (rtype == K_DAUTO && v.cat == 1) v.decl = 0; rtype = auto_type(rtype, v, at); } if (!rtype) return; if (!isref(rtype) && by_ptr(rtype) && !retv) { retv = hidden(mkref(rtype, false, at), LF_PARAM); nd(retv).c |= LF_BYPTR; } }
+        if (rtype == K_VOID) { if (nocv(v.t) != K_VOID) { err(at, "a value returned from a void function"); return; } addx(c, flat(v)); leave(c, 0); add(c, node(S_RET)); return; }
+        if (isref(rtype)) { const u32 o = bind(v, rtype, at); if (bad || !emit) return; const u32 pt = mk(K_PTR, ty(rtype).a); u32 n = addr(o, ty(rtype).a); n = full_expr(n, pt); if (must_leave()) { const u32 r = hidden(pt); add(c, node(S_EXPR, 0, assign(use(r), n))); leave(c, 0); n = use(r); } add(c, node(S_RET, 0, n)); return; }
+        if (v.loc && v.cat == 1 && st + 2 == p && is_class(v.t) && !(nd(v.loc).c & LF_STATIC) && !isref(nd(v.loc).t)) { v.cat = 2; } // a local variable is moved out
+        if (is_class(rtype)) { u32 r = 0; if (!by_ptr(rtype)) r = hidden(nocv(rtype)); const u32 to = !emit ? 0 : r ? use(r) : node(X_DEREF, nocv(rtype), use(retv)); const u32 code = build(to, rtype, &v, 1, 3, at); if (bad) return; addx(c, code); leave(c, 0); add(c, r ? node(S_RET, 0, use(r)) : node(S_RET)); return; }
+        const Val w = cvt(v, rtype, at); if (bad || !emit) return; u32 n = full_expr(value(w), nocv(rtype)); if (must_leave()) { const u32 r = hidden(nocv(rtype)); add(c, node(S_EXPR, 0, assign(use(r), n))); leave(c, 0); n = use(r); } add(c, node(S_RET, 0, n));
+    }
+
+    // ------------------------------------------------------------ whole functions
+    NI i32 definition(i32 e, u32 cls, u32& args_) { // where the body is: here, in another declaration, or outside the class
+        const Ent& x = en(e); if (x.body || (x.flags & (F_DEFAULTED | F_DELETED))) return e; const u32 P = sig(e, cls, args_); if (bad) return e;
+        for (i32 i = find(x.scope, x.h); i >= 0; i = en(i).next) if (i != e && en(i).kind == E_FUNC && en(i).body && en(i).npar == x.npar && en(i).ntp == x.ntp && sig(i, cls, args_) == P) return i; if (!cls || !x.name) return e;
+        const i32 d = def_of(cls); for (i32 i = find(ns_scope(x.ns), tk(x.name).h); i >= 0; i = en(i).next) { const Ent& o = en(i); if (o.kind != E_OUTDEF || !o.body || o.npar != x.npar || ((o.flags ^ x.flags) & (F_CONST | F_DTOR | F_LREF | F_RREF)) || !outer_is(o.name, en(d).h)) continue; u32 a = o.ntp ? D->selargs[nocv(cls)] : 0; if (o.ntp && !a) continue; const u32 sb = bad; bad = 0; const u32 Q = sig(i, cls, a); const bool ok = Q == P && !bad; bad = sb; if (ok) { args_ = a; return i; } } return e;
+    }
+    NI bool outer_is(u32 name, u64 h) const { u32 q = name; if (isp(q - 1, '~')) q--; if (!isp(q - 1, COLONS)) return false; q -= 2; if (isp(q, '>')) { int d = 0; for (;; q--) { if (isp(q, '>')) d++; else if (isp(q, '<') && !--d) { q--; break; } } } return isid(q) && tk(q).h == h; }
+    NI void begin(Inst& I, u32 cls, bool is_const) { emit = true; cst = false; locals = vars = 0; nlocal = 0; ntemp = 0; branch = 0; throws_ = 0; retv = 0; loop = { 0, 0 }; swtype = 0; packi = -1; stop = 0; self = cls ? mkcv(cls, is_const ? 1 : 0) : 0; (void)I; }
+    NI u32 param_nodes(u32 mark) { u32 first = 0; for (u32 l = locals; l != mark; l = nd(l).b) if (nd(l).op == L_VAR) { const u32 u = lnode(X_LOCAL, nd(l).t, l); nd(u).next = first; first = u; } return first; } // in order
+    NI void run_fn(Inst& I) {
+        if (I.args >= SPECIAL) { if (I.args == SPECIAL + SP_VTABLE) { begin(I, I.cls, false); run_vtable(I); } else run_special(I, I.args - SPECIAL); return; }
+        u32 a = I.args; const Ent& x0 = en(I.ent); I.sig = sig(I.ent, I.cls, a); if (bad) return; const i32 e = definition(I.ent, I.cls, a); const Ent& x = en(e); u32 r = result(I.ent, I.cls, I.args, false); if (bad) return; I.ret = r;
+        if (!x.body || ((x0.flags & F_EXTC) && (x0.flags & F_ELLIPSIS))) { I.params = 0; if (has_auto(r)) err(x.name, "this function has no body"); return; }
+        begin(I, x0.flags & F_STATIC ? 0 : I.cls, x0.flags & F_CONST); const Scope s = scope_of(e, I.cls, a); rtype = r; if (!has_auto(r) && !isref(r) && by_ptr(r)) { retv = hidden(mkref(nocv(r), false, 1), LF_PARAM); nd(retv).c |= LF_BYPTR; }
+        push_params(e, I.sig); I.params = param_nodes(0); Chain c{ 0, 0 }; if (x.flags & F_CTOR) ctor_start(c, x.init, x.body, I.cls, s, x.name); if (bad) return;
+        const u32 body = block(x.body, s); if (bad) return; add(c, body); if (x.flags & F_DTOR) dtor_end(c, I.cls); leave(c, 0); if (bad) return; if (has_auto(rtype)) rtype = K_VOID; I.ret = rtype;
+        if (retv) { const u32 u = lnode(X_LOCAL, nd(retv).t, retv); nd(u).next = I.params; I.params = u; } I.root = node(S_BLOCK, 0, c.first); I.vars = vars;
+    }
+    HD Val self_part(u32 cat) { Val v = made(self, (u8)cat, node(X_DEREF, self, node(X_SELF, mk(K_PTR, self)))); return v; }
+    HD u32 me() { return node(X_DEREF, self, node(X_SELF, mk(K_PTR, self))); }
+    NI void set_vptr(Chain& c, u32 cls) { if (poly(cls)) add(c, node(S_EXPR, 0, node(X_ASSIGN, 0, node(X_VPTR, 0, me()), node(X_VTABLE, 0, mkinst(def_of(cls), nocv(cls), SPECIAL + SP_VTABLE)), '='))); }
+    NI u32 find_init(u32 p, u32 body, u64 h) const { while (p && p < body) { u32 q = p; while (!isp(q, '(') && !isp(q, '{')) { const u32 a = isp(q, '<') ? angles(q) : 0; q = a ? a : q + 1; } if (q == p + 1 && tk(p).h == h) return q; p = tk(q).match + 1; if (isp(p, DOTS)) p++; if (isp(p, ',')) p++; else break; } return 0; }
+    NI u32 find_base_init(u32 p, u32 body, u32 b, const Scope& s) { while (p && p < body && !bad) { u32 q = p; while (!isp(q, '(') && !isp(q, '{')) { const u32 a = isp(q, '<') ? angles(q) : 0; q = a ? a : q + 1; } const bool pk = isp(tk(q).match + 1, DOTS); if (pk) { err(p, "initializing a pack of bases is not supported yet"); return 0; } u32 z = p; if (q > p + 1 || !is_field(p)) { const Name n = name(z, s, true); if (!bad && n.kind == N_TYPE && z == q && nocv(n.t) == b) return q; if (bad) { if (stopped()) return 0; bad = 0; } } p = tk(q).match + 1; if (isp(p, ',')) p++; else break; } return 0; }
+    NI bool is_field(u32 p) { const i32 d = def_of(self); for (i32 i = find(en(d).sub, tk(p).h); i >= 0; i = en(i).next) if (en(i).kind == E_VAR) return true; return false; }
+    NI void init_part(Chain& c, u32 to, u32 t, u32 q, const Scope& s) { Val a[MAXA]; int n = 0; if (isp(q, '{')) { u32 z = q; a[0] = listval(z, &s); n = 1; addx(c, build(to, t, a, n, 2, q)); } else { list(q + 1, tk(q).match, &s, a, n); if (!bad) addx(c, build(to, t, a, n, 1, q)); } }
+    NI void ctor_start(Chain& c, u32 init, u32 body, u32 cls, const Scope& s, u32 at) {
+        const i32 d = def_of(cls); if (init) { const u32 q = find_base_init(init, body, nocv(cls), s); if (bad) return; if (q) { init_part(c, me(), nocv(cls), q, s); return; } } // another constructor does the work
+        u32 b[8]; const u32 nb = bases(nocv(cls), b); for (u32 i = 0; i < nb && !bad; i++) { const u32 to = node(X_BASE, b[i], me(), i, is_empty(b[i])); const u32 q = init ? find_base_init(init, body, b[i], s) : 0; if (bad) return; if (q) init_part(c, to, b[i], q, s); else addx(c, build(to, b[i], nullptr, 0, 0, at)); } if (bad) return; set_vptr(c, cls);
+        for (i32 m = next_field(en(d).child); m >= 0 && !bad; m = next_field(en(m).sib)) {
+            const Ent& x = en(m); const u32 t = var_type(field_name(m, nocv(cls))); if (!t) return; const u32 to = node(X_FIELD, t, me(), (u32)m); u32 q = init ? find_init(init, body, x.h) : 0;
+            if (!q && (x.flags & F_ANON) && !x.name && init) { const i32 u = def_of(t); for (i32 k = next_field(en(u).child); k >= 0; k = next_field(en(k).sib)) { const u32 z = find_init(init, body, en(k).h); if (z) { const u32 kt = var_type(field_name(k, nocv(t))); init_part(c, node(X_FIELD, kt, to, (u32)k), kt, z, s); } } continue; }
+            if (q) init_part(c, to, t, q, s); else if (x.init) addx(c, field_default(to, t, m, nocv(cls), at)); else if (!(en(d).flags & F_UNION)) { if (isref(t)) { err(at, "a reference member needs a value"); return; } if (is_class(t) && (en((i32)ty(nocv(t)).a).flags & F_UNION)) continue; addx(c, build(to, t, nullptr, 0, 0, at)); }
+        }
+    }
+    NI void dtor_end(Chain& c, u32 cls) { // after the body: the fields and bases, last one first
+        const i32 d = def_of(cls); if (en(d).flags & F_UNION) return; i32 f[64]; int n = 0; for (i32 m = next_field(en(d).child); m >= 0; m = next_field(en(m).sib)) { if (n >= 64) { err(1, "too many fields"); return; } f[n++] = m; }
+        while (n-- > 0 && !bad) { const u32 t = var_type(field_name(f[n], nocv(cls))); if (!t) return; if (isref(t)) continue; const u32 k = destroy(node(X_FIELD, t, me(), (u32)f[n]), t, false); if (k) add(c, node(S_EXPR, 0, k)); } u32 b[8]; u32 nb = bases(nocv(cls), b); while (nb-- > 0 && !bad) { const u32 k = destroy(node(X_BASE, b[nb], me(), nb, is_empty(b[nb])), b[nb], false); if (k) add(c, node(S_EXPR, 0, k)); }
+    }
+    NI void run_special(Inst& I, u32 k) {
+        const u32 cls = I.cls, at = en(I.ent).name; begin(I, cls, false); const i32 d = def_of(cls); Chain c{ 0, 0 }; I.ret = k == SP_ASSIGN || k == SP_MOVE_ASSIGN ? mkref(cls, false, at) : K_VOID; u32 l[1]; const bool two = k == SP_COPY || k == SP_MOVE || k == SP_ASSIGN || k == SP_MOVE_ASSIGN, mv = k == SP_MOVE || k == SP_MOVE_ASSIGN; if (two) l[0] = mkref(mv ? cls : mkcv(cls, 1), false, at); I.sig = mklist(l, two); const u32 o = two ? local(0, l[0], LF_PARAM) : 0; I.params = param_nodes(0);
+        const u32 ft = two ? (mv ? cls : mkcv(cls, 1)) : 0; const Val from = made(ft, mv ? 2 : 1, two ? node(X_DEREF, ft, use(o)) : 0);
+        if (k == SP_CTOR) ctor_start(c, 0, 0, cls, Scope{ -1, 0, cls, en(d).ns }, at); else if (k == SP_DTOR) { set_vptr(c, cls); dtor_end(c, cls); }
+        else {
+            u32 b[8]; const u32 nb = bases(cls, b); const bool ctor_ = k == SP_COPY || k == SP_MOVE; auto part = [&](u32 to, u32 t, const Val& v) { if (ctor_) { addx(c, build(to, t, &v, 1, 3, at)); return; } if (ty(nocv(t)).k == K_ARR) { const Type A = ty(nocv(t)); if (trivial(t, 0)) { add(c, node(S_EXPR, 0, rt(2, K_VOID, arg(addr(to, t)), arg(addr(v.n, t)), num(K_ULLONG, arr_size(t, at))))); return; } if (A.n > 64) { err(at, "large array of objects"); return; } for (u32 i = 0; i < A.n && !bad; i++) assign_one(c, made(A.a, 1, item_at(to, A.a, i)), made(mkcv(A.a, cvof(v.t)), v.cat, item_at(v.n, A.a, i)), at); return; } assign_one(c, made(t, 1, to), v, at); };
+            for (u32 i = 0; i < nb && !bad; i++) { const u32 bt = mkcv(b[i], cvof(ft)); part(node(X_BASE, b[i], me(), i, is_empty(b[i])), b[i], made(bt, from.cat, node(X_BASE, bt, from.n, i, is_empty(b[i])))); } if (ctor_) set_vptr(c, cls);
+            if (en(d).flags & F_UNION) add(c, node(S_EXPR, 0, assign(me(), from.n))); else for (i32 m = next_field(en(d).child); m >= 0 && !bad; m = next_field(en(m).sib)) { const u32 t = var_type(field_name(m, cls)); if (!t) return; const u32 to = node(X_FIELD, t, me(), (u32)m), fr = node(X_FIELD, t, from.n, (u32)m); if (isref(t)) { add(c, node(S_EXPR, 0, assign(to, fr))); continue; } const u32 vt = en(m).flags & F_MUTABLE ? t : mkcv(t, cvof(ft)); if (ctor_ && ty(nocv(t)).k == K_ARR) { if (trivial(t, 0)) { add(c, node(S_EXPR, 0, rt(2, K_VOID, arg(addr(to, t)), arg(addr(fr, t)), num(K_ULLONG, arr_size(t, at))))); continue; } const Type A = ty(nocv(t)); if (A.n > 64) { err(at, "large array of objects"); return; } for (u32 i = 0; i < A.n && !bad; i++) { const Val v = made(mkcv(A.a, cvof(ft)), from.cat, item_at(fr, A.a, i)); addx(c, build(item_at(to, A.a, i), A.a, &v, 1, 3, at)); } continue; } part(to, t, made(vt, from.cat, fr)); }
+            if (!ctor_ && !bad) add(c, node(S_RET, 0, node(X_SELF, mk(K_PTR, cls))));
+        }
+        if (bad) return; I.root = node(S_BLOCK, 0, c.first); I.vars = vars;
+    }
+    NI u32 arr_size(u32 t, u32 at) { u32 al = 1; return sizeof_type(t, at, al); }
+    NI void assign_one(Chain& c, const Val& l, const Val& r, u32 at) { const Val ab[2] = { l, r }; Val o; if (!(is_class(l.t) && declared(l.t, SP_ASSIGN) < 0 && declared(l.t, SP_MOVE_ASSIGN) < 0) && overloaded('=', ab, 2, Scope{ -1, 0, 0, -1 }, at, o)) {} else if (!bad) o = assignment(l, r, '=', at); if (!bad) addx(c, flat(o)); }
+    NI void run_var(Inst& I) { // a global variable or static member. params: 1 constant, 2 defined elsewhere, 3 built when the program starts
+        begin(I, 0, false); u32 a = I.args; i32 e = I.ent; if (a && (en(e).flags & F_TEMPLATE)) e = specialize(I.ent, I.args, I.cls, a); u32 t = var_type(Name{ N_ENT, 0, I.ent, I.cls, I.args }); if (!t) return; const Ent* x = &en(e); Scope s = scope_of(e, I.cls, a);
+        if (I.cls && !x->init) { const i32 d = def_of(I.cls); for (i32 i = find(ns_scope(x->ns), x->h); i >= 0; i = en(i).next) if (en(i).kind == E_OUTDEF && !en(i).npar && outer_is(en(i).name, en(d).h)) { x = &en(i); s = Scope{ x->ntp ? i : -1, x->ntp ? D->selargs[I.cls] : 0, I.cls, x->ns }; break; } }
+        if ((x->flags & F_EXTERN) && !x->init) for (i32 i = find(x->scope, x->h); i >= 0; i = en(i).next) if (en(i).kind == E_VAR && !((en(i).flags & F_EXTERN) && !en(i).init)) { x = &en(i); s = scope_of(i, 0, 0); break; }
+        if (ty(t).k == K_UARR && x->init) { if (isp(x->init, '{')) t = mk(K_ARR, ty(t).a, count_list(x->init, s)); else { u32 q = x->init; const Val v = expr(q, s, 1); if (bad) return; if (is_arr(v.t)) t = mk(K_ARR, ty(t).a, ty(nocv(v.t)).n); } }
+        I.sig = t; if ((x->flags & F_EXTERN) && !x->init) { I.params = 2; return; } const u32 at = x->name; const bool br = x->init && isp(x->init, '{') && !isp(x->init - 1, '=');
+        if (x->init && (is_int(t) || is_enum(t) || is_ptr(t))) { const u32 sb = bad; const char* sm = msg; u32 q = isp(x->init, '{') ? x->init + 1 : x->init; if (isp(x->init, '{') && isp(q, '}')) { I.params = 1; I.root = num(nocv(t), 0); return; } const Val v = constant(q, s, 1); if (stopped()) return; if (!bad && v.known && !is_float(v.t)) { I.params = 1; I.root = num(nocv(t), fit(v.v, is_enum(t) ? underlying(t) : t)); return; } bad = sb; msg = sm; emit = true; }
+        const u32 me_ = node(X_GLOBAL, t, (u32)(&I - D->inst)); Val v; int n = 0; if (x->init) { u32 q = x->init; v = isp(q, '{') ? listval(q, &s) : expr(q, s, 1); n = 1; if (bad) return; } u32 code; if (isref(t)) { if (!n) { err(at, "a reference needs a value"); return; } u32 keep = 0; const u32 r = bind(v, t, at, &keep); if (bad) return; if (keep) nd(keep).c |= LF_STATIC; code = assign(me_, addr(r, ty(t).a)); } else code = build(me_, t, &v, n, n ? (br ? 2 : 3) : 0, at); if (bad) return;
+        I.root = code ? node(S_EXPR, 0, full_expr(code, 0)) : 0; I.vars = vars; I.params = 3; if (!isref(t) && !trivial(t, F_DTOR)) { const u32 k = destroy(me_, t, false); I.on = k ? node(S_EXPR, 0, k) : 0; } else I.on = 0;
+    }
+
+    // ------------------------------------------------------------ constexpr functions: the tree of the function is run
+    struct Env { u32 n, steps, key[20]; i64 v[20]; i64 ret; };
+    NI void run_constant(const Pick& k, const i64* a, int n, Val& z, u32 at) {
+        const u32 id = mkinst(k.e, k.cls, k.args); const Inst& I = D->inst[id]; const u32 st = a_load(&I.status); a_fence(); if (st == I_NEW) { waiting = true; on = id; err(at, "waiting"); return; } if (st != I_DONE || !I.root) return; Env e; e.steps = 0; i64 r = 0; if (interpret(I, a, n, e, r)) { z.known = true; z.v = fit(r, is_enum(z.t) ? underlying(z.t) : z.t); }
+    }
+    NI bool interpret(const Inst& I, const i64* a, int n, Env& e, i64& r) { e.n = 0; int i = 0; for (u32 q = I.params; q; q = nd(q).next, i++) { if (i >= n || e.n >= 20) return false; e.key[e.n] = nd(q).a; e.v[e.n++] = a[i]; } if (i != n) return false; if (run(I.root, e) != 1) return false; r = e.ret; return true; }
+    NI i64* slot_var(u32 n, Env& e) { const Node& x = nd(n); if (x.op != X_LOCAL || x.b) return nullptr; for (u32 i = 0; i < e.n; i++) if (e.key[i] == x.a) return e.v + i; if (e.n >= 20) return nullptr; e.key[e.n] = x.a; e.v[e.n] = 0; return e.v + e.n++; }
+    NI bool eval(u32 n, Env& e, i64& r) {
+        if (!n || low() || ++e.steps > 100000) return false; const Node x = nd(n); i64 a = 0, b = 0;
+        switch (x.op) {
+        case X_INT: r = (i64)((u64)x.a | (u64)x.b << 32); return true;
+        case X_LOCAL: { const i64* v = slot_var(n, e); if (!v) return false; r = *v; return true; }
+        case X_CAST: if (!eval(x.a, e, r)) return false; if (x.t && (is_int(x.t) || is_enum(x.t))) r = fit(r, is_enum(x.t) ? underlying(x.t) : x.t); return !x.t || !is_float(x.t);
+        case X_COND: if (!eval(x.a, e, a)) return false; return eval(a ? x.b : x.c, e, r);
+        case X_COMMA: return eval(x.a, e, a) && eval(x.b, e, r);
+        case X_UN: case X_POST: { if (x.c == P2('+', '+') || x.c == P2('-', '-')) { i64* v = slot_var(x.a, e); if (!v || !is_int(x.t)) return false; const i64 o = *v; *v = fit(o + (x.c == P2('+', '+') ? 1 : -1), x.t); r = x.op == X_POST ? o : *v; return true; } if (!eval(x.a, e, a)) return false; r = x.c == '!' ? !a : fit(x.c == '-' ? (i64)(0 - (u64)a) : x.c == '~' ? ~a : a, x.t); return !is_float(x.t); }
+        case X_ASSIGN: { i64* v = slot_var(x.a, e); if (!v || !(is_int(nd(x.a).t) || is_enum(nd(x.a).t)) || !eval(x.b, e, b)) return false; v = slot_var(x.a, e); const u32 t = nd(x.a).t; if (x.c == '=') { *v = r = fit(b, is_enum(t) ? underlying(t) : t); return true; } const u64 op = x.c == P3('<', '<', '=') ? P2('<', '<') : x.c == P3('>', '>', '=') ? P2('>', '>') : x.c & 0xFF; if (!eval_bin(op, t, nd(x.b).t, *v, b, r)) return false; *v = r = fit(r, t); return true; }
+        case X_BIN: if (!eval(x.a, e, a)) return false; if (x.c == ANDAND) { if (!a) { r = 0; return true; } if (!eval(x.b, e, b)) return false; r = b != 0; return true; } if (x.c == P2('|', '|')) { if (a) { r = 1; return true; } if (!eval(x.b, e, b)) return false; r = b != 0; return true; } if (!eval(x.b, e, b)) return false; return eval_bin(x.c, nd(x.a).t, nd(x.b).t, a, b, r);
+        case X_CALL: { if (!x.a || nd(x.a).op != X_FN) return false; i64 v[MAXA]; int k = 0; for (u32 q = x.b; q; q = nd(q).next) { if (k >= MAXA || !eval(q, e, v[k++])) return false; } const u32 id = nd(x.a).a; const Inst& I = D->inst[id]; const u32 st = a_load(&I.status); a_fence(); if (st == I_NEW) { waiting = true; on = id; err(1, "waiting"); return false; } if (st != I_DONE || !I.root) return false; Env f; f.steps = e.steps; const bool ok = interpret(I, v, k, f, r); e.steps = f.steps; return ok; }
+        } return false;
+    }
+    NI bool eval_bin(u64 op, u32 ta, u32 tb, i64 a, i64 b, i64& r) {
+        if (!ta || !tb || !(is_int(ta) || is_enum(ta)) || !(is_int(tb) || is_enum(tb))) return false; const bool sh = op == P2('<', '<') || op == P2('>', '>'); Val x = val(ta, a), y = val(tb, b); if (is_enum(ta)) x.t = underlying(ta); if (is_enum(tb)) y.t = underlying(tb); const bool em = emit, cs = cst; emit = false; cst = false; const u32 sb = bad; bad = 0; const Val z = arith(x, y, op, sh ? 11 : op == P2('=', '=') || op == P2('!', '=') ? 8 : op == '<' || op == '>' || op == P2('<', '=') || op == P2('>', '=') ? 9 : 12, 1); emit = em; cst = cs; const bool ok = !bad && z.known; bad = sb; r = z.v; return ok;
+    }
+    NI int run(u32 n, Env& e) { // 0 goes on, 1 returned, 2 break, 3 continue, -1 cannot be run
+        i64 v = 0; for (; n; n = nd(n).next) {
+            if (low() || ++e.steps > 100000) return -1; const Node x = nd(n); int r = 0;
+            switch (x.op) {
+            case S_BLOCK: r = run(x.a, e); if (r) return r; break; case S_EXPR: if (x.a && !eval(x.a, e, v)) return -1; break; case S_RET: if (!x.a) return -1; return eval(x.a, e, e.ret) ? 1 : -1; case S_BREAK: return 2; case S_CONT: return 3;
+            case S_IF: if (!eval(x.a, e, v)) return -1; r = run(v ? x.b : x.c, e); if (r) return r; break;
+            case S_WHILE: for (;;) { if (!eval(x.a, e, v)) return -1; if (!v) break; r = run(x.b, e); if (r == 2) break; if (r == 1 || r < 0) return r; } break;
+            case S_DO: do { r = run(x.b, e); if (r == 2) break; if (r == 1 || r < 0) return r; if (!eval(x.a, e, v)) return -1; } while (v); break;
+            case S_FOR: for (;;) { if (x.b) { if (!eval(x.b, e, v)) return -1; if (!v) break; } r = run(x.d, e); if (r == 2) break; if (r == 1 || r < 0) return r; if (x.c && !eval(x.c, e, v)) return -1; } break;
+            default: return -1;
+            }
+        } return 0;
+    }
