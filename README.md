@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/banner.png" alt="gpu2exe: C code, compiled on the GPU, into native Windows programs" width="100%"></p>
+<p align="center"><img src="assets/banner.png" alt="gpu2exe: Compile on the GPU. Run on Windows. CUDA, C, C++ preview, Win64." width="100%"></p>
 
 # gpu2exe
 
