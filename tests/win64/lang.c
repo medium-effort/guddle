@@ -80,6 +80,12 @@ int main(void) {
     CHECK(!"#if and C code disagree about signed char");
 #endif
 
+    /* A switch over a constant whose labels stand in an inner { }. */
+    { int r = 0; switch (2) { case 1: r = 1; break; { case 2: r = 20; case 3: r++; } } CHECK(r == 21); }
+    { int r = 0; switch (3) { case 1: { r = 1; break; case 3: r = 30; } break; default: r = 9; } CHECK(r == 30); }
+    { int r = 0; switch (7) { case 1: switch (r) { case 7: r = 70; } break; default: r = 9; } CHECK(r == 9); }
+    { int r = 0; switch (4) { case 0: while (r < 9) { r++; case 4: r += 3; } } CHECK(r == 11); }
+
     { int r = setjmp(jb); if (r == 0) { jump_out(5); CHECK(0); } else CHECK(r == 42); }
 
     if (!failed) puts("all language checks passed");
