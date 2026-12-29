@@ -1328,6 +1328,8 @@ struct Optimizer {
             w.ver[r]++; w.cp[r] = NONE; w.e[r].kind = 0; w.pend[r] = 0; w.cc[r] = 0; w.ext[r] = 0;
         }
         if (u.fw) w.fver++;
+        // An operation before a jump may not move behind it: the other side can need its result as well.
+        if (is_jump(o.op) || !goes_on(o.op) || o.op == IR_JMP_TABLE) for (auto& p : w.pend) p = 0;
         d = OPS.d[o.op];
         if (own) {
             const bool store = (d & D_STORE) != 0, x = (d & (store ? D_R2X : D_R1X)) != 0;

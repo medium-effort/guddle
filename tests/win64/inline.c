@@ -43,6 +43,17 @@ static int leave(int a) { if (a) longjmp(env, a); return 0; }
 static int catcher(int a) { volatile int seen = 1; int r = setjmp(env); if (r) return r + seen; seen = 10; return leave(a); }
 static int zeroed(void) { int a[4] = {0}; a[1]++; return a[0] + a[1] + a[2] + a[3]; }
 __declspec(noinline) int visible(int a) { return a ^ 0x55; }          // also has to exist for other files
+// An addition may move into the memory access that uses it, but not if the other side of a branch needs it too.
+static __declspec(noinline) i64 branch1(int *p, int c, int *start) { p++; if (c) return *p; return p - start; }
+static __declspec(noinline) i64 branch2(int *p, i64 k, int c) { k += 2; if (c > 3) return p[k]; return k; }
+static __declspec(noinline) i64 branch3(char *p, int c) { p += 3; switch (c) { case 1: return *p; case 2: return p[1]; case 3: return (i64)p; } return p - (char *)0; }
+static __declspec(noinline) i64 branch4(i64 *p, i64 *end) { i64 s = 0; for (;;) { p++; if (p == end) return s * 100 + (end - p); s += *p; if (s > 50) return *p; } }
+static __declspec(noinline) i64 branch5(i64 a, i64 b, int c) { i64 i = b * a; i++; if (c) { a = ((char *)a)[i]; return a; } return i; }
+static __declspec(noinline) i64 branch6(const char *s, int n) {
+    i64 i, r = 0;
+    for (i = 0; i < n; i++) { if (s[i] == 1) { i++; if (n > 5) { r += s[i]; i = r; } r += i; } }
+    return r;
+}
 static int apply(int (*f)(int), int a) { return f(a); }
 
 int main(void) {
@@ -72,6 +83,15 @@ int main(void) {
     CHECK(apply(sq, 7) == 49 && apply(visible, 0) == 0x55 && visible(0x55) == 0);
     CHECK((sq(2) ? sq(3) : sq(4)) + (v > 100 && sq(1)) == 9);
     { int a[4] = {1, 2, 3, 4}; a[sq(1)] += sq(a[sq(1) + 1]); CHECK(a[1] == 11); }
+    {
+        int a[4] = {5, 6, 7, 8}; char t[8] = "abcdefg"; i64 w[5] = {1, 2, 3, 4, 5};
+        CHECK(branch1(a, 1, a) == 6 && branch1(a, 0, a) == 1);
+        CHECK(branch2(a, 1, 4) == 8 && branch2(a, 1, 0) == 3);
+        CHECK(branch3(t, 1) == 'd' && branch3(t, 2) == 'e' && branch3(t, 3) == (i64)(t + 3) && branch3(t, 9) == (i64)(t + 3));
+        CHECK(branch5(6, 7, 0) == 43 && branch5((i64)t, 0, 1) == 'b');
+        CHECK(branch6("\0\1\0\0", 4) == 2 && branch6("\1\3\0\0\0\0", 6) == 6);
+        CHECK(branch4(w, w + 4) == 900 && branch4(w, w + 5) == 1400);
+    }
     printf(failed ? "inline: FAILED\n" : "inline: ok\n");
     return failed;
 }

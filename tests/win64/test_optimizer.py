@@ -112,6 +112,20 @@ class Func:
             lambda: f"((int)((unsigned)({e()}) * {self.pick('1u', '3u', '8u', '24u')} + {self.pick('0u', '1u')}))" if depth < 2 else self.rotation(),
         ])()
 
+    def moved(self):
+        """A pointer or index that changes just before a branch, and is used on one side or on both."""
+        r = self.r
+        t, base, size = r.choice([("unsigned char", "gb", 32), ("unsigned", "ga", 16), ("long long", "gl", 8)])
+        k, at = r.randint(1, 3), r.randint(0, size - 5)
+        use = lambda: r.choice([f"u0 = (unsigned)*m;", f"u1 += (unsigned)(m - {base});", f"u0 ^= (unsigned)m[1]; m = {base};", f"*m = ({t})u0;",
+                                f"i += (int)*m & 1;", f"u1 = (unsigned)i;", f"u0 = (unsigned){base}[i];", f"i = (int)({base}[i] & 3);"])
+        change = r.choice([f"m += {k};", "m++;", f"i += {k};", "i++;", "m++; i++;"])
+        cond = self.cond(1)
+        shape = r.randint(0, 2)
+        body = (f"{change} if ({cond}) {{ {use()} }} {use()}" if shape == 0 else f"{change} if ({cond}) {{ {use()} }} else {{ {use()} }} {use()}" if shape == 1 else
+                f"int w; for (w = 0; w < 2; w++) {{ {change} if ({cond}) {{ {use()} break; }} }}")
+        return f"{{ {t} *m = {base} + {at % 2}; long long i = {at % 2}; {body} u1 += (unsigned)(m - {base}) + (unsigned)i; }}"
+
     def rotation(self):
         """A rotation, or something that only looks like one."""
         r = self.r
@@ -182,6 +196,7 @@ class Func:
                 lambda: f"u{r.randint(0, 1)}{self.pick('++', '--')};", lambda: f"u0 {self.pick('+', '-', '*')}= {self.integer(2)};",
                 lambda: f"ga[{self.index(16, 1)}] {self.pick('+', '-', '*')}= (unsigned)({self.integer(2)});",
                 lambda: f"u0 = {self.rotation()} + {self.rotation()} + ({self.integer(1)});",
+                self.moved, self.moved,
                 lambda: f"u1 = (unsigned)counter((int)({self.integer(1)}));", lambda: f"at({self.place(0)})->d = narrow({self.place(0)});",
                 lambda: f"u1 {self.pick('+', '^')}= {self.rotation()} ^ {self.rotation()} ^ {self.rotation()};",
                 lambda: f"la[{r.randint(0, 7)}] = (int)({self.rotation()} + (unsigned)({self.integer(2)}));",
