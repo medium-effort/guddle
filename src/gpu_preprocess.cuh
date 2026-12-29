@@ -4141,13 +4141,13 @@ struct PpIfParser {
             return v;
         }
         if (s[p] == '\'') {
-            p++; int64_t cv = 0;
+            p++; int64_t cv = 0; int nch = 0;
             while (p < n && s[p] != '\'') {
                 int ch = (s[p] == '\\') ? (p++, decode_escape_char(s, p, n)) : (unsigned char)s[p++];
-                cv = (cv << 8) | (ch & 0xFF);
+                cv = (cv << 8) | (ch & 0xFF); nch++;
             }
             if (p < n && s[p] == '\'') p++;
-            return {cv, false};
+            return {(nch == 1) ? (int64_t)(int8_t)cv : cv, false}; // `char` is signed
         }
         if (is_digit_ch((unsigned char)s[p])) {
             uint64_t v = 0; bool is_u = false;
@@ -4661,13 +4661,13 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                 continue;
             }
             if (c == '\'') {
-                p++; int64_t cv = 0;
+                p++; int64_t cv = 0; int nch = 0;
                 while (p < n && s[p] != '\'') {
                     int ch = (s[p] == '\\') ? (p++, decode_escape_char(s, p, n)) : (unsigned char)s[p++];
-                    cv = (cv << 8) | (ch & 0xFF);
+                    cv = (cv << 8) | (ch & 0xFF); nch++;
                 }
                 if (p < n && s[p] == '\'') p++;
-                if (!push_val(cv, false)) return false;
+                if (!push_val((nch == 1) ? (int64_t)(int8_t)cv : cv, false)) return false; // `char` is signed
                 expect_val = false;
                 continue;
             }
@@ -7997,9 +7997,9 @@ struct IfBcCompiler {
             if (p < end && data[p] == '\\') {
                 p++;
                 if (p >= end) { ok = false; return; }
-                cv = (int64_t)decode_escape_char(data, p, end);
+                cv = (int8_t)decode_escape_char(data, p, end); // `char` is signed
             } else if (p < end && data[p] != '\'') {
-                cv = (unsigned char)data[p++];
+                cv = (int8_t)data[p++];
             } else { ok = false; return; }
             if (p >= end || data[p] != '\'') { ok = false; return; }
             p++;

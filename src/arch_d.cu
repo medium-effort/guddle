@@ -5008,6 +5008,39 @@ static const char* full_table_name(const TuEnv& e) {
     return nullptr;
 }
 
+static const char* function_error_text(int32_t code) {
+    switch (code) {
+        case FN_ERR_COMPUTED_GOTO:  return "computed goto (`goto *p`, `&&label`) is not supported";
+        case FN_ERR_TOO_MANY_GOTOS: return "too many goto, label or return statements";
+        case FN_ERR_UNDEFINED_LABEL: return "goto to a label that does not exist";
+        case -98:                   return "function too large";
+        case -99:                   return "out of memory for generated code; compile fewer files at once";
+        default:                    return "internal error";
+    }
+}
+
+// Stops the compile if any live function could not be compiled: its code would be missing.
+static void check_function_errors(const FuncJob* d_jobs, uint32_t n, const TuEnv* d_envs, const char* d_src, const char* d_pch_src) {
+    if (n == 0u) return;
+    std::vector<FuncJob> jobs(n);
+    CUDA_CHECK(cudaMemcpy(jobs.data(), d_jobs, sizeof(FuncJob) * n, cudaMemcpyDeviceToHost));
+    for (const FuncJob& j : jobs) {
+        if (j.error_code == 0 || (j.func_flags & 16u)) continue;
+        char name[128] = "?";
+        TuEnv e{};
+        SymRec sr{};
+        CUDA_CHECK(cudaMemcpy(&e, d_envs + j.tu_id, sizeof(TuEnv), cudaMemcpyDeviceToHost));
+        if (j.sym_id < e.num_syms && j.sym_id < e.max_syms) {
+            CUDA_CHECK(cudaMemcpy(&sr, e.syms + j.sym_id, sizeof(SymRec), cudaMemcpyDeviceToHost));
+            const uint32_t nl = (sr.name_len < 127u) ? sr.name_len : 127u;
+            const char* from = !(sr.name_off & 0xC0000000u) ? d_src + sr.name_off
+                             : ((sr.name_off & 0x40000000u) && d_pch_src) ? d_pch_src + (sr.name_off & 0x3FFFFFFFu) : nullptr;
+            if (nl > 0u && from) { CUDA_CHECK(cudaMemcpy(name, from, nl, cudaMemcpyDeviceToHost)); name[nl] = 0; }
+        }
+        compile_fatal_tu(j.tu_id, std::string("in function '") + name + "': " + function_error_text(j.error_code));
+    }
+}
+
 // Returns the first file with a full table, or -1.
 static int find_full_table(const TuEnv* d_envs, const uint32_t* d_fcnt, uint32_t n, uint32_t max_jobs, std::string& what) {
     std::vector<TuEnv> envs(n);
@@ -6284,6 +6317,7 @@ void gpu_run_backend_arch_d(
         compile_fatal("not enough room for the intermediate code; compile fewer files at once");
     }
     if (rerun_with_bigger_tables(nullptr)) return; // function bodies add symbols and constants too
+    check_function_errors(d_jobs, total_funcs, d_envs, ts.d_src, pch_ts.d_src);
     uint32_t* d_ir_to_byte  = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
     uint8_t*  d_code_arena  = P.code_arena.ensure<uint8_t>(CODE_ARENA_CAP);
     RelocRec* d_reloc_arena = P.reloc_arena.ensure<RelocRec>(RELOC_ARENA_CAP);
@@ -6312,15 +6346,7 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemcpy(h_cr, d_bumps + 2, sizeof(uint32_t) * 2, cudaMemcpyDeviceToHost));
         if (h_cr[0] > CODE_ARENA_CAP || h_cr[1] > RELOC_ARENA_CAP)
             compile_fatal("not enough room for the machine code; compile fewer files at once");
-        if (tr && total_funcs > 0) { // functions the GPU gave up on
-            std::vector<FuncJob> hj(total_funcs);
-            CUDA_CHECK(cudaMemcpy(hj.data(), d_jobs, sizeof(FuncJob) * total_funcs, cudaMemcpyDeviceToHost));
-            uint32_t nf = 0, shown = 0;
-            for (const FuncJob& j : hj) if (j.error_code != 0 && !(j.func_flags & 16u)) nf++;
-            fprintf(stderr, "[TRACE] functions with an error code: %u of %u\n", nf, total_funcs);
-            for (const FuncJob& j : hj) if (j.error_code != 0 && !(j.func_flags & 16u) && shown++ < 5)
-                fprintf(stderr, "[TRACE]   file %u symbol %u: error %d, %u bytes of code\n", j.tu_id, j.sym_id, j.error_code, j.code_len);
-        }
+        check_function_errors(d_jobs, total_funcs, d_envs, ts.d_src, pch_ts.d_src);
     }
 
     // Fast 8-byte GPU check for Mini-GAS (1) / Full-GAS (2): skips 945KB h_envs_post D2H on non-kernel builds!

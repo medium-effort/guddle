@@ -1,11 +1,14 @@
 <#
 .SYNOPSIS
   Checks gpu2exe's calling convention against MSVC: builds tests\win64\abi_*.c with both
-  compilers, links all four combinations and runs them natively.
+  compilers, links all four combinations and runs them natively. Then runs lang.c, which
+  checks language features (needs -Headers).
 .PARAMETER MsvcOnly
   Only run the MSVC/MSVC combination (checks the tests themselves).
+.PARAMETER Headers
+  Folder with the MinGW-w64 C headers, e.g. lib\libc\include\any-windows-any of a Zig installation.
 #>
-param([switch]$MsvcOnly)
+param([switch]$MsvcOnly, [string]$Headers = "")
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root "tests\win64"
@@ -40,3 +43,13 @@ foreach ($a in $kinds) { foreach ($b in $kinds) {
 } }
 if ($failed) { Write-Host "$failed combination(s) failed"; exit 1 }
 Write-Host "calling convention: all combinations passed"
+if ($Headers -and -not $MsvcOnly) {
+    & (Join-Path $root "build\gpucc.exe") -c -idirafter $Headers "$src\lang.c" -o "$out\lang.obj"
+    if ($LASTEXITCODE -ne 0) { throw "gpu2exe failed on lang.c" }
+    $log = & link.exe /nologo /subsystem:console "/out:$out\lang.exe" "$out\lang.obj" libcmt.lib legacy_stdio_definitions.lib oldnames.lib 2>&1
+    if ($LASTEXITCODE -ne 0) { $log | Select-Object -First 8; throw "Linking lang.c failed" }
+    & "$out\lang.exe"
+    if ($LASTEXITCODE -ne 0) { exit 1 }
+} elseif (-not $MsvcOnly) {
+    Write-Host "NOT RUN: language checks (pass -Headers <MinGW-w64 include folder>)"
+}

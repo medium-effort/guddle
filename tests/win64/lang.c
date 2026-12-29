@@ -1,0 +1,87 @@
+/* Language features that once compiled to wrong code. Prints one line per failed check. */
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+
+static int failed;
+#define CHECK(c) do { if (!(c)) { printf("FAILED line %d: %s\n", __LINE__, #c); failed = 1; } } while (0)
+
+static int callee(void *p, int a) { (void)p; return a + 1; }
+
+/* A type that is only known inside the function, used by va_arg. */
+static void *local_type(int n, ...) {
+    va_list ap; void *r;
+    va_start(ap, n);
+    { typedef int (*fn_t)(void *, int); r = (void *)va_arg(ap, fn_t); }
+    va_end(ap);
+    return r;
+}
+
+static unsigned long long bits(double d) { unsigned long long u; memcpy(&u, &d, 8); return u; }
+
+static const wchar_t g_wide[] = L"g\u00e9\x20ac";
+static const wchar_t *g_ptrs[] = { L"one", L"two", L"three" };
+static const wchar_t *g_tail = L"abcdef" + 2;
+static struct { wchar_t name[6]; int n; } g_rec = { L"xyz", 7 };
+
+static char g_braced[] = {"braced"};
+static wchar_t g_wbraced[] = {L"wide",};
+static const long long g_cond = 1 ? -1 : 0u;
+
+static jmp_buf jb;
+static void jump_out(int depth) { char pad[300]; pad[depth] = 1; if (depth == 0) longjmp(jb, 42); jump_out(depth - 1); pad[0]++; }
+
+int main(void) {
+    volatile double zero = 0.0; volatile float zerof = 0.0f; volatile double x = 2.5;
+    CHECK(bits(-zero) == 0x8000000000000000ull);
+    CHECK(1.0 / -(double)zerof < 0);
+    CHECK(-x == -2.5 && -(-x) == 2.5);
+
+    /* Decimal literals must be rounded to the nearest double. */
+    CHECK(bits(3.14159265358979323846) == 0x400921fb54442d18ull && bits(1e23) == 0x44b52d02c7e14af6ull);
+    CHECK(bits(1.0e-10) == 0x3ddb7cdfd9d7bdbbull && bits(5e-324) == 1 && bits(2.2250738585072014e-308) == 0x10000000000000ull);
+    CHECK(bits(123456789012345678901234567890.0) == 0x45f8ee90ff6c373eull && bits(1.7976931348623157e308) == 0x7fefffffffffffffull);
+    CHECK(bits(1.00000017881393432617187499f) == 0x3ff0000020000000ull && bits(0x1.8p-1074) == 2 && 0x.8p1 == 1.0);
+
+    CHECK(local_type(1, callee) == (void *)callee);
+
+    CHECK(sizeof(long double) == sizeof(double));
+    CHECK(sizeof(1.0L) == 8);
+    { char b[40]; long double v = 1.25L; sprintf(b, "%.3Lf", v * 2); CHECK(strcmp(b, "2.500") == 0); }
+
+    CHECK(sizeof(L"abc") == 8 && sizeof(wchar_t) == 2);
+    CHECK(wcslen(L"abc") == 3 && L"abc"[2] == L'c' && L"abc"[3] == 0);
+    CHECK(wcscmp(L"ab" "cd", L"abcd") == 0 && wcscmp("ab" L"cd", L"abcd") == 0);
+    CHECK(sizeof(g_wide) == 8 && g_wide[1] == 0xe9 && g_wide[2] == 0x20ac && g_wide[3] == 0);
+    CHECK(L'\u20ac' == 0x20ac && L'\xffff' == 0xffff && L'A' == 65);
+    CHECK(L'é' == 0xe9 && L"€"[0] == 0x20ac && sizeof(L"€") == 4);
+    CHECK(sizeof(L"😀") == 6 && L"😀"[0] == 0xd83d && L"😀"[1] == 0xde00);
+    CHECK(wcscmp(g_ptrs[2], L"three") == 0 && wcscmp(g_tail, L"cdef") == 0);
+    CHECK(wcscmp(g_rec.name, L"xyz") == 0 && g_rec.name[5] == 0 && g_rec.n == 7);
+    { wchar_t l[] = L"local"; wchar_t big[10] = L"hi"; CHECK(sizeof(l) == 12 && wcscmp(l, L"local") == 0 && big[1] == 'i' && big[9] == 0); }
+    { char s[] = "plain", t[8] = "ab"; CHECK(sizeof(s) == 6 && strcmp(s, "plain") == 0 && t[1] == 'b' && t[7] == 0); }
+
+    CHECK(sizeof(g_braced) == 7 && strcmp(g_braced, "braced") == 0);
+    CHECK(sizeof(g_wbraced) == 10 && wcscmp(g_wbraced, L"wide") == 0);
+    { char l[] = {"local"}; char m[][3] = {"ab", {"cd"}}; CHECK(sizeof(l) == 6 && strcmp(l, "local") == 0 && sizeof(m) == 6 && m[1][1] == 'd'); }
+
+    /* `?:` has the common type of both branches, also when the condition is a constant. */
+    CHECK((1 ? -1 : 0u) > 0 && (0 ? 1u : -1) > 0 && g_cond == 0xffffffffll);
+    CHECK(sizeof(1 ? 'a' : 1ll) == 8);
+    { char b[60]; int five = 5; sprintf(b, "%lld %.1f", 1 ? five : 0ll, 1 ? five : 0.5); CHECK(strcmp(b, "5 5.0") == 0); }
+    { unsigned three = 3; CHECK(three - 5 > 0); }
+
+    { volatile int c = '\xff'; CHECK(c == -1 && '\377' < 0 && 'a' == 97); }
+#if '\377' < 0
+    CHECK(1);
+#else
+    CHECK(!"#if and C code disagree about signed char");
+#endif
+
+    { int r = setjmp(jb); if (r == 0) { jump_out(5); CHECK(0); } else CHECK(r == 42); }
+
+    if (!failed) puts("all language checks passed");
+    return failed;
+}

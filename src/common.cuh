@@ -162,6 +162,54 @@ __host__ __device__ __forceinline__ int decode_escape_char(const char* s, uint32
     }
 }
 
+// Decodes one character of an L"..." / L'...' literal (UTF-8 source) to UTF-16.
+// Returns the number of units written to `out`: 1, or 2 for a surrogate pair.
+static __host__ __device__ inline uint32_t decode_wide_char(const char* s, uint32_t& i, uint32_t end, uint16_t out[2]) {
+    uint32_t cp = (unsigned char)s[i++];
+    if (cp == '\\' && i < end) {
+        if (s[i] != 'u' && s[i] != 'U') {
+            out[0] = (uint16_t)decode_escape_char(s, i, end);
+            return 1;
+        }
+        uint32_t digits = (s[i++] == 'u') ? 4u : 8u;
+        cp = 0;
+        for (uint32_t k = 0; k < digits && i < end && is_xdigit_ch((unsigned char)s[i]); k++) {
+            char d = s[i++];
+            cp = (cp << 4) | (uint32_t)((d <= '9') ? (d - '0') : ((d | 32) - 'a' + 10));
+        }
+    } else if (cp >= 0xC0u) {
+        uint32_t extra = (cp >= 0xF0u) ? 3u : ((cp >= 0xE0u) ? 2u : 1u);
+        uint32_t v = cp & (0x3Fu >> extra);
+        uint32_t k = 0;
+        while (k < extra && i + k < end && ((unsigned char)s[i + k] & 0xC0u) == 0x80u) { v = (v << 6) | ((unsigned char)s[i + k] & 0x3Fu); k++; }
+        if (k == extra) { cp = v; i += extra; } // otherwise not UTF-8: keep the byte
+    }
+    if (cp < 0x10000u) { out[0] = (uint16_t)cp; return 1; }
+    cp -= 0x10000u;
+    out[0] = (uint16_t)(0xD800u | ((cp >> 10) & 0x3FFu));
+    out[1] = (uint16_t)(0xDC00u | (cp & 0x3FFu));
+    return 2;
+}
+
+// Value of a character constant; `s` includes the quotes and an `L` prefix if `wide`.
+static __host__ __device__ inline uint64_t decode_char_literal(const char* s, uint32_t len, bool wide) {
+    uint32_t i = wide ? 2u : 1u;
+    const uint32_t end = (len > 0) ? (len - 1u) : 0u;
+    if (wide) {
+        uint16_t u[2] = {0, 0};
+        if (i < end) decode_wide_char(s, i, end, u);
+        return u[0];
+    }
+    uint32_t ch = 0, n = 0;
+    while (i < end) {
+        int c = (s[i] == '\\') ? (i++, decode_escape_char(s, i, end)) : (unsigned char)s[i++];
+        ch = (ch << 8) | (uint32_t)(c & 0xFF);
+        n++;
+    }
+    // `char` is signed: '\xff' is -1
+    return (uint64_t)(int64_t)((n == 1) ? (int32_t)(int8_t)ch : (int32_t)ch);
+}
+
 // ============================================================
 // Token Kinds (C99 + essential glibc/GNU compatibility tokens)
 // ============================================================

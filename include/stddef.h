@@ -5,7 +5,7 @@ typedef __SIZE_TYPE__ size_t;
 typedef __PTRDIFF_TYPE__ ptrdiff_t;
 #ifndef __wchar_t_defined
 #define __wchar_t_defined 1
-typedef int wchar_t;
+typedef unsigned short wchar_t; /* UTF-16, as in Windows */
 #endif
 typedef struct {
     long long __ll;

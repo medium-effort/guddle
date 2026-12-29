@@ -61,6 +61,8 @@ enum BuiltinTypeId : uint32_t {
 static constexpr bool WIN64_ABI = (GPU2EXE_WIN64 != 0);
 static constexpr uint32_t TID_LONG  = WIN64_ABI ? TID_I32 : TID_I64;
 static constexpr uint32_t TID_ULONG = WIN64_ABI ? TID_U32 : TID_U64;
+// The Microsoft C runtime uses the same 8-byte format for `long double` and `double`.
+static constexpr uint32_t TID_LDOUBLE = WIN64_ABI ? TID_F64 : TID_F80;
 // Literal suffixes that make an integer constant at least 64 bits wide.
 static constexpr uint16_t TF_LIT64  = WIN64_ABI ? (uint16_t)TF_LLONG : (uint16_t)(TF_LONG | TF_LLONG);
 

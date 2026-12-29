@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include <ctime>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1761,7 +1762,7 @@ struct HostVfsBuilder {
             "#define __SIZEOF_SHORT__ 2\n"
             "#define __SIZEOF_FLOAT__ 4\n"
             "#define __SIZEOF_DOUBLE__ 8\n"
-            "#define __SIZEOF_LONG_DOUBLE__ 16\n"
+            "#define __SIZEOF_LONG_DOUBLE__ 8\n"
             "#define __SIZEOF_INT128__ 16\n"
             "#define __SIZEOF_SIZE_T__ 8\n"
             "#define __SIZEOF_PTRDIFF_T__ 8\n"
@@ -1788,10 +1789,14 @@ struct HostVfsBuilder {
             "#define __UINT16_TYPE__ unsigned short\n"
             "#define __UINT32_TYPE__ unsigned int\n"
             "#define __UINT64_TYPE__ unsigned long long\n"
-            "#define __DATE__ \"Dec 26 2026\"\n"
-            "#define __TIME__ \"00:00:00\"\n"
             "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
+        {
+            char when[80];
+            time_t now = time(nullptr);
+            strftime(when, sizeof(when), "#define __DATE__ \"%b %e %Y\"\n#define __TIME__ \"%H:%M:%S\"\n", localtime(&now));
+            pd += when;
+        }
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
         }

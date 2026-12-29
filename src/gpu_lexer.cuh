@@ -249,6 +249,152 @@ __device__ __forceinline__ TokKind classify_keyword_hash(uint64_t h, uint32_t le
 // ============================================================
 // Literal Parsers (device helpers used by parallel classifier)
 // ============================================================
+// Rounds q * 2^(E-63) (top bit of q set; `sticky`: more non-zero bits follow) to the nearest
+// double or float, ties to even. Returns the bits of the result as a double.
+__device__ inline uint64_t round_float_bits(uint64_t q, bool sticky, int E, bool f32) {
+    const int prec = f32 ? 24 : 53, emin = f32 ? -126 : -1022, emax = f32 ? 127 : 1023;
+    const uint64_t inf = 0x7FF0000000000000ULL;
+    const int drop = 64 - prec + ((E < emin) ? emin - E : 0);
+    if (drop > 64) return 0;
+    uint64_t m = (drop == 64) ? 0 : (q >> drop);
+    const uint64_t below = q << (64 - drop); // the bits that are dropped, left-aligned
+    if ((below >> 63) && (sticky || (below << 1) || (m & 1))) m++;
+    if (E >= emin && (m >> prec)) { m >>= 1; E++; }
+    if (E > emax) return inf;
+    if (!f32) return (E < emin) ? m : (((uint64_t)(E + 1023) << 52) | (m & 0xFFFFFFFFFFFFFULL));
+    if (m == 0) return 0;
+    int e = ((E < emin) ? emin : E) - 23; // value of the lowest bit of m
+    while (!(m >> 52)) { m <<= 1; e--; }
+    return ((uint64_t)(e + 52 + 1023) << 52) | (m & 0xFFFFFFFFFFFFFULL);
+}
+
+// digits (with an optional '.') * 10^exp10, correctly rounded: divides big integers, 64 result bits.
+__device__ __noinline__ uint64_t decimal_to_bits_exact(const char* s, uint32_t len, int exp10, bool f32) {
+    constexpr int W = 92;             // enough for MAX_DIGITS digits and for 5^(MAX_DIGITS + 342)
+    constexpr int MAX_DIGITS = 780;   // no tie between two doubles has more significant digits
+    uint32_t num[W], den[W];
+    for (int i = 0; i < W; i++) num[i] = den[i] = 0;
+    den[0] = 1;
+    int nn = 1, dn = 1, digits = 0;
+    bool sticky = false, frac = false;
+    auto mul_add = [](uint32_t* x, int& n, uint32_t mul, uint32_t add) {
+        uint64_t c = add;
+        for (int i = 0; i < n; i++) { c += (uint64_t)x[i] * mul; x[i] = (uint32_t)c; c >>= 32; }
+        if (c) x[n++] = (uint32_t)c;
+    };
+    uint32_t chunk = 0, scale = 1;
+    for (uint32_t i = 0; i < len; i++) {
+        if (s[i] == '.') { frac = true; continue; }
+        const uint32_t d = (uint32_t)(s[i] - '0');
+        if (digits == 0 && d == 0) { if (frac) exp10--; continue; }
+        if (digits == MAX_DIGITS) { sticky |= d != 0; if (!frac) exp10++; continue; }
+        digits++;
+        if (frac) exp10--;
+        chunk = chunk * 10 + d; scale *= 10;
+        if (scale == 1000000000u) { mul_add(num, nn, scale, chunk); chunk = 0; scale = 1; }
+    }
+    if (scale != 1) mul_add(num, nn, scale, chunk);
+    if (digits == 0 || digits + exp10 < -326) return 0;
+    if (digits + exp10 > 310) return 0x7FF0000000000000ULL;
+    {   // 10^e = 5^e * 2^e
+        uint32_t* x = (exp10 < 0) ? den : num;
+        int& n = (exp10 < 0) ? dn : nn;
+        int e = (exp10 < 0) ? -exp10 : exp10;
+        for (; e >= 13; e -= 13) mul_add(x, n, 1220703125u, 0);
+        for (; e > 0; e--) mul_add(x, n, 5, 0);
+    }
+    auto bit_length = [](const uint32_t* x, int n) {
+        int b = 0;
+        for (uint32_t t = x[n - 1]; t; t >>= 1) b++;
+        return 32 * (n - 1) + b;
+    };
+    auto shift_left = [](uint32_t* x, int by) {
+        const int w = by >> 5, b = by & 31;
+        for (int i = W - 1; i >= 0; i--) {
+            uint32_t v = (i >= w) ? (x[i - w] << b) : 0;
+            if (b && i > w) v |= x[i - w - 1] >> (32 - b);
+            x[i] = v;
+        }
+    };
+    const int sh = bit_length(num, nn) - bit_length(den, dn);
+    if (sh > 0) shift_left(den, sh); else shift_left(num, -sh);
+    const int n = ((nn > dn) ? nn : dn) + 1; // words in use, with room for a doubled remainder
+    int E = sh + exp10;
+    // num / den is in (1/2, 2): produce quotient bits, starting at the first 1
+    uint64_t q = 0;
+    for (int bit = 63; bit >= 0;) {
+        int i = n - 1;
+        while (i > 0 && num[i] == den[i]) i--;
+        if (num[i] >= den[i]) {
+            uint64_t borrow = 0;
+            for (int k = 0; k < n; k++) {
+                const uint64_t t = (uint64_t)num[k] - den[k] - borrow;
+                num[k] = (uint32_t)t; borrow = (t >> 32) & 1;
+            }
+            q |= 1ULL << bit;
+            bit--;
+        } else if (q) bit--;
+        else E--;
+        uint32_t carry = 0;
+        for (int k = 0; k < n; k++) { const uint32_t v = num[k]; num[k] = (v << 1) | carry; carry = v >> 31; }
+    }
+    for (int k = 0; k < n && !sticky; k++) sticky = num[k] != 0;
+    return round_float_bits(q, sticky, E, f32);
+}
+
+// Bits (as a double) of a floating-point literal without its suffix.
+__device__ __noinline__ uint64_t parse_float_literal(const char* s, uint32_t end, bool is_hex, bool f32) {
+    auto parse_exponent = [&](uint32_t i) {
+        int sign = 1, e = 0;
+        if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
+        for (; i < end && is_digit_ch((unsigned char)s[i]); i++) if (e < 100000) e = e * 10 + (s[i] - '0');
+        return sign * e;
+    };
+    if (is_hex) {
+        uint64_t m = 0;
+        int e2 = 0;
+        bool sticky = false, frac = false;
+        uint32_t i = 2;
+        for (; i < end && (s[i] == '.' || is_xdigit_ch((unsigned char)s[i])); i++) {
+            const char c = s[i];
+            if (c == '.') { frac = true; continue; }
+            const int d = (c <= '9') ? (c - '0') : ((c | 32) - 'a' + 10);
+            if (m >> 60) { sticky |= d != 0; if (!frac) e2 += 4; }
+            else { m = (m << 4) | (uint64_t)d; if (frac) e2 -= 4; }
+        }
+        if (i < end && (s[i] == 'p' || s[i] == 'P')) e2 += parse_exponent(i + 1);
+        if (m == 0) return 0;
+        while (!(m >> 63)) { m <<= 1; e2--; }
+        return round_float_bits(m, sticky, e2 + 63, f32);
+    }
+    uint64_t mant = 0;
+    int exp10 = 0;
+    bool frac = false, fits = true; // fits: mant holds all digits
+    uint32_t i = 0;
+    for (; i < end && (s[i] == '.' || is_digit_ch((unsigned char)s[i])); i++) {
+        if (s[i] == '.') { frac = true; continue; }
+        if (mant > 900000000000000000ULL) fits = false;
+        else mant = mant * 10 + (uint64_t)(s[i] - '0');
+        if (frac) exp10--;
+    }
+    const uint32_t digits_end = i;
+    const int e = (i < end && (s[i] == 'e' || s[i] == 'E')) ? parse_exponent(i + 1) : 0;
+    exp10 += e;
+    if (fits && mant == 0) return 0;
+    if (fits && mant <= (1ULL << 53) && exp10 >= -22 && exp10 <= 22) {
+        // Both operands are exact, so one operation rounds correctly.
+        double p = 1.0;
+        for (int k = (exp10 < 0) ? -exp10 : exp10; k > 0; k--) p *= 10.0;
+        const double v = (exp10 < 0) ? (double)mant / p : (double)mant * p;
+        uint64_t bits;
+        memcpy(&bits, &v, 8);
+        // A float must not be rounded twice: exactly halfway between two floats is undecided.
+        if (!f32) return bits;
+        if ((bits & 0x1FFFFFFFULL) != 0x10000000ULL) { const double r = (double)(float)v; memcpy(&bits, &r, 8); return bits; }
+    }
+    return decimal_to_bits_exact(s, digits_end, e, f32);
+}
+
 // Cold float literal parser (keeps k_lex_emit_chunks register-lean!)
 __device__ __noinline__ void parse_float_token(
     const char* s, uint32_t len, bool is_hex, uint64_t& out_val, uint16_t& out_flags)
@@ -257,82 +403,7 @@ __device__ __noinline__ void parse_float_token(
     uint32_t end = len;
     if (end > 0 && (s[end-1] == 'f' || s[end-1] == 'F')) { fl |= TF_FLOAT32; end--; }
     else if (end > 0 && (s[end-1] == 'l' || s[end-1] == 'L')) { fl |= TF_LDOUBLE; end--; }
-
-    double dv = 0.0;
-    if (is_hex) {
-        uint32_t i = 2;
-        double mant = 0.0;
-        while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-            char c = s[i++];
-            int d = (c >= '0' && c <= '9') ? (c - '0') :
-                    (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-            mant = mant * 16.0 + d;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            double frac = 1.0 / 16.0;
-            while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-                char c = s[i++];
-                int d = (c >= '0' && c <= '9') ? (c - '0') :
-                        (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-                mant += d * frac;
-                frac /= 16.0;
-            }
-        }
-        int exp2 = 0;
-        if (i < end && (s[i] == 'p' || s[i] == 'P')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            while (i < end && is_digit_ch((unsigned char)s[i])) exp2 = exp2 * 10 + (s[i++] - '0');
-            exp2 *= sign;
-        }
-        dv = ldexp(mant, exp2);
-    } else {
-        uint32_t i = 0;
-        double mant = 0.0;
-        int exp10 = 0;
-        int sig_digits = 0;
-        while (i < end && is_digit_ch((unsigned char)s[i])) {
-            if (sig_digits < 19) {
-                mant = mant * 10.0 + (s[i] - '0');
-                if (mant > 0.0) sig_digits++;
-            } else {
-                exp10++;
-            }
-            i++;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (sig_digits < 19) {
-                    mant = mant * 10.0 + (s[i] - '0');
-                    if (mant > 0.0) sig_digits++;
-                    exp10--;
-                }
-                i++;
-            }
-        }
-        if (i < end && (s[i] == 'e' || s[i] == 'E')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            int e = 0;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (e < 10000) e = e * 10 + (s[i] - '0');
-                i++;
-            }
-            exp10 += sign * e;
-        }
-        if (exp10 != 0 && mant != 0.0) {
-            dv = mant * pow(10.0, (double)exp10);
-        } else {
-            dv = mant;
-        }
-    }
-    uint64_t bits = 0;
-    memcpy(&bits, &dv, sizeof(double));
-    out_val = bits;
+    out_val = parse_float_literal(s, end, is_hex, (fl & TF_FLOAT32) != 0);
     out_flags = fl;
 }
 
@@ -454,18 +525,9 @@ __device__ __forceinline__ void lex_classify_and_store_one(
         d_val[gidx]   = nv;
     } else if (k == TK_CHAR) {
         const char* s = src + off;
-        uint32_t ci = (fl & TF_WIDE) ? 2u : 1u;
-        uint32_t cend = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (ci < cend) {
-            int cv;
-            if (s[ci] == '\\') { ci++; cv = decode_escape_char(s, ci, cend); }
-            else { cv = (unsigned char)s[ci++]; }
-            ch = (ch << 8) | (uint64_t)(cv & 0xFF);
-        }
         d_kind[gidx]  = TK_CHAR;
         d_flags[gidx] = fl;
-        d_val[gidx]   = ch;
+        d_val[gidx]   = decode_char_literal(s, len, (fl & TF_WIDE) != 0);
     } else {
         d_kind[gidx]  = k;
         d_flags[gidx] = fl;
@@ -953,16 +1015,7 @@ __global__ void k_lex_classify_tokens(
         d_val[tid] = nv;
         if (nf != 0) d_flags[tid] = nf;
     } else {
-        uint32_t i = (d_flags[tid] & TF_WIDE) ? 2u : 1u;
-        uint32_t end = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (i < end) {
-            int c;
-            if (s[i] == '\\') { i++; c = decode_escape_char(s, i, end); }
-            else { c = (unsigned char)s[i++]; }
-            ch = (ch << 8) | (uint64_t)(c & 0xFF);
-        }
-        d_val[tid] = ch;
+        d_val[tid] = decode_char_literal(s, len, (d_flags[tid] & TF_WIDE) != 0);
     }
 }
 

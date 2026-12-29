@@ -20,6 +20,10 @@ static constexpr uint32_t FC_MAX_SWITCHES = 32;
 static constexpr uint32_t FC_MAX_LOOPS    = 64;
 static constexpr uint32_t FC_MAX_LABELS   = 512;
 static constexpr uint32_t FC_MAX_GOTOS    = 1024;
+// FuncJob::error_code values for functions that cannot be compiled (see function_error_text)
+static constexpr int32_t FN_ERR_COMPUTED_GOTO  = 101;
+static constexpr int32_t FN_ERR_TOO_MANY_GOTOS = 102;
+static constexpr int32_t FN_ERR_UNDEFINED_LABEL = 103;
 static constexpr uint32_t FC_MAX_RETS     = 512;
 
 struct SwitchCaseRec {
@@ -2282,9 +2286,10 @@ struct FuncCompilerT {
                     cur.pos++; arg_fast = true;
                 } else if (ak0 == TK_STR) {
                     uint32_t slen = 0;
+                    const uint32_t elem = string_elem_tid(cur);
                     uint32_t roff = emit_string_to_rodata(cur, *env, slen);
                     a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-                    av = {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+                    av = {tu_make_array(*env, elem, slen, true), true, 0, 0};
                     arg_fast = true;
                 } else if (ak0 == TK_IDENT) {
                     int32_t li = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
@@ -2621,9 +2626,10 @@ struct FuncCompilerT {
         }
         if (cur.kind() == TK_STR) {
             uint32_t slen = 0;
+            const uint32_t elem = string_elem_tid(cur);
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-            return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+            return {tu_make_array(*env, elem, slen, true), true, 0, 0};
         }
         if (cur.kind() == TK_LPAREN) {
             TokCursor probe{cur.ts, cur.pos + 1, cur.end};
@@ -2636,7 +2642,7 @@ struct FuncCompilerT {
                 cur.match(TK_RPAREN);
                 if (cur.kind() == TK_LBRACE) {
                     if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env);
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
                         tid = tu_make_array(*env, env->types[tid].base, cnt, true);
                     }
                     int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -2747,13 +2753,14 @@ struct FuncCompilerT {
             cur.pos++;
             bool is_f32 = (fl & TF_FLOAT32) != 0;
             emit_float_imm(bits, is_f32);
-            return {is_f32 ? TID_F32 : ((fl & TF_LDOUBLE) ? TID_F80 : TID_F64), false, 0, 0};
+            return {is_f32 ? TID_F32 : ((fl & TF_LDOUBLE) ? TID_LDOUBLE : TID_F64), false, 0, 0};
         }
         if (k == TK_STR) {
             uint32_t slen = 0;
+            const uint32_t elem = string_elem_tid(cur);
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-            return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+            return {tu_make_array(*env, elem, slen, true), true, 0, 0};
         }
         if (k == TK_IDENT) {
             uint64_t h = cur.tok_val();
@@ -2942,6 +2949,7 @@ struct FuncCompilerT {
                     }
                 }
                 if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
+                else err_code = FN_ERR_TOO_MANY_GOTOS;
                 if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
                 cur.pos += 2;
             }
@@ -2987,7 +2995,7 @@ struct FuncCompilerT {
         if (cur.kind() == TK_RPAREN && cur.kind(1) == TK_LBRACE) {
             cur.pos++; // consume ')'
             if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                uint32_t cnt = count_init_array_len(cur, *env);
+                uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
                 tid = tu_make_array(*env, env->types[tid].base, cnt, true);
             }
             int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -3057,7 +3065,8 @@ struct FuncCompilerT {
             if (WIN64_ABI) gen_addr(depth + 1); else gen_assign(depth + 1); // ap pointer in RAX
             a.push(RAX);
             cur.match(TK_COMMA);
-            uint32_t vtid = parse_type_name(cur, *env, 0);
+            LocalTypedefTable lt_va = get_ltabs();
+            uint32_t vtid = parse_type_name(cur, *env, 0, &lt_va);
             cur.match(TK_RPAREN);
             a.pop(R10); // ap pointer in R10
 
@@ -3707,9 +3716,10 @@ struct FuncCompilerT {
             ExprVal v = gen_unary(depth + 1);
             uint32_t dt = ty_decay(*env, v.type_id);
             if (ty_is_float(env->types[dt])) {
-                a.pxor_xx(XMM1, XMM1);
-                if (env->types[dt].kind == TY_F32) { a.subss(XMM1, XMM0); a.movss_rr(XMM0, XMM1); }
-                else { a.subsd(XMM1, XMM0); a.movsd_rr(XMM0, XMM1); }
+                // Flip the sign bit: 0 - x would turn 0.0 into 0.0 instead of -0.0.
+                a.mov_ri64(RCX, (env->types[dt].kind == TY_F32) ? 0x80000000ULL : 0x8000000000000000ULL);
+                a.movq_xr(XMM1, RCX);
+                a.pxor_xx(XMM0, XMM1);
             } else {
                 uint32_t pt = ty_int_promote(*env, dt);
                 emit_cast(dt, pt);
@@ -3718,6 +3728,12 @@ struct FuncCompilerT {
                 else a.neg64(RAX);
             }
             return {dt, false, 0, 0};
+        }
+        if (k == TK_LAND) { // GNU `&&label`
+            err_code = FN_ERR_COMPUTED_GOTO;
+            cur.pos++;
+            if (cur.kind() == TK_IDENT) cur.pos++;
+            return {TID_U64, false, 0, 0};
         }
         if (k == TK_TILDE) {
             cur.pos++;
@@ -5061,6 +5077,38 @@ struct FuncCompilerT {
         return lhs;
     }
 
+    // Type of the branch of `const ? a : b` that is not taken: compiles it and drops the code.
+    __device__ __noinline__ uint32_t dead_branch_type(uint32_t s, uint32_t e, bool middle, int depth) {
+        if (s >= e || is_kernel_model()) return UINT32_MAX;
+        for (uint32_t p = s; p < e; p++) {
+            if (__ldg(cur.kinds + p) != TK_LBRACE) continue;
+            // Statement expression or compound literal: may contain jumps, so only look up its type
+            TokCursor dead = cur;
+            dead.pos = s; dead.end = e;
+            LocalTypedefTable lt = get_ltabs();
+            return resolve_expr_type_id(dead, *env, &lt, 1);
+        }
+        const uint32_t pos = cur.pos, code = a.pos, rel = a.num_relocs;
+        const bool ovf = a.overflow;
+        const auto frame = frame_used;
+        cur.pos = s;
+        branch_depth++; // assignments in here say nothing about the value of a variable
+        const uint32_t tid = middle ? gen_expr(depth + 1).type_id : gen_cond(depth + 1).type_id;
+        branch_depth--;
+        cur.pos = pos; a.pos = code; a.num_relocs = rel; a.overflow = ovf;
+        frame_used = frame;
+        return ty_decay(*env, tid);
+    }
+
+    // Converts the value of `const ? a : b` to the type it shares with the branch not taken.
+    __device__ ExprVal to_common_type(ExprVal v, uint32_t dead_tid) {
+        const uint32_t vt = ty_decay(*env, v.type_id);
+        if (dead_tid == UINT32_MAX || !ty_is_arith(env->types[vt]) || !ty_is_arith(env->types[dead_tid])) return v;
+        const uint32_t res = ty_usual_arith(*env, vt, dead_tid);
+        if (res != vt) emit_cast(vt, res);
+        return {res, false, 0, 0};
+    }
+
     __device__ __noinline__ ExprVal gen_cond_tail(ExprVal c, uint32_t cond_s, uint32_t ir_s, uint32_t rel_s, bool ovf_s, int depth) {
         uint32_t qpos = cur.pos;
         cur.pos++; // consume '?'
@@ -5075,12 +5123,17 @@ struct FuncCompilerT {
                     if (cur.kind() == TK_COLON) { a.mov_ri64(RAX, (uint64_t)cv); tv = {TID_I64, false, 0, 0}; }
                     else tv = gen_expr(depth + 1);
                     cur.match(TK_COLON);
+                    const uint32_t dead_s = cur.pos;
                     skip_dead_expr(TK_COMMA, TK_RPAREN);
-                    return tv;
+                    return to_common_type(tv, dead_branch_type(dead_s, cur.pos, false, depth));
                 } else {
+                    const uint32_t dead_s = cur.pos;
                     skip_dead_expr(TK_COLON, TK_EOF);
+                    const uint32_t dead_e = cur.pos;
+                    const uint32_t dead_tid = dead_branch_type(dead_s, dead_e, true, depth);
                     cur.match(TK_COLON);
-                    return gen_cond(depth + 1);
+                    ExprVal fv = gen_cond(depth + 1);
+                    return to_common_type(fv, dead_tid);
                 }
             }
         }
@@ -5426,17 +5479,21 @@ struct FuncCompilerT {
         }
 
         // String literal initializing char[]
-        if (t.kind == TY_ARRAY && (env->types[t.base].kind == TY_I8 || env->types[t.base].kind == TY_U8) && cur.kind() == TK_STR) {
+        const bool braced_str = t.kind == TY_ARRAY && is_braced_string(cur, env->types[t.base].kind);
+        if (braced_str) cur.pos++;
+        if (t.kind == TY_ARRAY && cur.kind() == TK_STR && string_fits_elem(cur, env->types[t.base].kind)) {
             if (!zero_done) emit_zero_stack(base_rbp_off, t.size);
             uint32_t slen = 0;
+            const uint32_t esz = (string_elem_tid(cur) == TID_I8) ? 1u : 2u;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
-            uint32_t copy_n = (slen < t.size) ? slen : t.size;
+            uint32_t copy_n = (slen * esz < t.size) ? slen * esz : t.size;
             a.push(RDI); a.push(RSI); a.push(RCX);
             a.lea_rip_reloc(RSI, roff, 0, REL_RODATA);
             a.lea(RDI, RBP, base_rbp_off, t.size ? t.size : 8);
             a.mov_ri64(RCX, copy_n);
             a.rep_movsb();
             a.pop(RCX); a.pop(RSI); a.pop(RDI);
+            if (braced_str) { cur.match(TK_COMMA); cur.match(TK_RBRACE); }
             return;
         }
 
@@ -6039,7 +6096,7 @@ struct FuncCompilerT {
                         uint32_t cnt = 0;
                         const TypeRec& bt = env->types[env->types[decl_tid].base];
                         if ((!ty_is_int(bt) && !ty_is_float(bt)) || !try_count_static_int_array_fast(cnt)) {
-                            cnt = count_init_array_len(cur, *env);
+                            cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
                         }
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
@@ -6145,7 +6202,7 @@ struct FuncCompilerT {
                     // Normal stack local variable
                     bool has_init = cur.match(TK_ASSIGN);
                     if (has_init && env->types[decl_tid].kind == TY_ARRAY && !env->types[decl_tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env);
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
                     const TypeRec& vt = env->types[decl_tid];
@@ -7525,6 +7582,7 @@ struct FuncCompilerT {
             if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
             uint32_t d_ret = a.jmp_rel32();
             if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
+            else err_code = FN_ERR_TOO_MANY_GOTOS;
             par_desc->suffix_skel_pos = a.pos;
             par_desc->skel_ok = (!has_any_cleanup && num_locals < FC_MAX_LOCALS) ? 1u : 0u;
             pop_scope(false);
@@ -7640,6 +7698,7 @@ struct FuncCompilerT {
                         if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
                         uint32_t d_ret = a.jmp_rel32();
                         if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
+                        else err_code = FN_ERR_TOO_MANY_GOTOS;
                         par_desc->suffix_skel_pos = a.pos;
                         par_desc->skel_brk_pos = a.pos;
                         par_desc->skel_ok = 1;
@@ -7710,7 +7769,7 @@ struct FuncCompilerT {
                     }
                     if (num_labels < FC_MAX_LABELS) {
                         sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
-                    }
+                    } else err_code = FN_ERR_TOO_MANY_GOTOS;
                     if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
                     // A label may be a backward goto target: invalidate ONLY locals mutated after this label!
                     invalidate_mutated_locals(cur.pos, cur.end);
@@ -7771,6 +7830,7 @@ struct FuncCompilerT {
                     if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
                     uint32_t d_ret = a.jmp_rel32();
                     if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
+                    else err_code = FN_ERR_TOO_MANY_GOTOS;
                     par_desc->suffix_skel_pos = a.pos;
                     par_desc->skel_brk_pos = a.pos;
                     par_desc->skel_ok = 1;
@@ -8082,7 +8142,10 @@ struct FuncCompilerT {
             if (cur.kind() == TK_IDENT) {
                 uint32_t jp = a.jmp_rel32();
                 if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), jp, cur_inline_id};
+                else err_code = FN_ERR_TOO_MANY_GOTOS;
                 cur.pos++;
+            } else {
+                err_code = FN_ERR_COMPUTED_GOTO;
             }
             cur.match(TK_SEMI);
             stmt_terminated = true;
@@ -8156,6 +8219,7 @@ struct FuncCompilerT {
                 }
             }
             if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = a.jmp_rel32();
+            else err_code = FN_ERR_TOO_MANY_GOTOS;
             stmt_terminated = true;
             return;
         }
@@ -8375,14 +8439,17 @@ struct FuncCompilerT {
         // Patch all goto statements to their target labels (scoped by inline_id so multiple inlined helpers don't collide!)
         for (uint32_t g = 0; g < num_gotos; g++) {
             const GotoPatch& gp = sc->gotos[g];
+            bool found = false;
             for (uint32_t l = 0; l < num_labels; l++) {
                 const LabelRec& lr = sc->labels[l];
                 if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
                     dev_streq(tu_str_ptr(*env, cur.ts->d_src, lr.off), lr.len, tu_str_ptr(*env, cur.ts->d_src, gp.off), gp.len)) {
                     a.patch_branch(gp.jmp_disp_at, lr.code_pos);
+                    found = true;
                     break;
                 }
             }
+            if (!found && err_code == 0) err_code = FN_ERR_UNDEFINED_LABEL;
         }
 
         // Epilogue (all return statements jump here!)
