@@ -91,10 +91,13 @@ $common = @("-arch=$Arch", "-std=c++17",
             "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",
             "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
             "-diag-suppress=177,550")
-if ($Jobs -gt 1) { $common += "--split-compile=$Jobs" }
+# -rdc=true compiles each shared helper function once. Without it ptxas compiles a private copy
+# for every kernel that calls it, on one processor core: 9 minutes instead of 20 seconds.
+$gpu = @("-rdc=true")
+if ($Jobs -gt 1) { $gpu += "--split-compile=$Jobs" }
 $units = @(
     @{ name = "frontend"; flags = @("-O3", "--ptxas-options=-O3") },
-    @{ name = "arch_d";   flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2") },
+    @{ name = "arch_d";   flags = $gpu + @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2,--device-function-maxrregcount=64") },
     @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") },
     @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") }
 )
