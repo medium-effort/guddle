@@ -1,0 +1,87 @@
+"""Tests the C++ front end: C++ -> C on the GPU, C -> .exe with gpu2exe, output compared with Microsoft's cl.
+
+    python cxx/test.py                    all tests on the GPU
+    python cxx/test.py --cpu templates    tests with "templates" in the name, front end on the CPU
+
+Files named x_* are not valid C++: both compilers must reject them.
+"""
+import argparse, concurrent.futures as cf, hashlib, os, subprocess, sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BUILD = HERE.parent / "build"
+WORK = BUILD / "cxx"
+
+
+def msvc_env():
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    vs = subprocess.run([vswhere, "-latest", "-products", "*", "-property", "installationPath"], capture_output=True, text=True).stdout.strip()
+    out = subprocess.run(f'"{vs}\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>&1 && set', shell=True, capture_output=True, text=True).stdout
+    return dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+
+
+def run(cmd, env=None, timeout=60):
+    try:
+        p = subprocess.run([str(c) for c in cmd], cwd=WORK, env=env, capture_output=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).replace(b"\r\n", b"\n").decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return -1, f"no result after {timeout} s"
+
+
+def reference(src, env):
+    """Output of the program built with cl, or None if cl rejects it. Kept until the source changes."""
+    key = WORK / f"{src.stem}.{hashlib.sha1(src.read_bytes()).hexdigest()[:12]}.ref"
+    if not key.exists():
+        exe = WORK / f"{src.stem}.ref.exe"
+        exe.unlink(missing_ok=True)
+        code, log = run(["cl", "/nologo", "/std:c++17", "/EHsc", "/w", "/Od", src, f"/Fo{src.stem}.ref.obj", f"/Fe{exe.name}"], env)
+        key.write_text("ok\n" + "%d\n%s" % run([exe]) if exe.exists() else "rejected\n" + log, encoding="utf-8")
+    head, _, rest = key.read_text(encoding="utf-8").partition("\n")
+    return rest if head == "ok" else None
+
+
+def ours(src, front, flags):
+    c, exe = WORK / f"{src.stem}.c", WORK / f"{src.stem}.exe"
+    c.unlink(missing_ok=True), exe.unlink(missing_ok=True)
+    code, info = run([front, *flags, src, c])
+    if code or not c.exists():
+        return None, info.strip()
+    code, log = run([BUILD / "gpu2exe.exe", c, "-o", exe])
+    if not exe.exists():
+        return None, "gpu2exe: " + log.strip()
+    return "%d\n%s" % run([exe]), info.strip()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("names", nargs="*")
+    ap.add_argument("--cpu", action="store_true", help="run the front end on the CPU")
+    ap.add_argument("--front", default="prototype")
+    a = ap.parse_args()
+    WORK.mkdir(parents=True, exist_ok=True)
+    front = BUILD / f"{a.front}.exe"
+    if a.cpu and (BUILD / f"{a.front}.cpu.exe").exists():
+        front = BUILD / f"{a.front}.cpu.exe"
+    tests = [t for t in sorted((HERE / "tests").glob("*.cpp")) if not a.names or any(n in t.stem for n in a.names)]
+    env = msvc_env()
+    os.environ["PATH"] = env.get("Path", env.get("PATH", ""))
+    # Two at a time on the GPU: each run reserves over a gigabyte of its memory.
+    with cf.ThreadPoolExecutor(5) as cpu, cf.ThreadPoolExecutor(2) as gpu:
+        refs = {t: cpu.submit(reference, t, env) for t in tests}
+        mine = {t: gpu.submit(ours, t, front, ["--cpu"] if a.cpu else []) for t in tests}
+    bad = 0
+    for t in tests:
+        want, (got, info) = refs[t].result(), mine[t].result()
+        ok = want == got and (want is None) == t.stem.startswith("x_")
+        bad += not ok
+        print(("ok    " if ok else "FAIL  ") + t.stem + ("" if ok and want is not None else ": " + info[:300]))
+        if not ok and got is not None:
+            print(f"  cl:   {want!r:.300}\n  ours: {got!r:.300}")
+        elif not ok and want is None:
+            print("  cl rejects this program")
+    print(f"{len(tests) - bad} of {len(tests)} passed")
+    return bad > 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,30 @@
+<#
+.SYNOPSIS
+  Builds a C++ front end: cxx\<Name>.cu -> build\<Name>.exe
+.PARAMETER HostOnly
+  Builds only the CPU version with cl. Takes seconds, for finding mistakes.
+#>
+param([string]$Name = "prototype", [string]$Arch = "sm_86", [switch]$HostOnly)
+$ErrorActionPreference = "Continue"
+$root = Split-Path -Parent $PSScriptRoot
+if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUDE) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    foreach ($l in (cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && set")) { $i = $l.IndexOf("="); if ($i -gt 0) { [Environment]::SetEnvironmentVariable($l.Substring(0, $i), $l.Substring($i + 1), "Process") } }
+}
+New-Item -ItemType Directory -Force (Join-Path $root "build") | Out-Null
+$out = Join-Path $root ("build\$Name" + $(if ($HostOnly) { ".cpu.exe" } else { ".exe" }))
+if (Test-Path $out) { Remove-Item $out -ErrorAction Stop } # after a failed build, no old program may be left to test
+if ($HostOnly) {
+    & cl.exe /nologo /O2 /std:c++17 /EHsc /bigobj /F 67108864 /TP "$PSScriptRoot\$Name.cu" "/Fo$root\build\$Name.cpu.obj" "/Fe$root\build\$Name.cpu.exe"
+} else {
+    $nvcc = (Get-Command nvcc.exe -ErrorAction SilentlyContinue).Source
+    if (-not $nvcc) {
+        $tk = if ($env:CUDA_PATH) { $env:CUDA_PATH } else {
+            Get-ChildItem (Join-Path $env:ProgramFiles "NVIDIA GPU Computing Toolkit\CUDA") -Directory |
+                Sort-Object { [version]($_.Name.TrimStart('v')) } -Descending | Select-Object -First 1 -ExpandProperty FullName }
+        $nvcc = Join-Path $tk "bin\nvcc.exe"
+    }
+    & $nvcc -O2 -std=c++17 "-arch=$Arch" --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$PSScriptRoot\$Name.cu"
+}
+exit $LASTEXITCODE
