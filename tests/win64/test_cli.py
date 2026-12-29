@@ -21,6 +21,7 @@ ENV = {k: v for k, v in os.environ.items() if k.upper() not in
 MISTAKES = [
     ("missing_header", '#include "typo.h"\nint main(void) { return 0; }', 'missing_header.c:1: file not found: #include "typo.h"'),
     ("missing_system_header", "int a;\n#include <stdoi.h>\nint main(void) { return 0; }", "missing_system_header.c:2: file not found"),
+    ("missing_macro_header", '#define CONFIG "nope.h"\n#include CONFIG\nint main(void) { return 0; }', "missing_macro_header.c: file not found"),
     ("intrinsics", "#include <emmintrin.h>\nint main(void) { return 0; }", "does not support SSE/AVX"),
     ("error_line", "#if 1\n#error stop here\n#endif\nint main(void) { return 0; }", "error_line.c:2: #error stop here"),
     ("undeclared", "int main(void) { return cuont; }", "in function 'main': this name is not declared: cuont"),
@@ -39,6 +40,7 @@ MISTAKES = [
     ("index", "int main(void) { int a[3] = {0}; return a[1; }", "missing `;`"),
     ("if_paren", "int main(void) { if 1) return 2; return 0; }", "missing `;`"),
     ("stray", "int main(void) { return 0 @ 1; }", "does not belong in C code"),
+    ("int128_division", "int main(void) { __int128 a = 7, b = 2; return (int)(a / b); }", "128-bit integer is not supported"),
     ("label", "int main(void) { goto nope; return 0; }", "goto to a label that does not exist"),
     ("unresolved", "int foo(void);\nint main(void) { return foo(); }", "unresolved external symbol foo"),
 ]
@@ -77,6 +79,48 @@ int main(void) {
 '''
 
 
+INT128_VALUES = [0, 1, -1, 5, -7, 2**63, 2**64 - 1, 2**64, -2**64, 2**127 - 1, -2**127, 0x123456789ABCDEF0FEDCBA9876543210, -0x1234567890ABCDEF1122334455667788]
+INT128_SHIFTS = [0, 1, 31, 63, 64, 65, 100, 127]
+INT128_BINARY = ["+", "-", "*", "&", "|", "^", "==", "!=", "<", ">", "<=", ">="]
+
+
+def int128_test():
+    """C source that prints 128-bit calculations, and the output it must give."""
+    m64, m128 = 2**64 - 1, 2**128 - 1
+    signed = lambda v: (v & m128) - 2**128 if v & 2**127 else v & m128
+    show = lambda v: f"{(v >> 64) & m64:x} {v & m64:x}\n"
+    c = ["#include <stdio.h>",
+         "typedef unsigned int u128 __attribute__((mode(TI)));", "typedef __int128 s128;",
+         "typedef int s64 __attribute__((mode(DI)));", "typedef unsigned u8 __attribute__((__mode__(__QI__)));",
+         "static void show(u128 v) { printf(\"%llx %llx\\n\", (unsigned long long)(v >> 64), (unsigned long long)v); }",
+         "static const unsigned long long v[][2] = {"]
+    c += [f"  {{ {(v >> 64) & m64:#x}ull, {v & m64:#x}ull }}," for v in INT128_VALUES]
+    c += ["};", "static const int n[] = {" + ", ".join(map(str, INT128_SHIFTS)) + "};",
+          "int main(void) {", "  int i, j;", f"  for (i = 0; i < {len(INT128_VALUES)}; i++) {{",
+          "    u128 a = ((u128)v[i][0] << 64) | v[i][1], c; s128 x = (s128)a;",
+          "    show(-a); show(~a); show(!a); show(a ? 1 : 2); show((u128)(int)x); show((s128)(unsigned)x); show((s64)x); show((u8)x);",
+          f"    for (j = 0; j < {len(INT128_SHIFTS)}; j++) {{ show(a << n[j]); show(a >> n[j]); show(x >> n[j]); }}",
+          f"    for (j = 0; j < {len(INT128_VALUES)}; j++) {{",
+          "      u128 b = ((u128)v[j][0] << 64) | v[j][1]; s128 y = (s128)b;"]
+    c += [f"      show(a {op} b); show(x {op} y);" for op in INT128_BINARY]
+    c += ["      c = a; c += b; c ^= 3; c -= 1; c *= 7; show(c); show(a + 5); show(x - 9ll); show(3u - b);", "    }", "  }",
+          "  show(((u128)1 << 100) - 1); show((s128)-5 >> 1);", "  return (int)sizeof(u128) + (int)sizeof(s64) + (int)sizeof(u8);", "}"]
+    out = []
+    for v in INT128_VALUES:
+        a, x = v & m128, signed(v)
+        s32, s64 = (a & 0xFFFFFFFF) - (2**32 if a & 2**31 else 0), (a & m64) - (2**64 if a & 2**63 else 0)
+        out += [-a, ~a, int(not a), 1 if a else 2, s32, a & 0xFFFFFFFF, s64, a & 255]
+        for n in INT128_SHIFTS:
+            out += [a << n, a >> n, x >> n]
+        for w in INT128_VALUES:
+            b, y = w & m128, signed(w)
+            for op in INT128_BINARY:
+                out += [int(eval(f"a {op} b")), int(eval(f"x {op} y"))]
+            out += [((((a + b) & m128) ^ 3) - 1) * 7, a + 5, x - 9, 3 - b]
+    out += [2**100 - 1, -3]
+    return "\n".join(c) + "\n", "".join(map(show, out))
+
+
 def gpu2exe(d, *args):
     r = subprocess.run([str(GPU2EXE), *args], cwd=d, env=ENV, capture_output=True, text=True, timeout=60)
     return r.returncode, r.stdout + r.stderr
@@ -99,7 +143,7 @@ def builds(d, name, args, exe, run_args, expected, want_rc=0):
     if rc != 0:
         return name, False, f"exit {rc}: {out.strip()[:300]}"
     got = program(d, exe, *run_args)
-    return name, got == (want_rc, expected), repr(got)
+    return name, got == (want_rc, expected), repr(got)[:600]
 
 
 def dll(d):
@@ -130,6 +174,11 @@ def main():
         (d / "wild").mkdir()
         for f in ("one.c", "two.c"):
             (d / "wild" / f).write_text((d / f).read_text())
+        (d / "wild" / "config.h").write_text("#define SEVEN 7\n#define MORE <more.h>\n#include MORE\n")
+        (d / "wild" / "more.h").write_text("#define EIGHT 8\n")
+        (d / "macro.c").write_text("#include <stdio.h>\n#include CONFIG\nint main(void) { printf(\"%d %d\\n\", SEVEN, EIGHT); return 0; }\n")
+        source, int128 = int128_test()
+        (d / "int128.c").write_text(source)
         (d / "lib.c").write_text("__declspec(dllexport) int add(int a, int b) { return a + b; }\n"
                                  "int __declspec(dllexport) seven(void) { return 7; }\n")
         (d / "use.c").write_text("#include <stdio.h>\nint add(int, int); int seven(void);\n"
@@ -154,6 +203,8 @@ def main():
              "f(a) v() | -v\n?() ?() ?() |\n"),
             (builds, d, "atomics", [str(TESTS / "atomics.c"), "-o", "atomics.exe"], "atomics.exe", [],
              "5 13\n13 12\n240 15\n1 9\n0 9\n15 15\n14 14\n0\n"),
+            (builds, d, "#include with a macro", ["-DCONFIG=\"wild/config.h\"", "-Iwild", "macro.c"], "macro.exe", [], "7 8\n"),
+            (builds, d, "128-bit integers", ["int128.c"], "int128.exe", [], int128, 25),
             (dll, d),
             (objects, d),
         ] + [(mistake, d, *m) for m in MISTAKES]

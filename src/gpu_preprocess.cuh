@@ -7481,6 +7481,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     if (e > 1) target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT);
                 }
                 scr.restore(sm);
+                if (target < 0) st.err_code = -13;
             }
             if (target >= 0) {
                 if (rec_ok && inc_sp - 1 == rec_sp) {
@@ -9385,6 +9386,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 abort_fb = true; fb_reason = 1u; fb_dir = cur_did; fb_st = 0u;
                                 break;
                             }
+                            if (target < 0) lst.err_code = -13;
                         }
                         if (target >= 0) {
                             bool rec_here = (rec_ok && inc_sp - 1 == rec_sp);
@@ -11667,6 +11669,7 @@ inline void pp_check_states(const PpTuState* d_states, const uint32_t* d_tu_ccnt
     for (uint32_t t = 0; t < num_tus; t++) {
         if (st[t].err_code == -11) compile_fatal_tu(t, "too many macros (limit " + std::to_string(st[t].max_macros) + ")");
         if (st[t].err_code == -12) compile_fatal_tu(t, "#include nested too deeply, or too many #include lines");
+        if (st[t].err_code == -13) compile_fatal_tu(t, "file not found: an #include uses a macro that does not name an existing file");
         if (st[t].err_code != 0)   compile_fatal_tu(t, "preprocessor error " + std::to_string(st[t].err_code));
         if (cc[t] >= max_chunks)   compile_fatal_tu(t, "source too large after preprocessing");
     }

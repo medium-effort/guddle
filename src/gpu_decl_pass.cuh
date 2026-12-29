@@ -325,6 +325,16 @@ __host__ __device__ constexpr uint64_t decl_fnv1a_cstr(const char* s) {
     return h;
 }
 
+// `__attribute__((mode(DI)))` after the declared name: gives an integer type another size.
+__device__ inline uint32_t apply_mode(const TuEnv& env, uint32_t tid, uint8_t mode_bytes) {
+    if (mode_bytes == 0 || tid >= env.max_types) return tid;
+    const TypeRec& t = env.types[tid];
+    if (!((t.kind >= TY_BOOL && t.kind <= TY_U64) || t.kind == TY_ENUM || t.kind == TY_I128 || t.kind == TY_U128)) return tid;
+    const bool u = t.is_unsigned != 0;
+    return mode_bytes == 1 ? (u ? TID_U8 : TID_I8) : mode_bytes == 2 ? (u ? TID_U16 : TID_I16) :
+           mode_bytes == 4 ? (u ? TID_U32 : TID_I32) : mode_bytes == 8 ? (u ? TID_U64 : TID_I64) : (u ? TID_U128 : TID_I128);
+}
+
 // Skip GNU __attribute__((...)), __extension__, __asm__(...), _Alignas(...)
 __device__ inline void skip_gnu_attrs(
     TokCursor& cur, TuEnv& env, uint16_t& flags, uint16_t& align_ov,
@@ -441,7 +451,9 @@ __device__ inline void skip_gnu_attrs(
                             if (mh == decl_fnv1a_cstr("QI") || mh == decl_fnv1a_cstr("__QI__")) attr->mode_bytes = 1;
                             else if (mh == decl_fnv1a_cstr("HI") || mh == decl_fnv1a_cstr("__HI__")) attr->mode_bytes = 2;
                             else if (mh == decl_fnv1a_cstr("SI") || mh == decl_fnv1a_cstr("__SI__")) attr->mode_bytes = 4;
-                            else if (mh == decl_fnv1a_cstr("DI") || mh == decl_fnv1a_cstr("__DI__") || mh == decl_fnv1a_cstr("word") || mh == decl_fnv1a_cstr("__word__")) attr->mode_bytes = 8;
+                            else if (mh == decl_fnv1a_cstr("DI") || mh == decl_fnv1a_cstr("__DI__") || mh == decl_fnv1a_cstr("word") || mh == decl_fnv1a_cstr("__word__") ||
+                                     mh == decl_fnv1a_cstr("pointer") || mh == decl_fnv1a_cstr("__pointer__")) attr->mode_bytes = 8;
+                            else if (mh == decl_fnv1a_cstr("TI") || mh == decl_fnv1a_cstr("__TI__")) attr->mode_bytes = 16;
                         } else if ((h == H_ALIGNED || h == H_PALIGNED) &&
                                    i + 2 < cur.pos && cur.ts->d_kind[i+1] == TK_LPAREN) {
                             if (cur.ts->d_kind[i+2] == TK_INT && i + 3 < cur.pos && cur.ts->d_kind[i+3] == TK_RPAREN) {
@@ -3516,6 +3528,7 @@ done_specs:
         else if (attr->mode_bytes == 2) res_tid = has_unsigned ? TID_U16 : TID_I16;
         else if (attr->mode_bytes == 4) res_tid = has_unsigned ? TID_U32 : TID_I32;
         else if (attr->mode_bytes == 8) res_tid = has_unsigned ? TID_U64 : TID_I64;
+        else if (attr->mode_bytes == 16) res_tid = has_unsigned ? TID_U128 : TID_I128;
     } else if (custom_tid != UINT32_MAX) {
         res_tid = custom_tid;
     } else if (has_void)   res_tid = TID_VOID;
@@ -4905,6 +4918,7 @@ __device__ inline void run_tu_decl_pass_dev(
             uint16_t dalign = align_ov;
             uint32_t decl_tid = parse_declarator(cur, env, base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
             skip_gnu_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+            decl_tid = apply_mode(env, decl_tid, dattr.mode_bytes);
             uint32_t asm_off = dattr.asm_off, asm_len = dattr.asm_len;
 
             // Handle K&R old-style function parameter declarations before '{' (rare, used in zlib!)
@@ -10266,6 +10280,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                     uint16_t dalign = ws.st_align_ov;
                     uint32_t decl_tid = parse_declarator(cur, env, ws.st_base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
                     skip_gnu_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+                    decl_tid = apply_mode(env, decl_tid, dattr.mode_bytes);
                     uint32_t asm_off = dattr.asm_off, asm_len = dattr.asm_len;
 
                     // K&R old-style function parameter declarations before '{'

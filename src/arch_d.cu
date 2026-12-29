@@ -5019,6 +5019,7 @@ static const char* function_error_text(int32_t code) {
         case FN_ERR_UNDECLARED:     return "this name is not declared: ";
         case FN_ERR_EXPRESSION:     return "expected an expression before: ";
         case FN_ERR_SYNTAX:         return "missing `;`, `(`, `)` or `]` before: ";
+        case FN_ERR_INT128:         return "this operation on a 128-bit integer is not supported, before: ";
         default:                    return "internal error";
     }
 }

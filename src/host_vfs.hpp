@@ -147,6 +147,10 @@ struct VfsIncReq {
     bool pre_def;
     std::string rel;
     size_t hash_pos; // position of the '#'
+    // Files that are only named through a macro, e.g. `#include CONFIG_FILE`: INCLUDE_MACRO has the
+    // macro's name in `rel`; DEFINE_FILE is a macro called `name` whose value is a file name.
+    enum Kind : uint8_t { INCLUDE, INCLUDE_MACRO, DEFINE_FILE } kind = INCLUDE;
+    std::string name;
 };
 
 // ============================================================
@@ -531,6 +535,15 @@ struct HostVfsBuilder {
                     bool is_pr_fmt = (m + 6 <= le && memcmp(m, "pr_fmt", 6) == 0 &&
                                       (m + 6 == le || m[6] == '(' || m[6] == ' ' || m[6] == '\t' || m[6] == '\r'));
                     if (!is_pr_fmt) seen_def = true;
+                    const char* me = m;
+                    while (me < le && *me != ' ' && *me != '\t' && *me != '\r' && *me != '(') me++;
+                    const char* v = me;
+                    while (v < le && (*v == ' ' || *v == '\t')) v++;
+                    if (v > me && v < le && (*v == '"' || *v == '<')) {
+                        const char* ve = (const char*)memchr(v + 1, *v == '"' ? '"' : '>', (size_t)(le - v - 1));
+                        if (ve && ve > v + 1 && memchr(v, '.', (size_t)(ve - v)))
+                            reqs.push_back({*v == '"', false, false, std::string(v + 1, ve), 0, VfsIncReq::DEFINE_FILE, std::string(m, me)});
+                    }
                 } else if (p + 5 <= le && memcmp(p, "undef", 5) == 0 && (p + 5 == le || p[5] == ' ' || p[5] == '\t' || p[5] == '\r')) {
                     seen_def = true;
                 } else if ((p + 2 <= le && memcmp(p, "if", 2) == 0 && (p + 2 == le || p[2] == ' ' || p[2] == '\t' || p[2] == '\r' || p[2] == '(')) ||
@@ -549,7 +562,12 @@ struct HostVfsBuilder {
             if (p >= le) return;
             char open_ch = *p;
             char close_ch = (open_ch == '"') ? '"' : (open_ch == '<' ? '>' : 0);
-            if (!close_ch) return;
+            if (!close_ch) {
+                const char* me = p;
+                while (me < le && (isalnum((unsigned char)*me) || *me == '_')) me++;
+                if (me > p) reqs.push_back({false, is_next, false, std::string(p, me), 0, VfsIncReq::INCLUDE_MACRO, {}});
+                return;
+            }
             p++;
             const char* ns = p;
             const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
@@ -1035,6 +1053,21 @@ struct HostVfsBuilder {
         return id;
     }
 
+    struct MacroInclude { std::string macro, dir; };            // `#include MACRO` in a file in `dir`
+    struct MacroFile { std::string macro; bool quoted; std::string rel; };
+    std::vector<MacroInclude> macro_includes;
+    std::vector<MacroFile> macro_files;
+
+    // Loads every file that `#include MACRO` could mean. The GPU knows which one it is.
+    void load_macro_includes(std::queue<int32_t>& bfs) {
+        for (const auto& mi : macro_includes) for (const auto& mf : macro_files) {
+            if (mi.macro != mf.macro) continue;
+            if (mf.quoted && load_file(plat_is_abs_path(mf.rel) ? mf.rel : mi.dir + "/" + mf.rel, -1, bfs) >= 0) continue;
+            for (int k = 0; k < (int)inc_dirs.size(); k++)
+                if (load_file(inc_dirs[k] + "/" + mf.rel, k, bfs) >= 0) break;
+        }
+    }
+
     void process_bfs_level(const std::vector<int32_t>& level, std::queue<int32_t>& bfs) {
         size_t L = level.size();
         if (L == 0) return;
@@ -1059,6 +1092,9 @@ struct HostVfsBuilder {
             req_ref[i].resize(rq_vec.size(), -1);
             for (size_t r = 0; r < rq_vec.size(); r++) {
                 const auto& rq = rq_vec[r];
+                if (rq.kind == VfsIncReq::INCLUDE_MACRO) macro_includes.push_back({rq.rel, cur_dir});
+                if (rq.kind == VfsIncReq::DEFINE_FILE) macro_files.push_back({rq.name, rq.is_quoted, rq.rel});
+                if (rq.kind != VfsIncReq::INCLUDE) continue;
                 if (!rq.is_quoted && !rq.is_next) {
                     auto ait = angle_inc_cache.find(rq.rel);
                     if (ait != angle_inc_cache.end()) { req_ref[i][r] = ait->second; continue; }
@@ -1167,7 +1203,7 @@ struct HostVfsBuilder {
                 if (target >= 0) {
                     resolved_all.push_back(target);
                     if (rq_vec[r].pre_def) resolved_pre.push_back(target);
-                } else if (!payloads[fid].incs_ptr) {
+                } else if (rq_vec[r].kind == VfsIncReq::INCLUDE && !payloads[fid].incs_ptr) {
                     payloads[fid].owned_bytes.data()[rq_vec[r].hash_pos] = LINE_MARK;
                 }
             }
@@ -1849,6 +1885,8 @@ struct HostVfsBuilder {
         }
         for (auto& def : cli_defines) {
             auto eq = def.find('=');
+            if (eq != std::string::npos && def.size() > eq + 3 && (def[eq + 1] == '"' || def[eq + 1] == '<'))
+                macro_files.push_back({def.substr(0, eq), def[eq + 1] == '"', def.substr(eq + 2, def.size() - eq - 3)});
             pd += "#define ";
             if (eq == std::string::npos) {
                 pd += def; pd += " 1\n";
@@ -1904,6 +1942,7 @@ struct HostVfsBuilder {
                 bfs.pop();
             }
             process_bfs_level(level, bfs);
+            if (bfs.empty() && !macro_includes.empty()) load_macro_includes(bfs);
         }
 
         close_inc_dir_fds();

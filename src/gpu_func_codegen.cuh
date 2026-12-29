@@ -24,9 +24,10 @@ static constexpr uint32_t FC_MAX_GOTOS    = 1024;
 static constexpr int32_t FN_ERR_COMPUTED_GOTO  = 101;
 static constexpr int32_t FN_ERR_TOO_MANY_GOTOS = 102;
 static constexpr int32_t FN_ERR_UNDEFINED_LABEL = 103;
-static constexpr int32_t FN_ERR_UNDECLARED     = 104; // these three set err_tok
+static constexpr int32_t FN_ERR_UNDECLARED     = 104; // these four set err_tok
 static constexpr int32_t FN_ERR_EXPRESSION     = 105;
 static constexpr int32_t FN_ERR_SYNTAX         = 106;
+static constexpr int32_t FN_ERR_INT128         = 107;
 static constexpr uint32_t FC_MAX_RETS     = 512;
 
 struct SwitchCaseRec {
@@ -1700,11 +1701,13 @@ struct FuncCompilerT {
         bool f128 = (f.kind == TY_I128 || f.kind == TY_U128);
         bool t128 = (t.kind == TY_I128 || t.kind == TY_U128);
         if (f128 && t128) return;
+        if ((t128 && ty_is_float(f)) || (f128 && ty_is_float(t))) { syntax_error(FN_ERR_INT128, cur.pos); return; }
         if (t128 && !f128) {
-            emit_cast(from_tid, (t.kind == TY_U128) ? TID_U64 : TID_I64);
+            // The sign of the old type decides about the upper half.
+            const bool zero_ext = f.is_unsigned || f.kind == TY_PTR || f.kind == TY_BOOL;
             int32_t s = alloc_stack(16, 16);
             a.mov_mr64(RBP, s, RAX);
-            if (t.kind == TY_U128) { a.xor_rr32(RCX, RCX); a.mov_mr64(RBP, s + 8, RCX); }
+            if (zero_ext) { a.xor_rr32(RCX, RCX); a.mov_mr64(RBP, s + 8, RCX); }
             else { a.cqo(); a.mov_mr64(RBP, s + 8, RDX); }
             a.lea(RAX, RBP, s, 16);
             return;
@@ -3597,6 +3600,7 @@ struct FuncCompilerT {
                     lv = gen_addr(depth + 1);
                 }
                 cur.pos++; // consume ++/--
+                if (env->types[lv.type_id].size == 16) syntax_error(FN_ERR_INT128, cur.pos);
                 a.push(RAX); // save lvalue address
                 if (ty_is_float(env->types[lv.type_id])) {
                     emit_load(lv.type_id, RAX, 0);
@@ -3740,6 +3744,9 @@ struct FuncCompilerT {
                 a.mov_ri64(RCX, (env->types[dt].kind == TY_F32) ? 0x80000000ULL : 0x8000000000000000ULL);
                 a.movq_xr(XMM1, RCX);
                 a.pxor_xx(XMM0, XMM1);
+            } else if (env->types[dt].kind == TY_I128 || env->types[dt].kind == TY_U128) {
+                a.xor_rr32(RCX, RCX);
+                emit_int128_op(TK_MINUS, TID_U64, dt);
             } else {
                 uint32_t pt = ty_int_promote(*env, dt);
                 emit_cast(dt, pt);
@@ -3759,6 +3766,11 @@ struct FuncCompilerT {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
             uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
+            if (env->types[dt].kind == TY_I128 || env->types[dt].kind == TY_U128) {
+                a.mov_ri64(RCX, ~0ULL);
+                emit_int128_op(TK_CARET, TID_I64, dt);
+                return {dt, false, 0, 0};
+            }
             emit_cast(v.type_id, dt);
             if (env->types[dt].size <= 4) { a.not32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
             else a.not64(RAX);
@@ -3776,6 +3788,7 @@ struct FuncCompilerT {
                 a.setcc(CC_NP, RCX);
                 a.and_rr64(RAX, RCX);
             } else {
+                if (env->types[dt].kind == TY_I128 || env->types[dt].kind == TY_U128) emit_cast(dt, TID_BOOL);
                 a.test_rr64(RAX, RAX);
                 a.setcc(CC_E, RAX);
             }
@@ -3810,6 +3823,7 @@ struct FuncCompilerT {
             }
             cur.pos++;
             ExprVal lv = gen_addr(depth + 1);
+            if (env->types[lv.type_id].size == 16) syntax_error(FN_ERR_INT128, cur.pos);
             a.push(RAX);
             if (ty_is_float(env->types[lv.type_id])) {
                 emit_load(lv.type_id, RAX, 0);
@@ -3840,6 +3854,127 @@ struct FuncCompilerT {
         return gen_postfix(depth + 1);
     }
 
+    // Stores the value in `reg` (an address if it is 128 bits wide) as 128 bits at [rbp + slot]. Uses R11.
+    __device__ __noinline__ void spill_int128(uint8_t reg, uint32_t tid, int32_t slot) {
+        const TypeRec& t = env->types[tid];
+        if (t.kind == TY_I128 || t.kind == TY_U128) {
+            a.mov_rm64(R11, reg, 0); a.mov_mr64(RBP, slot, R11);
+            a.mov_rm64(R11, reg, 8); a.mov_mr64(RBP, slot + 8, R11);
+            return;
+        }
+        a.mov_mr64(RBP, slot, reg);
+        if (t.is_unsigned || t.kind == TY_PTR || t.kind == TY_BOOL) a.xor_rr32(R11, R11);
+        else { a.mov_rr64(R11, reg); a.sar_i64(R11, 63); }
+        a.mov_mr64(RBP, slot + 8, R11);
+    }
+
+    // Operators with a 128-bit operand. LHS in RCX, RHS in RAX; returns the address of the result in RAX.
+    __device__ __noinline__ uint32_t emit_int128_op(uint8_t op, uint32_t ltid, uint32_t rtid) {
+        const uint8_t lk = env->types[ltid].kind, rk = env->types[rtid].kind;
+        const bool shift = op == TK_SHL || op == TK_SHR;
+        const bool is_u = lk == TY_U128 || (!shift && rk == TY_U128);
+        const uint32_t res = is_u ? TID_U128 : TID_I128;
+        if (ty_is_float(env->types[ltid]) || ty_is_float(env->types[rtid])) { syntax_error(FN_ERR_INT128, cur.pos); return res; }
+        const int32_t L = alloc_stack(16, 16), R = alloc_stack(16, 16), S = alloc_stack(16, 16);
+        spill_int128(RCX, ltid, L);
+        spill_int128(RAX, rtid, R);
+        switch (op) {
+            case TK_PLUS:
+                a.mov_rm64(RAX, RBP, L); a.mov_rm64(RDX, RBP, R);
+                a.add_rr64(RAX, RDX); a.mov_mr64(RBP, S, RAX);
+                a.cmp_rr64(RAX, RDX); a.setcc(CC_B, RCX); // carry
+                a.mov_rm64(RAX, RBP, L + 8); a.mov_rm64(RDX, RBP, R + 8);
+                a.add_rr64(RAX, RDX); a.add_rr64(RAX, RCX); a.mov_mr64(RBP, S + 8, RAX);
+                break;
+            case TK_MINUS:
+                a.mov_rm64(RAX, RBP, L); a.mov_rm64(RDX, RBP, R);
+                a.cmp_rr64(RAX, RDX); a.setcc(CC_B, RCX); // borrow
+                a.sub_rr64(RAX, RDX); a.mov_mr64(RBP, S, RAX);
+                a.mov_rm64(RAX, RBP, L + 8); a.mov_rm64(RDX, RBP, R + 8);
+                a.sub_rr64(RAX, RDX); a.sub_rr64(RAX, RCX); a.mov_mr64(RBP, S + 8, RAX);
+                break;
+            case TK_AMP: case TK_PIPE: case TK_CARET:
+                for (int32_t h = 0; h < 16; h += 8) {
+                    a.mov_rm64(RAX, RBP, L + h); a.mov_rm64(RCX, RBP, R + h);
+                    if (op == TK_AMP) a.and_rr64(RAX, RCX);
+                    else if (op == TK_PIPE) a.or_rr64(RAX, RCX);
+                    else a.xor_rr64(RAX, RCX);
+                    a.mov_mr64(RBP, S + h, RAX);
+                }
+                break;
+            case TK_STAR: // low halves in full, plus the two cross products
+                a.mov_rm64(R10, RBP, L); a.mov_rm64(RAX, RBP, R + 8); a.imul_rr64(R10, RAX);
+                a.mov_rm64(R11, RBP, L + 8); a.mov_rm64(RAX, RBP, R); a.imul_rr64(R11, RAX);
+                a.add_rr64(R10, R11); a.mov_mr64(RBP, S + 8, R10);
+                a.mov_rm64(RCX, RBP, L);
+                a.mul64(RCX);
+                a.mov_mr64(RBP, S, RAX);
+                a.mov_rm64(RCX, RBP, S + 8); a.add_rr64(RDX, RCX); a.mov_mr64(RBP, S + 8, RDX);
+                break;
+            case TK_SHL: case TK_SHR: {
+                const bool left = op == TK_SHL;
+                const int32_t from = left ? 0 : 8, to = left ? 8 : 0; // the half that bits move out of, and into
+                a.mov_rm64(RCX, RBP, R);
+                a.cmp_ri64(RCX, 64);
+                const uint32_t far_shift = a.jcc_rel32(CC_AE);
+                a.mov_rm64(RAX, RBP, L + to);
+                a.test_rr64(RCX, RCX);
+                const uint32_t no_shift = a.jcc_rel32(CC_E);
+                if (left) a.shl_cl64(RAX); else a.shr_cl64(RAX);
+                a.mov_rm64(RDX, RBP, L + from);
+                if (left) a.shl_cl64(RDX); else if (is_u) a.shr_cl64(RDX); else a.sar_cl64(RDX);
+                a.mov_mr64(RBP, S + from, RDX);
+                a.mov_ri64(R11, 64); a.sub_rr64(R11, RCX); a.mov_rr64(RCX, R11);
+                a.mov_rm64(RDX, RBP, L + from);
+                if (left) a.shr_cl64(RDX); else a.shl_cl64(RDX);
+                a.or_rr64(RAX, RDX);
+                a.mov_mr64(RBP, S + to, RAX);
+                const uint32_t done = a.jmp_rel32();
+                a.patch_branch(no_shift, a.pos);
+                a.mov_mr64(RBP, S + to, RAX);
+                a.mov_rm64(RAX, RBP, L + from); a.mov_mr64(RBP, S + from, RAX);
+                const uint32_t done2 = a.jmp_rel32();
+                a.patch_branch(far_shift, a.pos);
+                a.sub_ri64(RCX, 64);
+                a.mov_rm64(RAX, RBP, L + from);
+                if (left) a.shl_cl64(RAX); else if (is_u) a.shr_cl64(RAX); else a.sar_cl64(RAX);
+                a.mov_mr64(RBP, S + to, RAX);
+                if (left || is_u) a.xor_rr32(RAX, RAX);
+                else { a.mov_rm64(RAX, RBP, L + from); a.sar_i64(RAX, 63); }
+                a.mov_mr64(RBP, S + from, RAX);
+                a.patch_branch(done, a.pos);
+                a.patch_branch(done2, a.pos);
+                break;
+            }
+            case TK_EQ: case TK_NE:
+                a.mov_rm64(RAX, RBP, L); a.mov_rm64(RCX, RBP, R); a.xor_rr64(RAX, RCX);
+                a.mov_rm64(RDX, RBP, L + 8); a.mov_rm64(RCX, RBP, R + 8); a.xor_rr64(RDX, RCX);
+                a.or_rr64(RAX, RDX);
+                a.test_rr64(RAX, RAX);
+                a.setcc(op == TK_EQ ? CC_E : CC_NE, RAX);
+                return TID_I32;
+            case TK_LT: case TK_GT: case TK_LE: case TK_GE: {
+                // x < y, with the operands swapped for > and <=, and the result inverted for <= and >=
+                const bool swap = op == TK_GT || op == TK_LE;
+                const int32_t X = swap ? R : L, Y = swap ? L : R;
+                a.mov_rm64(RAX, RBP, X); a.mov_rm64(RCX, RBP, Y);
+                a.cmp_rr64(RAX, RCX); a.setcc(CC_B, R10);
+                a.mov_rm64(RAX, RBP, X + 8); a.mov_rm64(RCX, RBP, Y + 8);
+                a.cmp_rr64(RAX, RCX); a.setcc(CC_E, R11);
+                a.and_rr64(R10, R11);
+                a.cmp_rr64(RAX, RCX); a.setcc(is_u ? CC_B : CC_L, RAX);
+                a.or_rr64(RAX, R10);
+                if (op == TK_LE || op == TK_GE) a.xor_ri64(RAX, 1);
+                return TID_I32;
+            }
+            default: // division
+                syntax_error(FN_ERR_INT128, cur.pos);
+                break;
+        }
+        a.lea(RAX, RBP, S, 16);
+        return res;
+    }
+
     // Binary operator helper (LHS in RCX/XMM1, RHS in RAX/XMM0 -> result in RAX/XMM0)
     __device__ __noinline__ uint32_t emit_binary_op(uint8_t op, uint32_t ltid, uint32_t rtid) {
         const TypeRec& lt = env->types[ltid];
@@ -3848,61 +3983,11 @@ struct FuncCompilerT {
         // 128-bit integer binary operations (e.g. Linux lib/math/div64.c `(u128)a * b` & `prod >> 64`!)
         bool l128 = (lt.kind == TY_I128 || lt.kind == TY_U128);
         bool r128 = (rt.kind == TY_I128 || rt.kind == TY_U128);
-        if (l128 || r128) {
-            uint32_t res128 = (lt.kind == TY_U128 || rt.kind == TY_U128) ? TID_U128 : TID_I128;
-            if (op == TK_STAR) {
-                // Full 64x64 -> 128-bit multiply (RDX:RAX = lo(LHS) * lo(RHS))
-                if (l128) a.mov_rm64(RCX, RCX, 0);
-                if (r128) a.mov_rm64(RAX, RAX, 0);
-                a.mul64(RCX);
-                int32_t s = alloc_stack(16, 16);
-                a.mov_mr64(RBP, s, RAX);
-                a.mov_mr64(RBP, s + 8, RDX);
-                a.lea(RAX, RBP, s, 16);
-                return res128;
-            }
-            if (op == TK_SHR && l128) {
-                // 128-bit right shift by RAX (handles both < 64 and >= 64 cleanly!)
-                if (r128) a.mov_rm64(RAX, RAX, 0);
-                a.mov_rr64(R10, RCX); // R10 = &lhs
-                a.mov_rr64(RCX, RAX); // RCX = shift amount
-                a.cmp_ri64(RCX, 64);
-                uint32_t j_ge64 = a.jcc_rel32(CC_AE);
-                // shift < 64: lo = (lo >> c) | (hi << (64-c)), hi = hi >> c
-                a.mov_rm64(RAX, R10, 0);
-                a.shr_cl64(RAX);
-                a.mov_rm64(RDX, R10, 8);
-                a.shr_cl64(RDX);
-                a.test_rr64(RCX, RCX);
-                uint32_t j_done1 = a.jcc_rel32(CC_E);
-                a.mov_ri64(R11, 64);
-                a.sub_rr64(R11, RCX);
-                a.mov_rr64(RCX, R11);
-                a.mov_rm64(R11, R10, 8);
-                a.shl_cl64(R11);
-                a.or_rr64(RAX, R11);
-                uint32_t j_done2 = a.jmp_rel32();
-                a.patch_branch(j_ge64, a.pos);
-                a.sub_ri64(RCX, 64);
-                a.mov_rm64(RAX, R10, 8);
-                a.shr_cl64(RAX);
-                a.xor_rr32(RDX, RDX);
-                a.patch_branch(j_done1, a.pos);
-                a.patch_branch(j_done2, a.pos);
-                int32_t s = alloc_stack(16, 16);
-                a.mov_mr64(RBP, s, RAX);
-                a.mov_mr64(RBP, s + 8, RDX);
-                a.lea(RAX, RBP, s, 16);
-                return res128;
-            }
-            // Fallback for other 128-bit ops: load low 64 bits and run 64-bit op
-            if (l128) { a.mov_rm64(RCX, RCX, 0); ltid = (lt.kind == TY_U128) ? TID_U64 : TID_I64; }
-            if (r128) { a.mov_rm64(RAX, RAX, 0); rtid = (rt.kind == TY_U128) ? TID_U64 : TID_I64; }
-            uint32_t r64 = emit_binary_op(op, ltid, rtid);
-            if (op >= TK_LT && op <= TK_NE) return r64;
-            emit_cast(r64, res128);
-            return res128;
+        if ((op == TK_SHL || op == TK_SHR) && r128 && !l128) { // only the low half of a shift count matters
+            a.mov_rm64(RAX, RAX, 0);
+            return emit_binary_op(op, ltid, TID_U64);
         }
+        if (l128 || r128) return emit_int128_op(op, ltid, rtid);
 
         // Pointer arithmetic!
         if (op == TK_PLUS && (lt.kind == TY_PTR || rt.kind == TY_PTR)) {
@@ -6087,6 +6172,7 @@ struct FuncCompilerT {
             DeclAttrInfo dattr = base_attr;
             uint16_t dflags = flags, dalign = align_ov;
             skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+            decl_tid = apply_mode(*env, decl_tid, dattr.mode_bytes);
 
             if (name_tok != UINT32_MAX) {
                 uint64_t nh = cur.ts->d_val[name_tok];

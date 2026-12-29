@@ -782,8 +782,8 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     if (!keep_s) unlink(spath.c_str());
     if (rc != 0) {
         if (rc == -1) {
-            fprintf(stderr, "gpucc: cannot run assembler '%s' (set GPUCC_AS to a GNU-compatible x86-64 ELF assembler)\n",
-                    args[0].c_str());
+            fprintf(stderr, "gpu2exe: error: a source file has inline assembly that gpu2exe cannot assemble itself. "
+                            "Turn that assembly off, or set GPUCC_AS to a GNU assembler that writes x86-64 ELF objects\n");
         } else {
             fprintf(stderr, "gpucc: assembler '%s' failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect %s)\n",
                     args[0].c_str(), rc, uid, spath.c_str());
