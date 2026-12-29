@@ -4,6 +4,9 @@
 
 Status: experimental, far from that goal, and being worked on now. This folder is not part of `gpu2exe.exe` yet; `cpp2exe.ps1` runs both.
 
+**Pull requests are very welcome**, from a test program to a whole step of the list below. The new front end can be built
+and tested without an NVIDIA graphics card. Start with [CONTRIBUTING.md](../CONTRIBUTING.md).
+
 ## Try it
 
 Build gpu2exe first (see the [main README](../README.md)), then:

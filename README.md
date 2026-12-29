@@ -30,6 +30,9 @@
 
 **Status: experimental.** It is a proof of concept. Do not use it for production builds.
 
+**Help wanted: please send pull requests, as many as you like.** Small ones count too, and you do not need to know
+compilers or CUDA. See [Contributing](#contributing).
+
 ## C
 
 ### Tests
@@ -224,6 +227,20 @@ powershell -ExecutionPolicy Bypass -File cxx\cpp2exe.ps1 hello.cpp -o hello.exe 
 ```
 
 `gpu2exe --help` lists all options. The standard C headers and the common Windows headers are included.
+
+## Contributing
+
+**Please join in: I would like to get as many pull requests as possible.** Some places to start:
+
+- **Try gpu2exe on your computer** and [open an issue](https://github.com/sebvannistel/gpu2exe/issues) with the result, also
+  when everything works. It has only been tested on one PC so far.
+- **Send C or C++ code that goes wrong.** Short examples are the easiest to fix.
+- **Add a test program**, or make an error message or this documentation clearer.
+- **Take a step from the [C list](docs/c-progress.md#next) or the [C++ roadmap](#roadmap).**
+
+No NVIDIA graphics card? The new C++ front end can also be built and tested on the CPU alone.
+
+How to start, and what a pull request needs: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

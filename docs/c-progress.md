@@ -34,6 +34,8 @@ All measurements: [benchmarks.md](benchmarks.md). How it works: [development.md]
 
 ## Next
 
+Help with any of these is very welcome. See [CONTRIBUTING.md](../CONTRIBUTING.md).
+
 1. **Faster programs.** `cl /O2` still makes clearly faster ones. Not done yet:
    - moving work out of loops, and reusing values that were already calculated
    - dividing by a constant without a division

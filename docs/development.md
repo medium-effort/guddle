@@ -1,6 +1,7 @@
 # Working on gpu2exe
 
 Notes for people who want to change the C compiler. The C++ front end has its own [README](../cxx/README.md).
+Pull requests are very welcome, small ones too: [CONTRIBUTING.md](../CONTRIBUTING.md) lists where help is needed.
 gpucc's documentation of the original design is in [upstream](upstream/README.md).
 
 ## Parts
