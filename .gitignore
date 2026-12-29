@@ -10,3 +10,13 @@ __pycache__/
 demo/gcc-linux/
 demo/gpucc-linux/
 demo/work/
+
+*.obj
+*.exe
+*.pdb
+*.lib
+*.dll
+*.log
+.env*
+*.key
+*.pem

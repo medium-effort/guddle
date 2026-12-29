@@ -1,0 +1,5 @@
+#!/bin/sh
+# Scans every commit that upstream gpucc does not already have.
+while read -r _ sha _ _; do
+    case "$sha" in *[!0]*) python scripts/check_public.py --range "$sha" --not 15c7fcf || exit 1 ;; esac
+done
