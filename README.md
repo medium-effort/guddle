@@ -2,11 +2,16 @@
 
 # gpu2exe
 
-**Compiles C on an NVIDIA GPU into native Windows x64 programs.**
+> **C++ preview:** As far as I know, the first compiler to translate C++ into machine code on a GPU. Early prototype:
+> it supports a small part of C++, goes through C on the GPU, and links on the CPU. Built on
+> [gpucc](https://github.com/kklemon/gpucc) by kklemon.
 
-```
-gpu2exe hello.c -o hello.exe
-```
+**Compiles C, and a small part of C++, on an NVIDIA GPU into native Windows x64 programs.**
+
+| | State | Command |
+|---|---|---|
+| **[C](#c)** | Compiles real projects such as Lua and SQLite | `gpu2exe hello.c -o hello.exe` |
+| **[C++](#c-preview)** | Preview: small programs only, no standard library yet | `cxx\cpp2exe.ps1 hello.cpp -o hello.exe` |
 
 > **Based on [gpucc](https://github.com/kklemon/gpucc) by Kristian Klemon (kklemon).** The compiler
 > itself, from preprocessing to machine code on the GPU, is kklemon's work. gpu2exe adds the Windows part.
@@ -21,7 +26,26 @@ gpu2exe hello.c -o hello.exe
 
 **Status: experimental.** It is a proof of concept. Do not use it for production builds.
 
-## Speed
+## C
+
+### Tests
+
+| Program | Check |
+|---|---|
+| Lua 5.4.7 | Passes Lua's official test suite |
+| SQLite 3.47.2 | 17,412 lines of query output and the database file are identical to a clang build |
+| TinyCC | Compiles itself twice; both results are identical |
+| mbedTLS 2.28.9 | Passes 12 of its self tests, with the same output as a Microsoft build |
+
+`tests/win64` has the project's own tests: calling convention against Microsoft's compiler, language
+features, 128-bit arithmetic, command line, and error messages.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\test_win64.ps1
+python tests\win64\test_cli.py
+```
+
+### Speed
 
 Time from C source files to a finished `.exe`, linking included, on an RTX 3060 Ti and a 6-core
 Ryzen 5 5500:
@@ -44,6 +68,52 @@ Ryzen 5 5500:
 
 How this was measured, and the speed of the resulting programs: [docs/benchmarks.md](docs/benchmarks.md).
 
+### Known limits
+
+- C99, C11 and common GNU extensions only.
+- No optimizer. `-O2` is accepted but does nothing.
+- It does not reject all invalid C. Test your code with another compiler too.
+- Not supported: SSE/AVX intrinsics, computed `goto`, 128-bit division, weak symbols, `u""` and `U""`
+  strings, importing variables with `__declspec(dllimport)`, `#pragma comment(lib, ...)`.
+  Complex inline assembly needs an external assembler.
+- `long` and `int` count as the same type in `_Generic`, and bit-fields are laid out like GCC does,
+  which can differ from Microsoft's compiler.
+- Unwind data does not restore all registers, so do not rely on exceptions passing through its functions.
+- There is no resident mode: every run starts CUDA again.
+
+## C++ (preview)
+
+A `.cpp` file becomes C on the GPU, and gpu2exe turns that C into machine code, also on the GPU. The CPU reads the
+file, starts each step, puts the pieces of C in order and links the program.
+
+**Works in small programs:** classes, constructors and destructors, overloads, operators, virtual functions,
+templates, `auto`, range-based `for`, `new` and `delete`.
+
+**Does not work yet:** `<vector>`, `<iostream>` and the rest of the C++ standard library, namespaces, lambdas,
+exceptions, and most larger programs.
+
+### Tests
+
+Each program is also built with Microsoft's compiler, and the output must be identical.
+
+| Program in `cxx/tests` | What it checks | Result |
+|---|---|---|
+| `a_overload` | Choosing between functions with the same name | identical |
+| `b_class` | Classes, constructors, operators | identical |
+| `c_raii` | Destructors run at the right moment | identical |
+| `d_virtual` | Virtual functions | identical |
+| `e_template` | Templates: a growing array, sorting, pairs, recursion | identical |
+| `f_smart` | A small smart pointer | identical |
+| `g_gen20` | A generated program with 20 types | identical |
+| `x_ambig`, `x_nomatch` | Invalid C++ | refused, with a message |
+
+```powershell
+python cxx\test.py
+```
+
+These are small programs written for this project. No existing C++ project has been compiled yet.
+How it works, the next steps and speed measurements: [cxx/README.md](cxx/README.md).
+
 ## What you need
 
 - Windows 11, 64-bit (Windows 10 has not been tested)
@@ -62,7 +132,13 @@ cd gpu2exe
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 ```
 
-This takes a few minutes and creates `build\gpu2exe.exe`. Keep it inside this folder: it uses the
+For the C++ preview, also run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File cxx\build.ps1
+```
+
+The first script takes a few minutes and creates `build\gpu2exe.exe`. Keep it inside this folder: it uses the
 headers in `include` and `mingw`.
 
 ## Use it
@@ -73,39 +149,11 @@ build\gpu2exe src\*.c -Iinclude -DNDEBUG -o app.exe      # many files
 build\gpu2exe window.c -mwindows -luser32 -lgdi32        # Windows program without a console
 build\gpu2exe -shared plugin.c -o plugin.dll             # DLL
 build\gpu2exe -c a.c b.c                                 # only object files, for Microsoft's linker
+
+powershell -ExecutionPolicy Bypass -File cxx\cpp2exe.ps1 hello.cpp -o hello.exe    # C++ preview, one file
 ```
 
 `gpu2exe --help` lists all options. The standard C headers and the common Windows headers are included.
-
-## What has been tested
-
-| Program | Check |
-|---|---|
-| Lua 5.4.7 | Passes Lua's official test suite |
-| SQLite 3.47.2 | 17,412 lines of query output and the database file are identical to a clang build |
-| TinyCC | Compiles itself twice; both results are identical |
-| mbedTLS 2.28.9 | Passes 12 of its self tests, with the same output as a Microsoft build |
-
-`tests/win64` has the project's own tests: calling convention against Microsoft's compiler, language
-features, 128-bit arithmetic, command line, and error messages.
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\test_win64.ps1
-python tests\win64\test_cli.py
-```
-
-## Known limits
-
-- C99, C11 and common GNU extensions only. No C++.
-- No optimizer. `-O2` is accepted but does nothing.
-- It does not reject all invalid C. Test your code with another compiler too.
-- Not supported: SSE/AVX intrinsics, computed `goto`, 128-bit division, weak symbols, `u""` and `U""`
-  strings, importing variables with `__declspec(dllimport)`, `#pragma comment(lib, ...)`.
-  Complex inline assembly needs an external assembler.
-- `long` and `int` count as the same type in `_Generic`, and bit-fields are laid out like GCC does,
-  which can differ from Microsoft's compiler.
-- Unwind data does not restore all registers, so do not rely on exceptions passing through its functions.
-- There is no resident mode: every run starts CUDA again.
 
 ## License
 

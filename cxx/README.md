@@ -2,7 +2,22 @@
 
 **Goal: compile full C++ on the GPU, up to programs that use Microsoft's real `<vector>` and `<iostream>`.**
 
-Status: experimental, and far from that goal. This folder is not part of `gpu2exe.exe` yet.
+Status: experimental, and far from that goal. This folder is not part of `gpu2exe.exe` yet; `cpp2exe.ps1` runs both.
+
+## Try it
+
+Build gpu2exe first (see the [main README](../README.md)), then:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File cxx\build.ps1
+powershell -ExecutionPolicy Bypass -File cxx\cpp2exe.ps1 cxx\tests\e_template.cpp -o e_template.exe
+```
+
+**Works in small programs:** classes, constructors and destructors, overloads, operators, virtual functions,
+templates, `auto`, range-based `for`, `new` and `delete`.
+
+**Does not work yet:** `<vector>`, `<iostream>` and the rest of the C++ standard library, namespaces, lambdas,
+exceptions, and most larger programs. Only simple C headers such as `<stdio.h>` can be used.
 
 ## How it works
 
