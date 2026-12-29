@@ -170,7 +170,7 @@ struct SymRec {
     uint8_t  section;       // SymSection (0..4 standard, >=5 custom)
     uint8_t  is_defined;
     uint8_t  is_referenced; // set if referenced in global initializer (keeps static inline alive!)
-    uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
+    uint8_t  is_weak;       // bit 0: __attribute__((weak)) -> STB_WEAK, bit 1: __declspec(dllexport)
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
     int64_t  val;           // enum value, or byte offset in section, or stack offset
@@ -268,6 +268,7 @@ struct TuEnv {
     uint32_t        top_asm_lens[64];
     uint32_t        num_top_asms;
     uint32_t        has_real_asm;
+    uint32_t        bad_init_tok;   // 1 + token of an undeclared name in an initializer (top bit: shared headers), or 0
     DeclHotCache*   hot_cache;      // optional SMEM hot-cache active only during k_arch_d_decl_pass!
     const char*     wave_src;       // always points to current wave's ts.d_src!
     const char*     pch_src;        // points to shared Multi-PCH pch_ts.d_src (for 0x40000000u offsets!)

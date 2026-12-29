@@ -99,7 +99,8 @@ $units = @(
     @{ name = "frontend"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "arch_d";   flags = $gpu + @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2,--device-function-maxrregcount=64") },
     @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") },
-    @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") }
+    @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") },
+    @{ name = "host_link"; ext = ".cpp"; flags = @("-O2") }
 )
 
 # Any header change rebuilds every unit (same granularity as the Makefile).
@@ -134,7 +135,19 @@ foreach ($e in $procs) {
 if ($failed.Count -gt 0) { throw "Compilation failed: $($failed -join ', ') (full logs in build\*.log)" }
 
 $objs = $units | ForEach-Object { "`"$(Join-Path $build "$($_.name).obj")`"" }
-$exe = Join-Path $build "gpucc.exe"
-& $nvcc "-arch=$Arch" @($objs | ForEach-Object { $_.Trim('"') }) -o $exe
+$exe = Join-Path $build "gpu2exe.exe"
+# setargv.obj expands wildcards such as *.c, which Windows shells leave to the program.
+& $nvcc "-arch=$Arch" @($objs | ForEach-Object { $_.Trim('"') }) -Xlinker setargv.obj -Xlinker /NOIMPLIB -Xlinker /NOEXP -o $exe
 if ($LASTEXITCODE -ne 0) { throw "Link failed" }
+
+# The runtime functions that Microsoft's libraries lack, compiled by gpu2exe itself.
+$rtObjs = @()
+foreach ($f in Get-ChildItem (Join-Path $root "runtime") -Filter *.c) {
+    $o = Join-Path $build "rt_$($f.BaseName).obj"
+    & $exe -c $f.FullName -o $o
+    if ($LASTEXITCODE -ne 0) { throw "gpu2exe failed on runtime\$($f.Name)" }
+    $rtObjs += $o
+}
+& lib.exe /nologo "/out:$(Join-Path $build 'gpu2exe_rt.lib')" @rtObjs
+if ($LASTEXITCODE -ne 0) { throw "lib.exe failed" }
 Write-Host "Built $exe"

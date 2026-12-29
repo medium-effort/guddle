@@ -4176,6 +4176,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (pdesc) pdesc->skel_ir_off = ir_off;
         d_meta[jid] = {ir_off, actual_ir, 0, 0};
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
+        if (fj.error_code >= FN_ERR_UNDECLARED) fj.code_off = fc.err_tok;
         if (d_trace) {
             uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
             if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
@@ -4790,7 +4791,7 @@ __global__ void k_mini_gas_pack(
         if (fj.sym_id < nsyms) {
             const SymRec& fs = env.syms[fj.sym_id];
             link = fs.linkage;
-            weak = fs.is_weak;
+            weak = fs.is_weak & 1u;
             if (fs.section >= SEC_FIRST_CUSTOM && (uint32_t)(fs.section - SEC_FIRST_CUSTOM) < ncs) {
                 const CustomSecRec& cs = env.custom_secs[fs.section - SEC_FIRST_CUSTOM];
                 sc_len = cs.name_len;
@@ -4889,7 +4890,7 @@ __global__ void k_mini_gas_pack(
             my_spos += l;
             uint32_t to = my_spos;
             for (uint32_t i = 0; i < sym.alias_len; i++) d_strs[my_spos + i] = anm[i];
-            d_aliases[my_apos] = host_asm::MiniAliasDesc{no, l, to, sym.alias_len, sym.linkage, sym.is_weak, 0};
+            d_aliases[my_apos] = host_asm::MiniAliasDesc{no, l, to, sym.alias_len, sym.linkage, (uint8_t)(sym.is_weak & 1u), 0};
         }
     }
 }
@@ -5015,12 +5016,70 @@ static const char* function_error_text(int32_t code) {
         case FN_ERR_UNDEFINED_LABEL: return "goto to a label that does not exist";
         case -98:                   return "function too large";
         case -99:                   return "out of memory for generated code; compile fewer files at once";
+        case FN_ERR_UNDECLARED:     return "this name is not declared: ";
+        case FN_ERR_EXPRESSION:     return "expected an expression before: ";
+        case FN_ERR_SYNTAX:         return "missing `;`, `(`, `)` or `]` before: ";
         default:                    return "internal error";
     }
 }
 
+// Source text of a token up to the end of its line, for messages.
+static std::string text_at(const TokenStreamSoA& ts, uint32_t tok, bool whole_line) {
+    if (tok >= ts.total_tokens) return "?";
+    uint32_t off = 0, len = 0;
+    CUDA_CHECK(cudaMemcpy(&off, ts.d_off + tok, 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&len, ts.d_len + tok, 4, cudaMemcpyDeviceToHost));
+    if (whole_line) len = 200u;
+    if (off >= ts.src_size) return "end of file";
+    len = std::min(std::min(len, 200u), ts.src_size - off);
+    std::string s(len, ' ');
+    CUDA_CHECK(cudaMemcpy(&s[0], ts.d_src + off, len, cudaMemcpyDeviceToHost));
+    s.resize(std::min(s.size(), s.find_first_of(std::string("\n\0", 2))));
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    return s.empty() ? "end of file" : s;
+}
+
+// First token that is an error by itself.
+__global__ void k_find_bad_token(const uint8_t* d_kind, const uint32_t* d_match, uint32_t n, uint32_t* d_first) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
+        const uint8_t k = d_kind[i];
+        bool bad = k == TK_BAD;
+        if (k == TK_LBRACE || k == TK_RBRACE) bad = d_match[i] >= n; // the parser checks ( ) and [ ]
+        if (bad) atomicMin(d_first, i);
+    }
+}
+
+void check_tokens(const TokenStreamSoA& ts, const TuDesc* d_tus, uint32_t num_tus, bool shared_headers) {
+    static uint32_t* d_first = nullptr;
+    if (!d_first) CUDA_CHECK(cudaMalloc(&d_first, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemset(d_first, 0xFF, sizeof(uint32_t)));
+    k_find_bad_token<<<std::min(ts.total_tokens / 256u + 1u, 2048u), 256>>>(ts.d_kind, ts.d_match, ts.total_tokens, d_first);
+    uint32_t bad = UINT32_MAX;
+    CUDA_CHECK(cudaMemcpy(&bad, d_first, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (bad == UINT32_MAX) return;
+
+    uint8_t kind = 0;
+    CUDA_CHECK(cudaMemcpy(&kind, ts.d_kind + bad, 1, cudaMemcpyDeviceToHost));
+    const std::string line = text_at(ts, bad, true);
+    if (line[0] == LINE_MARK) compile_fatal_marked_line(line);
+    const std::string msg = (kind == TK_BAD ? "this character does not belong in C code: " : "this brace has no partner: ") + line;
+    if (shared_headers) compile_fatal(msg);
+    std::vector<TuDesc> tus(num_tus);
+    CUDA_CHECK(cudaMemcpy(tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));
+    for (uint32_t t = 0; t < num_tus; t++)
+        if (bad >= tus[t].tok_start && bad - tus[t].tok_start < tus[t].tok_count) compile_fatal_tu(t, msg);
+    compile_fatal(msg);
+}
+
 // Stops the compile if any live function could not be compiled: its code would be missing.
-static void check_function_errors(const FuncJob* d_jobs, uint32_t n, const TuEnv* d_envs, const char* d_src, const char* d_pch_src) {
+static void check_function_errors(const FuncJob* d_jobs, uint32_t n, const TuEnv* d_envs, uint32_t num_tus, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts) {
+    const char *d_src = ts.d_src, *d_pch_src = pch_ts.d_src;
+    std::vector<TuEnv> envs(num_tus);
+    CUDA_CHECK(cudaMemcpy(envs.data(), d_envs, sizeof(TuEnv) * num_tus, cudaMemcpyDeviceToHost));
+    for (uint32_t t = 0; t < num_tus; t++) {
+        const uint32_t bad = envs[t].bad_init_tok;
+        if (bad) compile_fatal_tu(t, "this name is not declared: " + text_at((bad >> 31) ? pch_ts : ts, (bad & 0x7FFFFFFFu) - 1u, false));
+    }
     if (n == 0u) return;
     std::vector<FuncJob> jobs(n);
     CUDA_CHECK(cudaMemcpy(jobs.data(), d_jobs, sizeof(FuncJob) * n, cudaMemcpyDeviceToHost));
@@ -5037,7 +5096,10 @@ static void check_function_errors(const FuncJob* d_jobs, uint32_t n, const TuEnv
                              : ((sr.name_off & 0x40000000u) && d_pch_src) ? d_pch_src + (sr.name_off & 0x3FFFFFFFu) : nullptr;
             if (nl > 0u && from) { CUDA_CHECK(cudaMemcpy(name, from, nl, cudaMemcpyDeviceToHost)); name[nl] = 0; }
         }
-        compile_fatal_tu(j.tu_id, std::string("in function '") + name + "': " + function_error_text(j.error_code));
+        std::string msg = std::string("in function '") + name + "': " + function_error_text(j.error_code);
+        if (j.error_code >= FN_ERR_UNDECLARED)
+            msg += text_at((j.code_off >> 31) ? pch_ts : ts, j.code_off & 0x7FFFFFFFu, j.error_code != FN_ERR_UNDECLARED);
+        compile_fatal_tu(j.tu_id, msg);
     }
 }
 
@@ -6317,7 +6379,7 @@ void gpu_run_backend_arch_d(
         compile_fatal("not enough room for the intermediate code; compile fewer files at once");
     }
     if (rerun_with_bigger_tables(nullptr)) return; // function bodies add symbols and constants too
-    check_function_errors(d_jobs, total_funcs, d_envs, ts.d_src, pch_ts.d_src);
+    check_function_errors(d_jobs, total_funcs, d_envs, num_tus, ts, pch_ts);
     uint32_t* d_ir_to_byte  = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
     uint8_t*  d_code_arena  = P.code_arena.ensure<uint8_t>(CODE_ARENA_CAP);
     RelocRec* d_reloc_arena = P.reloc_arena.ensure<RelocRec>(RELOC_ARENA_CAP);
@@ -6346,7 +6408,7 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemcpy(h_cr, d_bumps + 2, sizeof(uint32_t) * 2, cudaMemcpyDeviceToHost));
         if (h_cr[0] > CODE_ARENA_CAP || h_cr[1] > RELOC_ARENA_CAP)
             compile_fatal("not enough room for the machine code; compile fewer files at once");
-        check_function_errors(d_jobs, total_funcs, d_envs, ts.d_src, pch_ts.d_src);
+        check_function_errors(d_jobs, total_funcs, d_envs, num_tus, ts, pch_ts);
     }
 
     // Fast 8-byte GPU check for Mini-GAS (1) / Full-GAS (2): skips 945KB h_envs_post D2H on non-kernel builds!

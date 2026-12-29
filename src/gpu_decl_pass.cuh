@@ -202,7 +202,11 @@ enum SpecFlags : uint16_t {
     SF_VOLATILE = 1 << 9,
     SF_SEG_GS   = 1 << 10,
     SF_SEG_FS   = 1 << 11,
+    SF_EXPORT   = 1 << 12, // __declspec(dllexport)
 };
+__device__ __forceinline__ uint8_t weak_export_bits(uint32_t flags) {
+    return (uint8_t)(((flags & SF_WEAK) ? 1u : 0u) | ((flags & SF_EXPORT) ? 2u : 0u));
+}
 
 struct DeclAttrInfo {
     uint32_t sec_off;
@@ -338,6 +342,7 @@ __device__ inline void skip_gnu_attrs(
     static constexpr uint64_t H_PALIGNED     = decl_fnv1a_cstr("__aligned__");
     static constexpr uint64_t H_WEAK         = decl_fnv1a_cstr("weak");
     static constexpr uint64_t H_PWEAK        = decl_fnv1a_cstr("__weak__");
+    static constexpr uint64_t H_EXPORT = decl_fnv1a_cstr("dllexport");
     static constexpr uint64_t H_SECTION      = decl_fnv1a_cstr("section");
     static constexpr uint64_t H_PSECTION     = decl_fnv1a_cstr("__section__");
     static constexpr uint64_t H_ALIAS        = decl_fnv1a_cstr("alias");
@@ -368,6 +373,8 @@ __device__ inline void skip_gnu_attrs(
                             flags |= SF_USED;
                         } else if (h == H_WEAK || h == H_PWEAK) {
                             flags |= SF_WEAK;
+                        } else if (h == decl_fnv1a_cstr("dllexport")) {
+                            flags |= SF_EXPORT;
                         } else if ((h == H_SECTION || h == H_PSECTION) && attr &&
                                    i + 2 < cur.pos && cur.ts->d_kind[i+1] == TK_LPAREN && cur.ts->d_kind[i+2] == TK_STR) {
                             if (i + 3 < cur.pos && cur.ts->d_kind[i+3] == TK_STR && env.synth_names) {
@@ -3964,11 +3971,14 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         }
         if (cur.kind() == TK_IDENT) {
             int32_t sid = -1;
+            bool local = false;
             if (ltabs) {
                 int32_t li = ltabs->find_local_var(cur.ts->d_src, cur.tok_val(), cur.tok_str(), cur.tok_len());
+                local = li >= 0;
                 if (li >= 0 && ltabs->locals[li].kind == 1) sid = ltabs->locals[li].rbp_off;
             }
             if (sid < 0) sid = tu_find_sym(env, cur.ts->d_src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
+            if (sid < 0 && !local) env.bad_init_tok = (cur.pos + 1u) | ((cur.ts->d_src == env.pch_src && env.pch_src != env.wave_src) ? 0x80000000u : 0u);
             if (sid >= 0 && (env.syms[sid].kind == SYM_VAR || env.syms[sid].kind == SYM_FUNC)) {
                 cur.pos++;
                 res.has_reloc = true;
@@ -4968,7 +4978,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
                         sr.type_id = decl_tid; sr.kind = SYM_FUNC; sr.linkage = link;
                         sr.section = fsec; sr.is_defined = 1;
-                        sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                        sr.is_weak = weak_export_bits(dflags);
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
@@ -4976,7 +4986,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         env.syms[sid].linkage = link;
                         env.syms[sid].section = fsec;
                         env.syms[sid].is_defined = 1;
-                        if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                        env.syms[sid].is_weak |= weak_export_bits(dflags);
                         if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                     }
 
@@ -5026,13 +5036,13 @@ __device__ inline void run_tu_decl_pass_dev(
                         sr.type_id = decl_tid; sr.kind = SYM_FUNC;
                         sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : ((dattr.alias_len > 0) ? LINK_GLOBAL : LINK_EXTERN);
                         sr.section = SEC_UNDEF; sr.is_defined = (dattr.alias_len > 0) ? 1 : 0;
-                        sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                        sr.is_weak = weak_export_bits(dflags);
                         sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
                         sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
-                        if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                        env.syms[sid].is_weak |= weak_export_bits(dflags);
                         if (dattr.alias_len > 0) {
                             env.syms[sid].is_alias = 1;
                             env.syms[sid].alias_off = dattr.alias_off;
@@ -5062,7 +5072,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
                         sr.type_id = decl_tid; sr.kind = SYM_VAR;
                         sr.linkage = link;
-                        sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                        sr.is_weak = weak_export_bits(dflags);
                         sr.is_alias = is_alias ? 1 : 0;
                         sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
@@ -5071,7 +5081,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
                         if (env.types[decl_tid].is_complete) env.syms[sid].type_id = decl_tid;
-                        if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                        env.syms[sid].is_weak |= weak_export_bits(dflags);
                         if (is_reg) { env.syms[sid].section = SEC_REGVAR; env.syms[sid].linkage = LINK_LOCAL; env.syms[sid].is_defined = 0; }
                         if (is_alias) {
                             env.syms[sid].is_alias = 1;
@@ -6979,7 +6989,7 @@ __device__ inline void warp_flush_func_batch_inline(
                 int32_t  s  = tu_find_sym(env, ts.d_src, env.sym_hash, h, ts.d_src + o, l);
                 if (ek == 1) {
                     if (s >= 0) {
-                        if (env.syms[s].kind == SYM_FUNC && (qf & SF_WEAK)) env.syms[s].is_weak = 1;
+                        if (env.syms[s].kind == SYM_FUNC) env.syms[s].is_weak |= weak_export_bits(qf);
                     } else {
                         if (io_chunk_rem == 0u) {
                             uint32_t b = atomicAdd(deferred_count, 32u);
@@ -6992,7 +7002,7 @@ __device__ inline void warp_flush_func_batch_inline(
                             sr.type_id = UINT32_MAX; sr.kind = SYM_FUNC;
                             sr.linkage = (qf & SF_STATIC) ? LINK_STATIC : LINK_EXTERN;
                             sr.section = SEC_UNDEF; sr.is_defined = 0;
-                            sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
+                            sr.is_weak = weak_export_bits(qf);
                             sr.val = (int64_t)didx;
                             int32_t ns = tu_add_sym(env, env.sym_hash, sr);
                             if (ns >= 0) {
@@ -7017,14 +7027,14 @@ __device__ inline void warp_flush_func_batch_inline(
                                 sr.name_hash = h; sr.name_off = o; sr.name_len = l;
                                 sr.type_id = UINT32_MAX; sr.kind = SYM_FUNC; sr.linkage = link;
                                 sr.section = SEC_TEXT; sr.is_defined = 1;
-                                sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
+                                sr.is_weak = weak_export_bits(qf);
                                 sr.val = (int64_t)didx;
                                 s = tu_add_sym(env, env.sym_hash, sr);
                             } else {
                                 if (env.syms[s].type_id == UINT32_MAX) deferred_arr[(uint32_t)env.syms[s].val].skip = 1;
                                 env.syms[s].type_id = UINT32_MAX; env.syms[s].linkage = link;
                                 env.syms[s].section = SEC_TEXT; env.syms[s].is_defined = 1;
-                                if (qf & SF_WEAK) env.syms[s].is_weak = 1;
+                                env.syms[s].is_weak |= weak_export_bits(qf);
                                 env.syms[s].val = (int64_t)didx;
                                 tu_hot_update_sym(env, h, l, s, SYM_FUNC, UINT32_MAX);
                             }
@@ -7060,7 +7070,7 @@ __device__ inline void warp_flush_func_batch_inline(
     // FAST PATH (99%+ of batches!): All n lanes have distinct symbol names!
     // 1. Existing prototypes: skip in O(1)!
     if (active && end_kind == 1 && sid >= 0) {
-        if (qflags & SF_WEAK) env.syms[sid].is_weak = 1;
+        env.syms[sid].is_weak |= weak_export_bits(qflags);
     }
     bool need_def  = active && ((end_kind == 1 && sid < 0) || (end_kind == 2 && body_e > end_tok));
     bool need_nsym = need_def && (sid < 0);
@@ -7138,7 +7148,7 @@ __device__ inline void warp_flush_func_batch_inline(
             dst.linkage    = link;
             dst.section    = (end_kind == 1) ? SEC_UNDEF : SEC_TEXT;
             dst.is_defined = (end_kind == 2) ? 1 : 0;
-            dst.is_weak    = (qflags & SF_WEAK) ? 1 : 0;
+            dst.is_weak    = weak_export_bits(qflags);
             dst.val        = (int64_t)didx;
         } else {
             // Earlier prototype upgraded to definition!
@@ -7147,7 +7157,7 @@ __device__ inline void warp_flush_func_batch_inline(
             dst.linkage    = ((qflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
             dst.section    = SEC_TEXT;
             dst.is_defined = 1;
-            if (qflags & SF_WEAK) dst.is_weak = 1;
+            dst.is_weak |= weak_export_bits(qflags);
             dst.val        = (int64_t)didx;
         }
         if (end_kind == 2) {
@@ -7518,6 +7528,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
 {
     static constexpr uint64_t H_WEAK     = decl_fnv1a_cstr("weak");
     static constexpr uint64_t H_PWEAK    = decl_fnv1a_cstr("__weak__");
+    static constexpr uint64_t H_EXPORT = decl_fnv1a_cstr("dllexport");
     static constexpr uint64_t H_ALIAS    = decl_fnv1a_cstr("alias");
     static constexpr uint64_t H_PALIAS   = decl_fnv1a_cstr("__alias__");
     static constexpr uint64_t H_MODE     = decl_fnv1a_cstr("mode");
@@ -7885,6 +7896,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
     static constexpr uint64_t H_PDTOR    = decl_fnv1a_cstr("__destructor__");
     static constexpr uint64_t H_WEAK     = decl_fnv1a_cstr("weak");
     static constexpr uint64_t H_PWEAK    = decl_fnv1a_cstr("__weak__");
+    static constexpr uint64_t H_EXPORT = decl_fnv1a_cstr("dllexport");
     static constexpr uint64_t H_SECTION  = decl_fnv1a_cstr("section");
     static constexpr uint64_t H_PSECTION = decl_fnv1a_cstr("__section__");
     static constexpr uint64_t H_ALIAS    = decl_fnv1a_cstr("alias");
@@ -8369,6 +8381,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
                     qflags |= SF_USED;
                 if (__ballot_sync(0xFFFFFFFFu, ah == H_WEAK || ah == H_PWEAK) != 0u)
                     qflags |= SF_WEAK;
+                if (__ballot_sync(0xFFFFFFFFu, ah == H_EXPORT) != 0u) qflags |= SF_EXPORT;
             }
 
             if (end_mask != 0u) {
@@ -8964,6 +8977,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
     static constexpr uint64_t H_PDTOR    = decl_fnv1a_cstr("__destructor__");
     static constexpr uint64_t H_WEAK     = decl_fnv1a_cstr("weak");
     static constexpr uint64_t H_PWEAK    = decl_fnv1a_cstr("__weak__");
+    static constexpr uint64_t H_EXPORT = decl_fnv1a_cstr("dllexport");
     static constexpr uint64_t H_SECTION  = decl_fnv1a_cstr("section");
     static constexpr uint64_t H_PSECTION = decl_fnv1a_cstr("__section__");
     static constexpr uint64_t H_ALIAS    = decl_fnv1a_cstr("alias");
@@ -9449,6 +9463,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                         qflags |= SF_USED;
                     if (__ballot_sync(0xFFFFFFFFu, ah == H_WEAK || ah == H_PWEAK) != 0u)
                         qflags |= SF_WEAK;
+                    if (__ballot_sync(0xFFFFFFFFu, ah == H_EXPORT) != 0u) qflags |= SF_EXPORT;
                 }
 
                 if (end_mask != 0u) {
@@ -10320,7 +10335,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
                                 sr.type_id = decl_tid; sr.kind = SYM_FUNC; sr.linkage = link;
                                 sr.section = fsec; sr.is_defined = 1;
-                                sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                                sr.is_weak = weak_export_bits(dflags);
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                                 sid = tu_add_sym(env, env.sym_hash, sr);
                             } else {
@@ -10332,7 +10347,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 env.syms[sid].linkage = link;
                                 env.syms[sid].section = fsec;
                                 env.syms[sid].is_defined = 1;
-                                if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                                env.syms[sid].is_weak |= weak_export_bits(dflags);
                                 if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                                 tu_hot_update_sym(env, nh, nl, sid, SYM_FUNC, decl_tid);
                             }
@@ -10369,13 +10384,13 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.type_id = decl_tid; sr.kind = SYM_FUNC;
                                 sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : ((dattr.alias_len > 0) ? LINK_GLOBAL : LINK_EXTERN);
                                 sr.section = SEC_UNDEF; sr.is_defined = (dattr.alias_len > 0) ? 1 : 0;
-                                sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                                sr.is_weak = weak_export_bits(dflags);
                                 sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
                                 sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                                 tu_add_sym(env, env.sym_hash, sr);
                             } else {
-                                if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                                env.syms[sid].is_weak |= weak_export_bits(dflags);
                                 if (dattr.alias_len > 0) {
                                     env.syms[sid].is_alias = 1;
                                     env.syms[sid].alias_off = dattr.alias_off;
@@ -10411,7 +10426,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
                                 sr.type_id = decl_tid; sr.kind = SYM_VAR;
                                 sr.linkage = link;
-                                sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                                sr.is_weak = weak_export_bits(dflags);
                                 sr.is_alias = is_alias ? 1 : 0;
                                 sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
@@ -10423,7 +10438,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     env.syms[sid].type_id = decl_tid;
                                     tu_hot_update_sym(env, nh, nl, sid, SYM_VAR, decl_tid);
                                 }
-                                if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                                env.syms[sid].is_weak |= weak_export_bits(dflags);
                                 if (is_reg) { env.syms[sid].section = SEC_REGVAR; env.syms[sid].linkage = LINK_LOCAL; env.syms[sid].is_defined = 0; }
                                 if (is_alias) {
                                     env.syms[sid].is_alias = 1;

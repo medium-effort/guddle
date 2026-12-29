@@ -6,7 +6,7 @@ Generates its inputs in a temporary folder; needs no headers and no linker.
 import os, struct, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-CC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "build", "gpucc.exe")
+CC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "build", "gpu2exe.exe")
 
 
 def coff_symbols(path):

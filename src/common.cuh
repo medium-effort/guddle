@@ -17,7 +17,11 @@
 
 // Stops the compile with an error and removes this run's (possibly empty or partial) output files.
 // A program must never be missing code without the user being told.
+// The host puts this byte in place of the # of an #error line, and of an #include whose file does not
+// exist. Lines in an inactive #if disappear in the preprocessor; any mark that is left is an error.
+static constexpr char LINE_MARK = '\x01';
 [[noreturn]] void compile_fatal(const std::string& msg);
+[[noreturn]] void compile_fatal_marked_line(const std::string& line); // starts with LINE_MARK
 [[noreturn]] void compile_fatal_tu(uint32_t tu_in_wave, const std::string& msg); // names the source file
 
 struct GpuDevInfo {
@@ -366,6 +370,8 @@ enum TokKind : uint8_t {
     TK_HASH,        // #
     TK_HASHHASH,    // ##
 
+    TK_BAD,         // a character C does not have, or a line marked by the host (LINE_MARK)
+
     TK_COUNT
 };
 
@@ -464,6 +470,9 @@ struct TokenStreamSoA {
     uint32_t  total_tokens;
     uint32_t  cap_tokens;
 };
+
+// Stops the compile at characters that C does not have, marked lines and unbalanced braces.
+void check_tokens(const TokenStreamSoA& ts, const TuDesc* d_tus, uint32_t num_tus, bool shared_headers);
 
 // ============================================================
 // Function Compilation Job (Phase 3 -> Phase 4/5)

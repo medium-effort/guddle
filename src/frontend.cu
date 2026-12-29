@@ -19,6 +19,7 @@ void gpu_run_frontend(
     if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
     run_gpu_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);
     prof.total_tokens = ts.total_tokens;
+    check_tokens(ts, d_tus, num_tus, false);
     if (tr) { fprintf(stderr, "[TRACE] Idx done (%.2fms)\n", prof.gpu_struct_idx_ms); fflush(stderr); }
 }
 
@@ -32,6 +33,7 @@ void gpu_run_frontend_pchs(
     run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, m_pp, true, nullptr);
     run_gpu_data_parallel_lexer(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok);
     run_gpu_structural_indexer(pch_ts, d_pch_tus, num_pchs, m_idx);
+    check_tokens(pch_ts, d_pch_tus, num_pchs, true);
     out_ms = m_pp + m_dfa + m_tok + m_idx;
 }
 

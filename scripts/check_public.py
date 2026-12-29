@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 MAX_BYTES = 400_000
+HEADERS, HEADERS_MAX_BYTES, HEADERS_EXT = "mingw/", 450_000, {".rh", ".inl", ""}  # MinGW-w64, see mingw/README.md
 TEXT_EXT = {".c", ".h", ".cu", ".cuh", ".hpp", ".cpp", ".asm", ".md", ".py", ".ps1", ".sh", ".txt", ".yml", ".yaml", ".json", ".expected", ".svg"}
 NAMES = {"LICENSE", "NOTICE", "Makefile", ".gitignore", ".gitattributes", "pre-commit", "pre-push"}
 BINARY_OK = {"docs/upstream/banner.png", "assets/banner.png"}
@@ -54,9 +55,11 @@ def check_blob(path, data, terms):
     if path in BINARY_OK:
         return found
     base = os.path.basename(path)
-    if base not in NAMES and os.path.splitext(base)[1].lower() not in TEXT_EXT:
+    headers = path.startswith(HEADERS)
+    ext = os.path.splitext(base)[1].lower()
+    if base not in NAMES and ext not in TEXT_EXT and not (headers and ext in HEADERS_EXT):
         found.append(f"{path}: file type is not on the allowed list")
-    if len(data) > MAX_BYTES and not path.startswith("src/"):
+    if len(data) > (HEADERS_MAX_BYTES if headers else MAX_BYTES) and not path.startswith("src/"):
         found.append(f"{path}: {len(data):,} bytes is over the size limit")
     if b"\0" in data:
         found.append(f"{path}: binary content")

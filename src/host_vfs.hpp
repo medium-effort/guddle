@@ -146,6 +146,7 @@ struct VfsIncReq {
     bool is_next;
     bool pre_def;
     std::string rel;
+    size_t hash_pos; // position of the '#'
 };
 
 // ============================================================
@@ -539,6 +540,8 @@ struct HostVfsBuilder {
                 } else if (p + 5 <= le && memcmp(p, "endif", 5) == 0 &&
                            (p + 5 == le || p[5] == ' ' || p[5] == '\t' || p[5] == '\r' || p[5] == '/')) {
                     if (if_depth > 0) if_depth--;
+                } else if (p + 5 <= le && memcmp(p, "error", 5) == 0 && (p + 5 == le || p[5] == ' ' || p[5] == '\t' || p[5] == '\r' || p[5] == '"')) {
+                    base[hp - base] = LINE_MARK;
                 }
                 return;
             }
@@ -551,7 +554,7 @@ struct HostVfsBuilder {
             const char* ns = p;
             const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
             if (!ne || ne == ns) return;
-            reqs.push_back({open_ch == '"', is_next, (!seen_def && if_depth == 0), std::string(ns, (size_t)(ne - ns))});
+            reqs.push_back({open_ch == '"', is_next, (!seen_def && if_depth == 0), std::string(ns, (size_t)(ne - ns)), (size_t)(hp - base)});
         };
 
         size_t i = 0;
@@ -832,6 +835,7 @@ struct HostVfsBuilder {
         buf.data()[rd] = '\n';
         buf.data()[rd + 1] = '\0';
 
+        if (rd >= 3 && memcmp(buf.data(), "\xEF\xBB\xBF", 3) == 0) memset(buf.data(), ' ', 3); // UTF-8 byte order mark
         std::vector<VfsIncReq> incs;
         scan_cr_and_includes_avx2(buf.data(), rd, incs);
 
@@ -931,6 +935,19 @@ struct HostVfsBuilder {
         path_to_id[rf.np] = id;
         bfs.push(id);
         return id;
+    }
+
+    // "file:line: " of a marked line, or "" if it is not found (its words may have been expanded).
+    std::string find_marked_line(const std::string& line) const {
+        for (size_t f = 0; f < payloads.size(); f++) {
+            const char* b = payloads[f].ptr;
+            const char* e = b ? b + payloads[f].len : nullptr;
+            for (const char* q = b; q && (q = (const char*)memchr(q, LINE_MARK, (size_t)(e - q))) != nullptr; q++) {
+                if ((size_t)(e - q) < line.size() || memcmp(q, line.data(), line.size()) != 0) continue;
+                return std::string(paths_buf.c_str() + files[f].path_off) + ":" + std::to_string(1 + std::count(b, q, '\n')) + ": ";
+            }
+        }
+        return {};
     }
 
     const std::vector<VfsIncReq>& get_file_incs(int32_t fid) const {
@@ -1150,6 +1167,8 @@ struct HostVfsBuilder {
                 if (target >= 0) {
                     resolved_all.push_back(target);
                     if (rq_vec[r].pre_def) resolved_pre.push_back(target);
+                } else if (!payloads[fid].incs_ptr) {
+                    payloads[fid].owned_bytes.data()[rq_vec[r].hash_pos] = LINE_MARK;
                 }
             }
             file_direct_incs[fid] = std::move(resolved_all);
@@ -1804,6 +1823,21 @@ struct HostVfsBuilder {
             pd += "#define __GNUC__ 4\n"
                   "#define __GNUC_MINOR__ 6\n"
                   "#define __GNUC_PATCHLEVEL__ 0\n";
+            // GCC's atomic builtins. MinGW's windows.h implements the Interlocked functions with them.
+            pd += R"(#define __sync_synchronize() __asm__ __volatile__("mfence" : : : "memory")
+#define __sync_lock_test_and_set(p, v) __extension__({ __typeof__(*(p)) __sv = (v); __asm__ __volatile__("xchg %0, %1" : "+r"(__sv), "+m"(*(p)) : : "memory"); __sv; })
+#define __sync_lock_release(p) ((void)__sync_lock_test_and_set(p, 0))
+#define __sync_val_compare_and_swap(p, o, n) __extension__({ __typeof__(*(p)) __so = (o); __asm__ __volatile__("lock; cmpxchg %2, %1" : "+a"(__so), "+m"(*(p)) : "r"((__typeof__(*(p)))(n)) : "memory", "cc"); __so; })
+#define __sync_bool_compare_and_swap(p, o, n) __extension__({ __typeof__(*(p)) __sb = (o); __sync_val_compare_and_swap(p, __sb, n) == __sb; })
+#define __sync_fetch_and_add(p, v) __extension__({ __typeof__(*(p)) __sv = (v); __asm__ __volatile__("lock; xadd %0, %1" : "+r"(__sv), "+m"(*(p)) : : "memory", "cc"); __sv; })
+#define __sync_fetch_and_sub(p, v) __sync_fetch_and_add(p, -(v))
+#define __sync_add_and_fetch(p, v) __extension__({ __typeof__(*(p)) __sd = (v); (__typeof__(*(p)))(__sync_fetch_and_add(p, __sd) + __sd); })
+#define __sync_sub_and_fetch(p, v) __sync_add_and_fetch(p, -(v))
+#define __gpu2exe_sync_op(p, v, op) __extension__({ __typeof__(*(p)) __sd = (v), __sc, __sn = *(p); do { __sc = __sn; __sn = __sync_val_compare_and_swap(p, __sc, __sc op __sd); } while (__sn != __sc); __sc; })
+#define __sync_fetch_and_or(p, v) __gpu2exe_sync_op(p, v, |)
+#define __sync_fetch_and_and(p, v) __gpu2exe_sync_op(p, v, &)
+#define __sync_fetch_and_xor(p, v) __gpu2exe_sync_op(p, v, ^)
+)";
         }
         if (is_kernel) {
             pd += "#define __GNUC__ 13\n"
@@ -1839,7 +1873,7 @@ struct HostVfsBuilder {
         std::vector<int32_t> tu_file_ids = load_files_parallel(tu_batch, true, bfs);
         for (size_t i = 0; i < tu_file_ids.size(); i++) {
             if (tu_file_ids[i] < 0) {
-                fprintf(stderr, "gpucc: cannot open input file: %s\n", tu_paths[i].c_str());
+                fprintf(stderr, "gpu2exe: error: cannot open input file: %s\n", tu_paths[i].c_str());
                 return {};
             }
         }

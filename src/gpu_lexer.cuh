@@ -751,7 +751,8 @@ __device__ __forceinline__ uint32_t tokenize_range(
                             else kind = TK_HASH;
                             break;
                         default:
-                            continue; // ignore stray byte
+                            kind = TK_BAD;
+                            break;
                     }
                     break;
                 }

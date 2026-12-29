@@ -1,5 +1,7 @@
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
+#include "host_link.hpp"
+#include <future>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +32,16 @@ static std::string self_exe_path() {
     exe[n] = '\0';
     return exe;
 #endif
+}
+
+// Windows and C library headers that come with gpu2exe (see mingw/README.md); searched last.
+static std::string bundled_headers(const std::string& builtin_inc) {
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::path(builtin_inc).parent_path() / "mingw" / "include";
+    if (!std::filesystem::is_directory(p, ec)) return {};
+    std::string s = p.string();
+    plat_fwd_slashes(s);
+    return s;
 }
 
 static std::string resolve_builtin_inc() {
@@ -119,30 +131,31 @@ static inline void make_obj_names(
     }
 }
 
+#define GPU2EXE_VERSION "0.1.0"
+
 static void print_usage(FILE* fp) {
     fprintf(fp,
-        "Usage: gpucc [options] file1.c [file2.c ...] [@filelist.txt]\n"
+        "gpu2exe " GPU2EXE_VERSION ": compiles C on an NVIDIA GPU to native Windows x64 programs\n"
         "\n"
-        "Common options:\n"
-        "  -o <file>              Output executable (or object file with -c)\n"
-        "  -c                     Compile to .o object file(s) without linking\n"
-        "  --outdir <dir>         Write compiled .o files into <dir>\n"
-        "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
-        "  -I<dir>, -isystem <d>  Add header search path\n"
-        "  -idirafter <dir>       Add header search path after the builtin/system dirs\n"
-        "  -D<name[=val]>         Define preprocessor macro\n"
-        "  -include <header>      Force-include header before compilation\n"
-        "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
-        "  --profile              Print per-stage GPU pipeline timings\n"
-        "  -h, --help             Show this help message\n"
+        "Usage: gpu2exe [options] file.c [more.c ...] [file.obj ...] [file.lib ...] [@filelist.txt]\n"
         "\n"
-        "Advanced & daemon options:\n"
-        "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
-        "  --batch-size <N>       Max translation units per GPU wave (default: 96)\n"
-        "  --daemon               Run persistent GPU compiler daemon\n"
-        "  --client               Compile via resident daemon (or set GPUCC_DAEMON=1)\n"
-        "  --daemon-stop          Stop running daemon\n"
-        "  --daemon-sock <path>   Custom Unix socket path for daemon\n"
+        "  -o <file>              Output file (default: the first source file's name with .exe)\n"
+        "  -c                     Only compile to object files, do not link\n"
+        "  --outdir <dir>         Only compile, and write the object files into <dir>\n"
+        "  -I<dir>, -isystem <d>  Add a header folder\n"
+        "  -idirafter <dir>       Add a header folder that is searched last\n"
+        "  -D<name[=value]>       Define a macro\n"
+        "  -include <header>      Include a header before the source file\n"
+        "  -std=c11               Use C11 (default: C99 with GNU extensions)\n"
+        "  -nostdinc              Do not use the headers that come with gpu2exe\n"
+        "  -l<lib>, -L<dir>       Link a library; add a library folder\n"
+        "  -mwindows              Make a program without a console window\n"
+        "  -shared                Make a DLL\n"
+        "  -Wl,/<option>          Pass an option to Microsoft's linker\n"
+        "  --profile              Show how long each step takes\n"
+        "  --version, -h, --help\n"
+        "\n"
+        "Optimization and warning options such as -O2 and -Wall are accepted and ignored.\n"
     );
 }
 
@@ -157,6 +170,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
+        if (a == "--version") { printf("gpu2exe " GPU2EXE_VERSION "\n"); exit(0); }
+        if (a == "-E" || a == "-S" || a == "-M" || a == "-MM" || a == "-m32") {
+            fprintf(stderr, "gpu2exe: error: option %s is not supported\n", a.c_str());
+            exit(1);
+        }
         if (a == "-c") { opt.compile_only = true; }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
@@ -184,7 +202,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
         else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
-                 a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic") {
+                 a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic" ||
+                 a == "-mwindows" || a == "-mconsole") {
             opt.link_flags.push_back(a);
         }
         else if ((a == "-MF" || a == "-MT" || a == "-MQ" || a == "-x") && i + 1 < argc) { i++; }
@@ -197,7 +216,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             }
         } else if (a[0] == '-') {
             // Accept standard GCC/Clang flags cleanly
-        } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so")) {
+        } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".obj") || has_suffix(a, ".lib") || has_suffix(a, ".res")) {
             opt.link_inputs.push_back(a);
         } else {
             opt.inputs.push_back(a);
@@ -211,7 +230,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     plat_fwd_slashes(opt.out_dir);
     plat_fwd_slashes(opt.emit_archive);
 #endif
-    return !opt.inputs.empty();
+    return !opt.inputs.empty() || (!opt.link_inputs.empty() && !opt.compile_only);
 }
 
 // ============================================================
@@ -351,7 +370,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
                      ? ::openat(j.sink.dir_fd, j.sink.rel_names[i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
                      : ::open(j.sink.paths[i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         }
-        if (fd < 0) { fprintf(stderr, "gpucc: failed to write %s\n", j.sink.paths[i].c_str()); return false; }
+        if (fd < 0) { fprintf(stderr, "gpu2exe: error: cannot write %s\n", j.sink.paths[i].c_str()); return false; }
         const uint8_t* p = j.base_ptr + j.tu_off[i];
         size_t sz = j.tu_size[i], done = 0;
 #if GPU2EXE_WIN64
@@ -415,12 +434,23 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
 static std::function<void()> g_remove_outputs;             // set while a compile is running
 static std::function<std::string(uint32_t)> g_tu_name;     // source file of a TU in the current wave
 
+static std::function<std::string(const std::string&)> g_find_marked_line; // "file:line: " of a marked line
+static std::string g_tmp_dir;                              // object files on their way to the linker
+
 void compile_fatal(const std::string& msg) {
     fprintf(stderr, "gpu2exe: error: %s\n", msg.c_str());
     if (g_remove_outputs) g_remove_outputs();
+    if (!g_tmp_dir.empty()) { std::error_code ec; std::filesystem::remove_all(g_tmp_dir, ec); }
     fflush(stdout);
     fflush(stderr);
     _exit(1);
+}
+
+void compile_fatal_marked_line(const std::string& line) {
+    const std::string where = g_find_marked_line ? g_find_marked_line(line) : std::string();
+    const size_t word = line.find_first_not_of(" \t", 1);
+    const bool inc = word != std::string::npos && line.compare(word, 7, "include") == 0;
+    compile_fatal(where + (inc ? "file not found: #" : "#") + line.substr(1));
 }
 
 void compile_fatal_tu(uint32_t tu_in_wave, const std::string& msg) {
@@ -528,6 +558,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
     } else {
         if (daemon) daemon->vfs_snap.invalidate();
+        g_find_marked_line = [&vfs_b](const std::string& l) { return vfs_b.find_marked_line(l); };
         all_tu_fids = vfs_b.build_host(
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
@@ -1350,82 +1381,58 @@ static int run_daemon_server(const std::string& sock_path) {
 
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     bool auto_link = !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
-                     !has_suffix(opt.out_file, ".o");
-    if (!auto_link) {
-        return run_compile(opt, daemon);
-    }
+                     !has_suffix(opt.out_file, ".o") && !has_suffix(opt.out_file, ".obj");
+    if (!auto_link) return run_compile(opt, daemon);
+
+    // Takes about 60 ms, so do it while the GPU compiles.
+    std::future<host_link::Toolchain> toolchain = std::async(std::launch::async, host_link::find_toolchain);
 
     static std::atomic<uint64_t> link_seq{0};
-    std::string tmp_dir = plat_temp_dir() + "/gpucc_link_" + std::to_string(::getpid()) + "_" +
-                          std::to_string(link_seq.fetch_add(1, std::memory_order_relaxed));
+    const std::string tmp_dir = plat_temp_dir() + "/gpu2exe_" + std::to_string(::getpid()) + "_" +
+                                std::to_string(link_seq.fetch_add(1, std::memory_order_relaxed));
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+    g_tmp_dir = tmp_dir;
     CliOpts comp_opt = opt;
     comp_opt.compile_only = true;
     comp_opt.out_file.clear();
     comp_opt.out_dir = tmp_dir;
 
-    // Prevent run_compile from calling _exit(0) before we invoke the linker
-    bool had_clean_exit = (getenv("GPUCC_CLEAN_EXIT") != nullptr);
+    // Prevent run_compile from calling _exit(0) before the linker has run
+    const bool had_clean_exit = (getenv("GPUCC_CLEAN_EXIT") != nullptr);
     if (!daemon && !had_clean_exit) setenv("GPUCC_CLEAN_EXIT", "1", 1);
-    int rc = run_compile(comp_opt, daemon);
+    int rc = opt.inputs.empty() ? 0 : run_compile(comp_opt, daemon);
     if (!daemon && !had_clean_exit) unsetenv("GPUCC_CLEAN_EXIT");
 
     if (rc == 0) {
+        host_link::Options lo;
         std::unordered_map<std::string, int> stem_counts;
-        for (const auto& p : comp_opt.inputs) stem_counts[fast_stem(p)]++;
-        std::vector<std::string> objs;
-        objs.reserve(comp_opt.inputs.size());
-        for (uint32_t i = 0; i < (uint32_t)comp_opt.inputs.size(); i++) {
+        for (const auto& p : opt.inputs) stem_counts[fast_stem(p)]++;
+        for (uint32_t i = 0; i < (uint32_t)opt.inputs.size(); i++) {
             std::string full, rel;
-            make_obj_names(comp_opt.inputs[i], tmp_dir, i, stem_counts[fast_stem(comp_opt.inputs[i])] > 1, full, rel);
-            objs.push_back(std::move(full));
+            make_obj_names(opt.inputs[i], tmp_dir, i, stem_counts[fast_stem(opt.inputs[i])] > 1, full, rel);
+            lo.inputs.push_back(std::move(full));
         }
+        lo.inputs.insert(lo.inputs.end(), opt.link_inputs.begin(), opt.link_inputs.end());
+        lo.flags = opt.link_flags;
+        const bool dll = std::find(opt.link_flags.begin(), opt.link_flags.end(), "-shared") != opt.link_flags.end();
+        lo.output = !opt.out_file.empty() ? opt.out_file : fast_stem(opt.inputs.empty() ? opt.link_inputs[0] : opt.inputs[0]);
+        if (opt.out_file.empty() || !std::filesystem::path(lo.output).has_extension()) lo.output += dll ? ".dll" : ".exe";
+        lo.runtime_lib = (std::filesystem::path(self_exe_path()).parent_path() / "gpu2exe_rt.lib").string();
+        if (!std::filesystem::exists(lo.runtime_lib, ec)) lo.runtime_lib.clear();
+        lo.response_file = tmp_dir + "/link.rsp";
 
-        std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
-        // Linker driver: `cc` by default; GPUCC_CC overrides it with a command plus leading
-        // arguments, e.g. GPUCC_CC="zig cc -target x86_64-linux-musl" (needed on Windows,
-        // where there is no Linux `cc`). Double quotes group a path that contains spaces.
-        std::vector<std::string> args = plat_split_cmdline(getenv("GPUCC_CC"));
-        if (args.empty()) args.push_back("cc");
-        for (const auto& o : objs) args.push_back(o);
-        for (const auto& li : opt.link_inputs) args.push_back(li);
-        args.push_back("-o");
-        args.push_back(exe_out);
-        for (const auto& lf : opt.link_flags) args.push_back(lf);
-
-#if defined(_WIN32)
-        int sr = plat_spawn_wait(args);
-        if (sr == -1) {
-            fprintf(stderr, "gpucc: failed to invoke linker (%s): %s\n", args[0].c_str(), strerror(errno));
-            fprintf(stderr, "gpucc: set GPUCC_CC to an ELF linker driver, e.g. GPUCC_CC=\"zig cc -target x86_64-linux-musl\", or use -c\n");
-            rc = 1;
-        } else {
-            rc = sr;
+        const auto t0 = std::chrono::steady_clock::now();
+        rc = host_link::link(toolchain.get(), lo);
+        if (opt.profile) {
+            const std::chrono::duration<double, std::milli> ms = std::chrono::steady_clock::now() - t0;
+            printf("Linking (link.exe): %.1f ms\n", ms.count());
+            fflush(stdout);
         }
-#else
-        std::vector<char*> argv_c;
-        argv_c.reserve(args.size() + 1);
-        for (auto& s : args) argv_c.push_back(&s[0]);
-        argv_c.push_back(nullptr);
-
-        pid_t pid = ::fork();
-        if (pid == 0) {
-            ::execvp(argv_c[0], argv_c.data());
-            fprintf(stderr, "gpucc: failed to invoke linker (%s): %s\n", argv_c[0], strerror(errno));
-            _exit(127);
-        } else if (pid > 0) {
-            int status = 0;
-            ::waitpid(pid, &status, 0);
-            rc = (WIFEXITED(status)) ? WEXITSTATUS(status) : 1;
-        } else {
-            perror("gpucc: fork failed");
-            rc = 1;
-        }
-#endif
     }
 
-    std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
-    if (!daemon && !had_clean_exit) _exit(rc);
+    if (!daemon && !had_clean_exit) { fflush(stdout); fflush(stderr); _exit(rc); }
     return rc;
 }
 
@@ -1436,7 +1443,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--daemon" || a == "--client" || a == "--daemon-stop") {
-            fprintf(stderr, "gpucc: %s is not supported on Windows yet (daemon mode uses Unix sockets)\n", a.c_str());
+            fprintf(stderr, "gpu2exe: error: option %s is not supported\n", a.c_str());
             return 1;
         }
     }
@@ -1469,5 +1476,9 @@ int main(int argc, char** argv) {
         return opt.show_help ? 0 : 1;
     }
 
+    if (!opt.nostdinc) {
+        const std::string h = bundled_headers(resolve_builtin_inc());
+        if (!h.empty()) opt.after_inc_dirs.push_back(h);
+    }
     return run_compile_and_link(opt, nullptr);
 }

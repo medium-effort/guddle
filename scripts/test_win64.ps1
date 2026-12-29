@@ -2,13 +2,13 @@
 .SYNOPSIS
   Checks gpu2exe's calling convention against MSVC: builds tests\win64\abi_*.c with both
   compilers, links all four combinations and runs them natively. Then runs lang.c, which
-  checks language features (needs -Headers).
+  checks language features (uses the headers in mingw\include unless -Headers names another folder).
 .PARAMETER MsvcOnly
   Only run the MSVC/MSVC combination (checks the tests themselves).
 .PARAMETER Headers
   Folder with the MinGW-w64 C headers, e.g. lib\libc\include\any-windows-any of a Zig installation.
 #>
-param([switch]$MsvcOnly, [string]$Headers = "")
+param([switch]$MsvcOnly, [string]$Headers = (Join-Path (Split-Path -Parent $PSScriptRoot) "mingw\include"))
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root "tests\win64"
@@ -27,7 +27,7 @@ foreach ($u in $units) {
     $log = & cl.exe /nologo /c /O2 /W1 "/Fo$out\$u.msvc.obj" "$src\$u.c"
     if ($LASTEXITCODE -ne 0) { $log | Select-Object -First 10; throw "cl.exe failed on $u" }
     if (-not $MsvcOnly) {
-        & (Join-Path $root "build\gpucc.exe") -c "$src\$u.c" -o "$out\$u.gpu.obj"
+        & (Join-Path $root "build\gpu2exe.exe") -c "$src\$u.c" -o "$out\$u.gpu.obj"
         if ($LASTEXITCODE -ne 0) { throw "gpu2exe failed on $u" }
     }
 }
@@ -44,7 +44,7 @@ foreach ($a in $kinds) { foreach ($b in $kinds) {
 if ($failed) { Write-Host "$failed combination(s) failed"; exit 1 }
 Write-Host "calling convention: all combinations passed"
 if ($Headers -and -not $MsvcOnly) {
-    & (Join-Path $root "build\gpucc.exe") -c -idirafter $Headers "$src\lang.c" -o "$out\lang.obj"
+    & (Join-Path $root "build\gpu2exe.exe") -c -idirafter $Headers "$src\lang.c" -o "$out\lang.obj"
     if ($LASTEXITCODE -ne 0) { throw "gpu2exe failed on lang.c" }
     $log = & link.exe /nologo /subsystem:console "/out:$out\lang.exe" "$out\lang.obj" libcmt.lib legacy_stdio_definitions.lib oldnames.lib 2>&1
     if ($LASTEXITCODE -ne 0) { $log | Select-Object -First 8; throw "Linking lang.c failed" }

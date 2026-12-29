@@ -871,7 +871,8 @@ static __global__ void k_elf_emit_tus(
                 uint8_t is_def  = __ldg(&s.is_defined);
                 uint8_t is_weak = __ldg(&s.is_weak);
                 uint8_t sec     = __ldg(&s.section);
-                uint8_t bind = is_local ? 0u : (is_weak ? 2u : 1u);
+                uint8_t bind = is_local ? 0u : ((is_weak & 1u) ? 2u : 1u);
+                uint8_t other = (is_def && (is_weak & 2u)) ? 0x80u : 0u; // exported from the DLL (see host_coff.cpp)
                 uint8_t stt  = is_def ? ((kind == SYM_FUNC) ? 2u : 1u) : 0u;
                 uint16_t shndx = ELF_SHN_UNDEF;
                 if (is_def) {
@@ -882,7 +883,7 @@ static __global__ void k_elf_emit_tus(
                 uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
                                   ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
 
-                elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), 0u, shndx, st_val, st_sz);
+                elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), other, shndx, st_val, st_sz);
             }
         }
         loc_cur += (packed_tot >> 16);

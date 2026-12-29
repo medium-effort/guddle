@@ -103,6 +103,7 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
     std::vector<uint32_t> sym_no(nelf, 0);
     struct Func { int sec; uint32_t start, end; };
     std::vector<Func> funcs;
+    std::string directives; // read by the linker
     for (uint32_t k = 0; k < nelf; k++) {
         const uint8_t* s = d + sh[symtab].off + (uint64_t)k * 24;
         const uint8_t type = s[4] & 15, bind = s[4] >> 4;
@@ -130,6 +131,7 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         if (!no) { sym_no[k] = add_sym(nm, 0, -1, 0, 3); continue; }
         sym_no[k] = add_sym(nm, (uint32_t)value, (int16_t)no, type == 2 ? 0x20 : 0, bind ? 2 : 3);
         if (type == 2) funcs.push_back({no, (uint32_t)value, 0});
+        if (s[5] & 0x80) directives += " /EXPORT:" + nm + (type == 2 ? "" : ",DATA"); // __declspec(dllexport)
     }
 
     for (uint32_t i = 1; i < shnum; i++) {
@@ -209,6 +211,12 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         for (size_t i = 2; i < pdata.relocs.size(); i += 3) pdata.relocs[i].sym = xsym;
         pdata.name = ".pdata"; pdata.flags = 0x40300040u;
         secs.push_back(std::move(pdata));
+    }
+    if (!directives.empty()) {
+        Section x;
+        x.name = ".drectve"; x.flags = 0x00100A00u;
+        x.data.assign(directives.begin(), directives.end());
+        secs.push_back(std::move(x));
     }
     if (secs.size() > 0x7FFF) return fail("too many sections");
 
