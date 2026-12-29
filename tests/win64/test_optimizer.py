@@ -36,6 +36,14 @@ static struct S mks(int a, double e) { struct S s = {0}; s.a = a; s.e = e; s.in.
 static long long sump(struct P p, struct Q q, struct S *s) { return (long long)p.x - p.y + q.v[1] + q.v[4] + s->a; }
 static double avg(double a, float b, double c, double d, double e, int f) { return a * 0.5 + b - c * d + e / (f | 1); }
 static int seven(int a, int b, int c, int d, int e, int f, long long g) { return (int)((unsigned)a + 3u * (unsigned)b - (unsigned)c + ((unsigned)d ^ (unsigned)e) + (unsigned)f * (unsigned)g); }
+static int clampi(int a, int lo, int hi) { if (a < lo) return lo; if (a > hi) return hi; return a; }
+static unsigned bits(unsigned a) { unsigned n = 0; while (a) { a &= a - 1; n++; } return n; }
+static short narrow(long long a) { a = a * 3 + 1; return (short)a; }
+static struct S *at(int i) { return &gs[i & 3]; }
+static double pickd(double a, double b, int k) { return k & 1 ? a : b; }
+static int kind(int a) { switch (a & 7) { case 0: return 3; case 1: case 2: return a; case 5: return gi; default: return -a; } }
+static int both(int a, int b) { return clampi(a, -9, 9) + kind(b); }
+static int counter(int a) { static int n; n += a & 3; return n; }
 static void bump(int *p, long long *q) { *p = (int)((unsigned)*p + 7u); *q ^= *p; }
 """
 
@@ -97,6 +105,9 @@ class Func:
             lambda: f"seven((int)({e()}), (int)({e()}), (int)({e()}), (int)({e()}), (int)({e()}), (int)({e()}), (long long)({e()}))",
             lambda: f"mkp((int)({e()}), (int)({e()})).{self.pick('x', 'y')}",
             self.rotation, self.rotation,
+            lambda: f"clampi((int)({e()}), {r.randint(-50, 0)}, {r.randint(1, 50)})", lambda: f"bits((unsigned)({e()}))",
+            lambda: f"narrow((long long)({e()}))", lambda: f"at((int)({e()}))->{self.pick('a', 'b', 'c', 'd')}",
+            lambda: f"kind((int)({e()}))", lambda: f"both((int)({e()}), (int)({e()}))",
             lambda: f"((unsigned)({e()}) * {self.pick('1u', '2u', '4u', '12u', '64u', '0x80000000u', '2654435761u')})",
             lambda: f"((int)((unsigned)({e()}) * {self.pick('1u', '3u', '8u', '24u')} + {self.pick('0u', '1u')}))" if depth < 2 else self.rotation(),
         ])()
@@ -151,6 +162,7 @@ class Func:
             lambda: f"({e()} {self.pick('+', '-', '*')} {e()})", lambda: f"({e()} {self.pick('+', '-', '*')} {e()})",
             lambda: f"({e()} / ({e()} * 0.0 + 4.0))", lambda: f"(double)(int)({self.integer(depth - 1)})",
             lambda: f"(double)(({self.integer(depth - 1)}) & 0xffff)", lambda: f"(-({e()}))", lambda: f"({self.cond(depth - 1)} ? {e()} : {e()})",
+            lambda: f"pickd({e()}, {e()}, (int)({self.integer(depth - 1)}))",
             lambda: f"avg({e()}, 0.5f, {e()}, {e()}, {e()}, (int)({self.integer(depth - 1)}))", lambda: f"(double)(float)(({self.integer(0)}) & 1023)",
         ])()
 
@@ -170,6 +182,7 @@ class Func:
                 lambda: f"u{r.randint(0, 1)}{self.pick('++', '--')};", lambda: f"u0 {self.pick('+', '-', '*')}= {self.integer(2)};",
                 lambda: f"ga[{self.index(16, 1)}] {self.pick('+', '-', '*')}= (unsigned)({self.integer(2)});",
                 lambda: f"u0 = {self.rotation()} + {self.rotation()} + ({self.integer(1)});",
+                lambda: f"u1 = (unsigned)counter((int)({self.integer(1)}));", lambda: f"at({self.place(0)})->d = narrow({self.place(0)});",
                 lambda: f"u1 {self.pick('+', '^')}= {self.rotation()} ^ {self.rotation()} ^ {self.rotation()};",
                 lambda: f"la[{r.randint(0, 7)}] = (int)({self.rotation()} + (unsigned)({self.integer(2)}));",
             ])()

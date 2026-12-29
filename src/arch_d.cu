@@ -6303,6 +6303,9 @@ void gpu_run_backend_arch_d(
         }
         if (tr) CUDA_CHECK(cudaEventRecord(pe_st));
 
+        // Small functions take the place of their calls; what nobody calls any more is then removed below.
+        inline_calls(d_jobs, d_envs, total_funcs, enable_icf ? d_icf_has_dup : nullptr, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, warp_blocks);
+
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
         k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus);
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
