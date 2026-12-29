@@ -15,7 +15,7 @@ static constexpr uint32_t LEX_PAD_W     = (LEX_CHUNK / 4) + 1; // 9 words/chunk 
 static constexpr uint32_t LEX_PAD_B     = LEX_PAD_W * 4;       // 36 bytes/chunk
 
 // Zero-constant-cache pure register ALU char classifiers (eliminates 32-way constant-cache serialization!)
-__device__ __forceinline__ bool lex_is_space(unsigned char c)  { return (c == ' ') | ((uint32_t)(c - 9u) <= 4u); }
+__device__ __forceinline__ bool lex_is_space(unsigned char c)  { return (c == ' ') | ((uint32_t)(c - 9u) <= 4u) | (c == (unsigned char)NO_EXPAND_MARK); }
 __device__ __forceinline__ bool lex_is_id_s(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | (c == '_') | (c == '$'); }
 __device__ __forceinline__ bool lex_is_id_c(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | ((uint32_t)(c - '0') <= 9u) | (c == '_') | (c == '$'); }
 __device__ __forceinline__ bool lex_is_digit(unsigned char c)  { return (uint32_t)(c - '0') <= 9u; }

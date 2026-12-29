@@ -497,6 +497,58 @@ struct HostVfsBuilder {
         return r;
     }
 
+    // Turns Windows line endings into '\n', so that a backslash is the last character of a continued line.
+    static size_t drop_carriage_returns(char* buf, size_t len) {
+        char* const end = buf + len;
+        char* cr = (char*)memchr(buf, '\r', len);
+        if (!cr) return len;
+        char* out = cr;
+        while (cr < end) {
+            char* from = cr + 1; // the '\r' is dropped before '\n' and a space elsewhere
+            if (from < end && *from != '\n') *out++ = ' ';
+            char* next = (char*)memchr(from, '\r', (size_t)(end - from));
+            if (!next) next = end;
+            memmove(out, from, (size_t)(next - from));
+            out += next - from;
+            cr = next;
+        }
+        return (size_t)(out - buf);
+    }
+
+    // `// comment \` continues on the next line. That line is overwritten with spaces, so that nothing after this
+    // has to know about it and the line numbers stay the same.
+    static void blank_continued_comments(char* buf, size_t len) {
+        const char* const end = buf + len;
+        bool found = false;
+        for (const char* p = buf; !found && (p = (const char*)memchr(p, '\\', (size_t)(end - p))) != nullptr; p++) {
+            if (p + 1 >= end || p[1] != '\n') continue;
+            for (const char* q = p; q > buf + 1 && q[-1] != '\n'; q--) if (q[-1] == '/' && q[-2] == '/') { found = true; break; }
+        }
+        if (!found) return; // nearly always
+        for (char* p = buf; p < end;) {
+            char c = *p;
+            char nx = p + 1 < end ? p[1] : 0;
+            if (c == '/' && nx == '*') {
+                p += 2;
+                while (p < end && !(*p == '*' && p + 1 < end && p[1] == '/')) p++;
+                p += 2;
+            } else if (c == '/' && nx == '/') {
+                bool continued = false; // from here on in a line after the first one
+                for (; p < end && *p != '\n'; p++) {
+                    bool more = *p == '\\' && p + 1 < end && p[1] == '\n';
+                    if (continued || more) *p = ' ';
+                    if (more) { p++; continued = true; }
+                }
+            } else if (c == '"' || c == '\'') {
+                p++;
+                while (p < end && *p != c && *p != '\n') p += (*p == '\\' && p + 1 < end) ? 2 : 1;
+                if (p < end && *p == c) p++;
+            } else {
+                p++;
+            }
+        }
+    }
+
     // ============================================================
     // Fast Single-Pass AVX2 Scanner: '\r' -> ' ' AND extract #include/#define
     // ============================================================
@@ -849,6 +901,8 @@ struct HostVfsBuilder {
             rd += (size_t)n;
         }
         ::close(fd);
+        rd = drop_carriage_returns(buf.data(), rd);
+        blank_continued_comments(buf.data(), rd);
         buf.sz = rd + 2;
         buf.data()[rd] = '\n';
         buf.data()[rd + 1] = '\0';

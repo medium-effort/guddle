@@ -17,6 +17,35 @@ GPU2EXE = ROOT / "build" / "gpu2exe.exe"
 ENV = {k: v for k, v in os.environ.items() if k.upper() not in
        ("INCLUDE", "LIB", "LIBPATH", "VCTOOLSINSTALLDIR", "GPUCC_INCLUDE_DIR")}
 
+LINE_ENDINGS = r"""#include <stdio.h>
+#include <string.h>
+#define TWO(a, b) \
+    do { \
+        a = b; \
+    } while (0)
+#define STR "a\
+b"
+#if defined(TWO) && \
+    defined(STR)
+int ok = 1;
+#else
+int ok = 0;
+#endif
+const char *multi = "one \
+two";
+#define S(x) #x
+int main(void) {
+    int v = 6;
+    if (!v)
+        TWO(v, 5);
+    // a comment that continues \
+    v = 7;
+    printf("%d %d %s|%s|%d|%d|%s\n", ok, v, STR, multi, (int)strlen(multi), __LINE__, S(a \
+ b));
+    return 0;
+}
+"""
+
 # name, source, text that the error message must contain
 MISTAKES = [
     ("missing_header", '#include "typo.h"\nint main(void) { return 0; }', 'missing_header.c:1: file not found: #include "typo.h"'),
@@ -200,6 +229,7 @@ def main():
              "threads 400000 1200000 400000 exit 42\ncas 400000 7\nwsa 0\nwindow 1 quit 55\nwide-5 1\n"),
             (builds, d, "all bundled headers", [str(TESTS / "headers.c"), "-o", "headers.exe"], "headers.exe", [],
              "9223372036854775807 1.41 260\n1 1 1\n1 31 128\n"),
+            (builds, d, "macros", [str(TESTS / "macros.c"), "-o", "macros.exe"], "macros.exe", [], "all macro checks passed\n"),
             (builds, d, "runtime functions", [str(TESTS / "runtime.c"), "-o", "runtime.exe"], "runtime.exe", [],
              "1 1 0 4 0 -1 1\n1 1\nabc 0 0 1.5 -2.0\nv() f(in) | x y\nv() f(out) l(3) l(5) l() |\n"
              "f(a) v() | -v\n?() ?() ?() |\n"),
@@ -212,6 +242,13 @@ def main():
         ] + [(mistake, d, *m) for m in MISTAKES]
         with concurrent.futures.ThreadPoolExecutor(3) as pool:  # each compile needs its own GPU memory
             results = list(pool.map(lambda j: j[0](*j[1:]), jobs))
+    with tempfile.TemporaryDirectory(prefix="g2e_eol_") as eol:  # the same file with Linux and Windows line endings
+        outputs = []
+        for name, end in (("lf", b"\n"), ("crlf", b"\r\n")):
+            (pathlib.Path(eol) / f"{name}.c").write_bytes(LINE_ENDINGS.encode().replace(b"\n", end))
+            r = subprocess.run([str(GPU2EXE), f"{name}.c", "-o", f"{name}.exe"], cwd=eol, env=ENV, capture_output=True, text=True)
+            outputs.append(subprocess.run([f"{eol}\\{name}.exe"], capture_output=True, text=True).stdout if r.returncode == 0 else r.stderr)
+    results.append(("both kinds of line endings", outputs == ["1 6 ab|one two|7|24|a b\n"] * 2, outputs))
     left = [p for p in set(temp.glob("gpu2exe_*")) - before if p.is_dir()]  # files belong to a background process
     results.append(("temporary files are removed", not left, left))
     failed = 0

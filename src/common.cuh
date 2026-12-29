@@ -108,8 +108,12 @@ __host__ __device__ __forceinline__ uint32_t dev_strlen(const char* s) {
     return n;
 }
 
+// Stands before a name that the preprocessor may not expand any more, because the name appeared while its own macro
+// was being expanded (`#define x (p->x)`). It counts as a letter, so that `<mark>x` is a name that is no macro.
+static constexpr char NO_EXPAND_MARK = '\2';
+
 __host__ __device__ __forceinline__ bool is_ident_start_ch(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c == (unsigned char)NO_EXPAND_MARK;
 }
 
 __host__ __device__ __forceinline__ bool is_ident_cont_ch(unsigned char c) {
