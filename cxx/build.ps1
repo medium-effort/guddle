@@ -23,6 +23,6 @@ if ($HostOnly) {
                 Sort-Object { [version]($_.Name.TrimStart('v')) } -Descending | Select-Object -First 1 -ExpandProperty FullName }
         $nvcc = Join-Path $tk "bin\nvcc.exe"
     }
-    & $nvcc -O2 -std=c++17 "-arch=$Arch" --expt-relaxed-constexpr -o "$root\build\$Name.exe" "$PSScriptRoot\$Name.cu"
+    & $nvcc -O2 -std=c++17 "-arch=$Arch" --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$PSScriptRoot\$Name.cu"
 }
 exit $LASTEXITCODE
