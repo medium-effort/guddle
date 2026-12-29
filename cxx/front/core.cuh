@@ -43,16 +43,16 @@ struct Tok {
     u32 off, len;
     u32 match;  // the other bracket of a pair
     u32 encl;   // the bracket this token is inside, 0 at file level
-    u8 kind, adj; // adj: no space before it
+    u8 kind, adj; // adj: 1 no space before it, 2 alignas or __declspec(align) before it
 };
 
 // ---------------------------------------------------------------- what the declaration reader records
-enum EntKind : u32 { E_NONE, E_NS, E_USINGDIR, E_NSALIAS, E_CLASS, E_SPEC, E_ENUM, E_ENUMR, E_TYPEDEF, E_USING, E_FUNC, E_VAR, E_VARSPEC, E_OUTDEF };
+enum EntKind : u32 { E_NONE, E_NS, E_USINGDIR, E_NSALIAS, E_CLASS, E_SPEC, E_ENUM, E_ENUMR, E_TYPEDEF, E_USING, E_FUNC, E_VAR, E_VARSPEC, E_OUTDEF, E_ASSERT };
 enum EntFlags : u32 {
     F_STATIC = 1, F_VIRTUAL = 2, F_EXPLICIT = 4, F_CONSTEXPR = 8, F_CONST = 16, F_PURE = 32, F_DELETED = 64, F_DEFAULTED = 128, F_CTOR = 256,
     F_DTOR = 512, F_CONV = 1024, F_ELLIPSIS = 2048, F_ALIAS = 4096, F_EXTERN = 8192, F_EXTC = 16384, F_FRIEND = 32768, F_ANON = 65536,
     F_UNION = 1 << 17, F_FULLSPEC = 1 << 18, F_SCOPED = 1 << 19, F_BRACE = 1 << 20, F_LREF = 1 << 21, F_RREF = 1 << 22, F_INLINE = 1 << 23,
-    F_TEMPLATE = 1 << 24, F_MUTABLE = 1 << 25, F_VOLATILE = 1 << 26, F_NOEXCEPT = 1 << 27, F_TRAILING = 1 << 28, F_FINAL = 1 << 29
+    F_TEMPLATE = 1 << 24, F_MUTABLE = 1 << 25, F_VOLATILE = 1 << 26, F_NOEXCEPT = 1 << 27, F_TRAILING = 1 << 28, F_FINAL = 1 << 29, F_ALIGNED = 1 << 30
 };
 struct Ent {
     u64 h, scope;       // name, and the scope it was declared in
@@ -94,15 +94,19 @@ enum TypeKind : u32 {
 };
 enum FuncFlags : u32 { FF_ELLIPSIS = 1, FF_NOEXCEPT = 2, FF_CONST = 4, FF_VOLATILE = 8, FF_LREF = 16, FF_RREF = 32 };
 struct Type { u32 k, a, n, own, list, dep; i64 val; };
-struct Inst { i32 ent; u32 cls, args, ret, status, errtok, body_n, proto_n; const char* msg; }; // one function to write
+struct Inst { i32 ent; u32 cls, args, ret, status, errtok, on, body_n, proto_n; const char* msg; }; // one function to write
 enum InstStatus : u32 { I_NEW, I_DONE, I_RETRY, I_ERROR };
 
-enum Counter { C_ENT, C_TPAR, C_PAR, C_TYPE, C_LIST, C_INST, C_ERR, C_FULL, C_N };
+struct Memo { i32 ent; u32 cls, args, t, cat, known; i64 v; }; // a constant or alias that has been worked out
+
+enum Counter { C_ENT, C_TPAR, C_PAR, C_TYPE, C_LIST, C_INST, C_MEMO, C_ERR, C_FULL, C_N };
 struct Db {
     const char* src; Tok* tok; Ent* ent; TPar* tpar; Par* par; u32* names;  // names: hash table of entities
     Type* type; u32* types; u32* list; u32* lists; Inst* inst; u32* insts;
+    u32 *sel, *selargs; // per class type: the entity that defines it (plus 1), and the arguments of that entity
+    Memo* memo; u32* memos;
     u32* cnt;
-    u32 nsrc, ntok, cap_tok, cap_ent, cap_tpar, cap_par, cap_type, cap_list, cap_inst, mask;
+    u32 nsrc, ntok, cap_tok, cap_ent, cap_tpar, cap_par, cap_type, cap_list, cap_inst, cap_memo, mask, stack;
 };
 
 // ---------------------------------------------------------------- atomics that also work on the CPU
@@ -128,6 +132,8 @@ HD void a_fence() {
 HD u32 a_load(const u32* p) { return *(const volatile u32*)p; }
 HD void a_store(u32* p, u32 v) { a_fence(); *(volatile u32*)p = v; }
 
+HD u32 slot(u64 h) { h ^= h >> 32; h *= 0xD6E8FEB86659FD93ull; h ^= h >> 32; h *= 0xD6E8FEB86659FD93ull; return (u32)(h >> 32); } // where to start in a hash table: spreads similar values
+
 struct Core {
     Db* D;
     HD const Tok& tk(u32 i) const { return D->tok[i]; }
@@ -143,7 +149,7 @@ struct Core {
     // Each table: 0 is empty, BUSY means another thread is adding this entry right now.
     static constexpr u32 BUSY = 0xFFFFFFFFu;
     template <class Same, class Make> HD u32 intern(u32* table, u64 h, Same same, Make make) const {
-        for (u32 s = (u32)(h >> 24) & D->mask;; s = (s + 1) & D->mask) {
+        for (u32 s = slot(h) & D->mask;; s = (s + 1) & D->mask) {
             u32 v = a_load(table + s);
             if (!v) {
                 v = a_cas(table + s, 0, BUSY);
@@ -176,6 +182,20 @@ struct Core {
             [&](u32 v) { if (ln(v) != n) return false; for (u32 i = 0; i < n; i++) if (li(v, i) != a[i]) return false; return true; },
             [&]() -> u32 { u32 id = a_add(D->cnt + C_LIST, n + 1); if (id + n + 1 >= D->cap_list) { full(C_LIST); return 1; } D->list[id] = n; for (u32 i = 0; i < n; i++) D->list[id + 1 + i] = a[i]; return id; });
     }
+    // Results shared by all threads. Two threads may work out the same one at the same time; they get the same answer.
+    NI const Memo* recall(i32 ent, u32 cls, u32 args) const {
+        const u64 h = mix(mix(mix(9, (u32)ent), cls), args);
+        for (u32 s = slot(h) & D->mask;; s = (s + 1) & D->mask) {
+            const u32 v = a_load(D->memos + s); if (!v || v == BUSY) return nullptr; a_fence();
+            const Memo& o = D->memo[v]; if (o.ent == ent && o.cls == cls && o.args == args) return &o;
+        }
+    }
+    NI void remember(const Memo& x) const {
+        if (a_load(D->cnt + C_MEMO) > D->mask / 2) return; // nearly full: working it out again is slower, not wrong
+        intern(D->memos, mix(mix(mix(9, (u32)x.ent), x.cls), x.args),
+            [&](u32 v) { const Memo& o = D->memo[v]; return o.ent == x.ent && o.cls == x.cls && o.args == x.args; },
+            [&]() -> u32 { const u32 id = a_add(D->cnt + C_MEMO, 1); D->memo[id] = x; return id; });
+    }
     NI u32 mkinst(i32 ent, u32 cls, u32 args) const {
         return intern(D->insts, mix(mix(mix(5, (u32)ent), cls), args),
             [&](u32 v) { const Inst& o = D->inst[v]; return o.ent == ent && o.cls == cls && o.args == args; },
@@ -183,7 +203,7 @@ struct Core {
     }
     // First entity called `h` declared directly in `scope`, or -1. Follow `next` for the others.
     NI i32 find(u64 scope, u64 h) const {
-        for (u32 s = (u32)(mix(scope, h) >> 24) & D->mask;; s = (s + 1) & D->mask) {
+        for (u32 s = slot(mix(scope, h)) & D->mask;; s = (s + 1) & D->mask) {
             u32 v = a_load(D->names + s);
             if (!v) return -1;
             if (D->ent[v - 1].h == h && D->ent[v - 1].scope == scope) return (i32)v - 1;
@@ -191,7 +211,7 @@ struct Core {
     }
     NI void link(u32 id) const {
         Ent& e = D->ent[id];
-        for (u32 s = (u32)(mix(e.scope, e.h) >> 24) & D->mask;; s = (s + 1) & D->mask) {
+        for (u32 s = slot(mix(e.scope, e.h)) & D->mask;; s = (s + 1) & D->mask) {
             for (;;) {
                 u32 v = a_load(D->names + s);
                 if (v && !(D->ent[v - 1].h == e.h && D->ent[v - 1].scope == e.scope)) break;

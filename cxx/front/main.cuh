@@ -1,6 +1,7 @@
 // Runs the parts in order, on the GPU or (--cpu) with the same code on the CPU.
 #pragma once
-#include "index.cuh"
+#include "sema.cuh"
+static constexpr u32 STACK = 32768; // bytes for each GPU thread
 #include <algorithm>
 #include <chrono>
 #include <string>
@@ -76,16 +77,37 @@ struct IndexJob { // reads one declaration
     }
 };
 
+struct Note { u32 state, tok, of, on; char msg[56]; }; // 0 not finished, 1 true, 2 false, 3 not understood
+struct AssertJob { // one thread per static_assert
+    Db* D; const u32* which; Note* out;
+    HD void operator()(u32 i) const {
+        Sema x; x.start(D); const Ent& e = x.en((i32)which[i]); u32 p = e.init; Scope s{ -1, 0, 0, e.ns }; Note& n = out[i];
+        const Val v = x.expr(p, s, 1); if (!x.bad && !v.known) x.err(e.name, "this is not a constant");
+        n.state = 0; n.on = x.on; if (x.waiting) return; if (x.full) { x.bad = 0; x.err(e.name, "nested too deeply"); }
+        n.state = x.bad ? 3 : v.v ? 1 : 2; n.tok = x.bad ? x.bad : e.name; n.of = e.name; if (x.bad) for (int j = 0; j < 55 && x.msg[j]; j++) n.msg[j] = x.msg[j];
+    }
+};
+
+struct InstJob { // one thread per constant or alias that another thread had no room for
+    Db* D; const u32* which;
+    HD void operator()(u32 i) const {
+        Sema x; x.start(D); Inst& n = D->inst[which[i]]; const Ent& e = x.en(n.ent);
+        if (e.kind == E_TYPEDEF) x.typedef_type(n.ent, n.cls, n.args); else x.var_value(Name{ N_ENT, 0, n.ent, n.cls, n.args }, e.name);
+        n.on = x.on; if (x.waiting) return; if (x.full) { x.bad = 0; x.err(e.name, "nested too deeply"); } n.errtok = x.bad; n.msg = x.msg; a_store(&n.status, x.bad ? I_ERROR : I_DONE);
+    }
+};
+
 struct Front {
+    u32 waves = 0, show = 12; // most messages to print
     Machine m; Db h{}; Db* d = nullptr; std::string text, file; u32 items = 0;
     bool open(const char* path) {
         FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", path); return false; }
         file = path; char b[65536]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) text.append(b, n); fclose(f);
         h.nsrc = (u32)text.size(); text.append(16, '\0'); h.cap_tok = h.nsrc / 2 + 64; const u32 u = h.nsrc / 16 + 4096;
-        h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1;
+        h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u + 65536; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1 << 18; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1; h.stack = m.cpu ? 4 * STACK : STACK; h.cap_memo = s / 2 + 100000; // room for every thread to add one more after the table is half full
         char* src = m.alloc<char>(text.size()); m.put(src, text.data(), text.size()); h.src = src;
         h.tok = m.alloc<Tok>(h.cap_tok); h.ent = m.alloc<Ent>(h.cap_ent); h.tpar = m.alloc<TPar>(h.cap_tpar); h.par = m.alloc<Par>(h.cap_par); h.names = m.alloc<u32>(s);
-        h.type = m.alloc<Type>(h.cap_type); h.types = m.alloc<u32>(s); h.list = m.alloc<u32>(h.cap_list); h.lists = m.alloc<u32>(s); h.inst = m.alloc<Inst>(h.cap_inst); h.insts = m.alloc<u32>(s);
+        h.type = m.alloc<Type>(h.cap_type); h.memo = m.alloc<Memo>(h.cap_memo); h.memos = m.alloc<u32>(s); h.sel = m.alloc<u32>(h.cap_type); h.selargs = m.alloc<u32>(h.cap_type); h.types = m.alloc<u32>(s); h.list = m.alloc<u32>(h.cap_list); h.lists = m.alloc<u32>(s); h.inst = m.alloc<Inst>(h.cap_inst); h.insts = m.alloc<u32>(s);
         h.cnt = m.alloc<u32>(C_N); d = m.alloc<Db>(1); m.put(d, &h, 1); return true;
     }
     u32 count(u32 c) const { u32 v; m.get(&v, h.cnt + c, 1); return v; }
@@ -117,5 +139,23 @@ struct Front {
             todo.swap(next);
         }
         return true;
+    }
+    // Checks every static_assert that is not inside a class or template.
+    bool asserts(u32& good, u32& wrong, u32& open_) {
+        for (u32 k = 1; k < K_BUILTINS; k++) { Type t{}; t.k = k; Type* at = h.type + k; m.put(at, &t, 1); } set(C_TYPE, K_BUILTINS); set(C_LIST, 1); set(C_MEMO, 1); set(C_INST, 1); // the number of a basic type is its kind
+        const std::vector<Ent> e = m.read(h.ent, count(C_ENT)); std::vector<u32> w; for (u32 i = 0; i < e.size(); i++) if (e[i].kind == E_ASSERT && e[i].parent < 0) w.push_back(i);
+        u32* dw = m.alloc<u32>(w.size() + h.cap_inst); Note* dn = m.alloc<Note>(w.size()); good = wrong = open_ = 0; std::vector<Note> all(w.size()); std::vector<u32> left(w.size()); for (u32 i = 0; i < left.size(); i++) left[i] = i;
+        for (waves = 0; !left.empty() && waves < 100; waves++) {
+            const u32 ni = count(C_INST); std::vector<u32> q, now_; std::vector<Inst> in(1); if (ni > 1) in = m.read(h.inst, ni); auto ready = [&](u32 on) { return !on || in[on].status != I_NEW; }; // is what it waits for there?
+            for (u32 i = 1; i < ni; i++) if (in[i].status == I_NEW && ready(in[i].on)) q.push_back(i);
+            if (!q.empty()) { m.put(dw, q.data(), q.size()); m.each((u32)q.size(), InstJob{ d, dw }); if (!ok("internal error")) return false; }
+            if (!q.empty()) in = m.read(h.inst, ni); const bool none = q.empty(); q.clear(); std::vector<u32> next; for (u32 i : left) if (ready(all[i].on)) { now_.push_back(i); q.push_back(w[i]); } else next.push_back(i);
+            if (q.empty()) { if (none) break; continue; } // `none`: they all wait for each other
+            m.put(dw, q.data(), q.size()); m.each((u32)q.size(), AssertJob{ d, dw, dn }); if (!ok("internal error")) return false;
+            const std::vector<Note> r = m.read(dn, q.size()); for (u32 i = 0; i < q.size(); i++) { all[now_[i]] = r[i]; if (!r[i].state) next.push_back(now_[i]); } left = next;
+        }
+        for (u32 i : left) { Note n{}; n.state = 3; n.tok = n.of = e[w[i]].name; strcpy(n.msg, waves < 100 ? "this depends on itself" : "templates nested too deeply"); all[i] = n; }
+        for (const Note& n : all) { if (n.state == 1) good++; else { (n.state == 2 ? wrong : open_)++; if (wrong + open_ <= show) { fprintf(stderr, "%s: %s\n", at(n.tok).c_str(), n.state == 2 ? "static_assert failed" : n.msg); if (n.tok != n.of) fprintf(stderr, "    needed by %s\n", at(n.of).c_str()); } } }
+        return ok("internal error") && !wrong && !open_;
     }
 };

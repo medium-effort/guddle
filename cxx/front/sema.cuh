@@ -1,0 +1,414 @@
+// What names and types mean: lookup, template arguments, choosing a specialization, constant expressions.
+// Templates are kept as tokens. To use one, its tokens are read again with the parameters bound to arguments.
+// Anything invalid sets `bad`; code that must survive that (SFINAE) saves and restores it.
+#pragma once
+#include "index.cuh"
+
+struct Scope { i32 te; u32 ta; u32 cls; i32 ns; }; // where tokens are read: template entity and its arguments, class, namespace
+enum NameKind : u32 { N_NONE, N_TYPE, N_VAL, N_NS, N_TMPL, N_ENT, N_DEP };
+struct Name { u32 kind, t; i32 e; u32 cls, args; }; // t: type or value; e: entity; cls: class it was found in; args: bound template arguments
+struct Val { u32 t; u8 cat; bool known; i64 v; };   // cat: 0 temporary, 1 lvalue, 2 xvalue, 3 a template parameter standing for itself (t)
+static constexpr u32 MAXT = 32;                     // most template arguments or parameters at one place
+
+struct Sema : Index {
+    const char* msg; int packi; bool waiting, full, two; // two: a name was both a type and something else
+    u32 on; struct Seen { u32 p, end; Scope s; int packi; u32 type; Name n; } seen[16]; // on: the instance it waits for
+    HD void start(Db* d) { init(d, false); msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; for (Seen& c : seen) c.p = 0; }
+    // GPU threads have a small stack. A thread that has used half of it does not go deeper: it asks for the constant or
+    // alias it needs, stops, and is run again after another thread has worked that out. See Front::asserts.
+    NI u32 used() const { volatile char c = 0; const char* a = (const char*)this; const char* b = (const char*)&c; (void)c; return (u32)(a > b ? a - b : b - a); }
+    HD bool low() { if (!full && used() > D->stack / 4 * 3) full = true; return stopped(); } // full: this thread cannot go on at all
+    HD bool stopped() const { return waiting || full; }
+    NI bool later(i32 e, u32 cls, u32 args, u32 at) { // true: stop, the answer comes later or not at all
+        if (stopped()) { err(at, "stopped"); return true; } if (used() < D->stack / 2) return false;
+        const u32 id = mkinst(e, cls, args); const Inst& i = D->inst[id]; const u32 st = a_load(&i.status); a_fence();
+        if (st == I_ERROR) err(i.errtok, i.msg); else if (st == I_DONE) err(at, "too many different templates"); else { waiting = true; on = id; err(at, "waiting"); }
+        return true;
+    }
+    HD u32 err(u32 p, const char* m) { if (!bad) { bad = p ? p : 1; msg = m; } return 0; }
+
+    // ------------------------------------------------------------ building types
+    NI u32 mkcv(u32 t, u32 q) {
+        if (!q || !t) return t; const Type& x = ty(t);
+        if (x.k == K_LREF || x.k == K_RREF || x.k == K_FUNC) return t;
+        if (x.k == K_CV) return mk(K_CV, x.a, x.n | q);
+        if (x.k == K_ARR || x.k == K_UARR) { Type y = x; y.a = mkcv(x.a, q); return mk(y); }
+        return mk(K_CV, t, q);
+    }
+    NI u32 uncv(u32 t) { const Type& x = ty(t); if (x.k == K_CV) return x.a; if (x.k == K_ARR || x.k == K_UARR) { Type y = x; y.a = uncv(x.a); return mk(y); } return t; } // also for arrays of const
+    HD u32 nocv(u32 t) const { return ty(t).k == K_CV ? ty(t).a : t; }
+    HD u32 cvof(u32 t) const { while (ty(t).k == K_ARR || ty(t).k == K_UARR) t = ty(t).a; return ty(t).k == K_CV ? ty(t).n : 0; }
+    HD u32 noref(u32 t) const { return ty(t).k == K_LREF || ty(t).k == K_RREF ? ty(t).a : t; }
+    HD bool isref(u32 t) const { return ty(t).k == K_LREF || ty(t).k == K_RREF; }
+    NI u32 mkptr(u32 t, u32 p) { return isref(t) ? err(p, "pointer to a reference") : mk(K_PTR, t); }
+    NI u32 mkref(u32 t, bool r, u32 p) {
+        const Type& x = ty(t); if (x.k == K_LREF) return t; if (x.k == K_RREF) return r ? t : mk(K_LREF, x.a);
+        if (nocv(t) == K_VOID) return err(p, "reference to void");
+        return mk(r ? K_RREF : K_LREF, t);
+    }
+    HD bool is_int(u32 t) const { const u32 k = ty(nocv(t)).k; return k >= K_BOOL && k <= K_ULLONG; }
+    HD bool is_float(u32 t) const { const u32 k = ty(nocv(t)).k; return k >= K_FLOAT && k <= K_LDOUBLE; }
+    HD bool is_arith(u32 t) const { return is_int(t) || is_float(t); }
+    HD bool is_unsigned(u32 t) const { switch (ty(nocv(t)).k) { case K_BOOL: case K_UCHAR: case K_WCHAR: case K_CHAR16: case K_CHAR32: case K_USHORT: case K_UINT: case K_ULONG: case K_ULLONG: case K_PTR: return true; } return false; }
+    HD bool is_class(u32 t) const { return ty(nocv(t)).k == K_CLASS; }
+    HD bool is_enum(u32 t) const { return ty(nocv(t)).k == K_ENUM; }
+    HD bool is_scalar(u32 t) const { const u32 k = ty(nocv(t)).k; return is_arith(t) || k == K_PTR || k == K_ENUM || k == K_MEMPTR || k == K_NULLPTR; }
+    HD static u32 bits_of(u32 k) { switch (k) { case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: return 1; case K_WCHAR: case K_CHAR16: case K_SHORT: case K_USHORT: return 2; case K_LLONG: case K_ULLONG: case K_DOUBLE: case K_LDOUBLE: case K_PTR: case K_NULLPTR: return 8; } return 4; }
+    HD i64 fit(i64 v, u32 t) const { // the value after conversion to an integer type
+        const u32 k = ty(nocv(t)).k; if (k == K_BOOL) return v != 0; if (k == K_ENUM) return v; const u32 b = bits_of(k); if (b == 8 || !is_int(t)) return v;
+        const u64 m = ((u64)1 << (b * 8)) - 1; u64 u = (u64)v & m; if (!is_unsigned(t) && (u >> (b * 8 - 1))) u |= ~m; return (i64)u;
+    }
+
+    // ------------------------------------------------------------ entities
+    // The class entity that stands for all declarations of a class: the one with a body, or the first.
+    NI i32 canon(i32 e) const { i32 r = -1; for (i32 i = find(en(e).scope, en(e).h); i >= 0; i = en(i).next) if (en(i).kind == en(e).kind) { if (en(i).body) return i; if (r < 0 || i < r) r = i; } return r < 0 ? e : r; }
+    HD Scope scope_of(i32 e, u32 cls, u32 args) const { return Scope{ en(e).ntp ? e : -1, args, cls, en(e).ns }; }
+    NI u32 typedef_type(i32 e, u32 cls, u32 args) {
+        if (const Memo* m = recall(e, cls, args)) return m->t; if (later(e, cls, args, en(e).name)) return 0;
+        const Ent& x = en(e); Scope s = scope_of(e, cls, args); u32 p = x.type; const int pk = packi; packi = -1; u32 t;
+        if (x.flags & F_ALIAS) t = ptype(p, s);
+        else { t = specs(p, s); if (t) { if (x.decl) p = x.decl; u32 nm = 0; t = declarator(p, t, s, nm); } }
+        packi = pk; if (!bad && !stopped() && t) remember({ e, cls, args, t, 0, 0, 0 }); return t;
+    }
+    NI Name classify(i32 e, u32 cls) {
+        const Ent& x = en(e); Name n{ N_ENT, 0, e, cls, 0 };
+        switch (x.kind) {
+        case E_CLASS: { const i32 c = canon(e); n.e = c; if (en(c).flags & F_TEMPLATE) { n.kind = N_TMPL; return n; } n.kind = N_TYPE; n.t = mk(K_CLASS, (u32)c, 0, 0, cls); return n; }
+        case E_ENUM: n.kind = N_TYPE; n.t = mk(K_ENUM, (u32)canon(e), 0, 0, cls); return n;
+        case E_TYPEDEF: if (x.flags & F_TEMPLATE) { n.kind = N_TMPL; return n; } n.kind = N_TYPE; n.t = typedef_type(e, cls, 0); return n;
+        case E_NS: n.kind = N_NS; return n;
+        case E_NSALIAS: { u32 p = x.type; Scope s{ -1, 0, 0, x.ns }; return name(p, s); }
+        case E_USING: { u32 p = x.type; Scope s{ -1, 0, cls, x.ns }; Name r = name(p, s, true); return r; }
+        case E_VAR: case E_FUNC: if (x.flags & F_TEMPLATE) n.kind = N_TMPL; return n;
+        }
+        return n;
+    }
+    // Picks from everything declared under one name. A type may share its name with a function (`struct stat`).
+    NI Name choose(i32 head, u32 cls, bool type) {
+        i32 t = -1, o = -1;
+        for (i32 i = head; i >= 0; i = en(i).next) { const u32 k = en(i).kind; if (k == E_SPEC || k == E_VARSPEC || k == E_OUTDEF || k == E_USINGDIR || k == E_ASSERT) continue; if (k == E_CLASS || k == E_ENUM || k == E_TYPEDEF) { if (t < 0 || k == E_TYPEDEF) t = i; } else if (o < 0 || (en(i).body && !en(o).body)) o = i; }
+        two |= t >= 0 && o >= 0; const i32 e = type ? (t >= 0 ? t : o) : (o >= 0 ? o : t); return e < 0 ? Name{ N_NONE, 0, -1, 0, 0 } : classify(e, cls);
+    }
+    HD u64 ns_scope(i32 ns) const { return ns < 0 ? GLOBAL : en(ns).sub; }
+    NI Name in_ns(u64 scope, u64 h, bool type, int depth = 0) {
+        const i32 e = find(scope, h); if (e >= 0) { Name n = choose(e, 0, type); if (n.kind) return n; }
+        if (depth < 4) for (i32 u = find(scope, H("using namespace")); u >= 0; u = en(u).next) {
+            u64 to = en(u).sub; if (!to) { u32 p = en(u).type; Scope s{ -1, 0, 0, en(u).ns }; Name n = name(p, s); if (n.kind != N_NS) continue; to = ns_scope(n.e); }
+            Name n = in_ns(to, h, type, depth + 1); if (n.kind) return n;
+        }
+        return { N_NONE, 0, -1, 0, 0 };
+    }
+    NI Name member(u32 t, u64 h, bool type) {
+        t = nocv(t); if (ty(t).dep) return { N_DEP, mk(K_DEP), -1, 0, 0 };
+        if (ty(t).k == K_ENUM) { const i32 e = find(en(ty(t).a).sub, h); if (e >= 0) return { N_ENT, 0, e, ty(t).own, 0 }; for (i32 i = find(en(ty(t).a).scope, h); i >= 0; i = en(i).next) if (en(i).kind == E_ENUMR && en(i).aux == ty(t).a) return { N_ENT, 0, i, ty(t).own, 0 }; return { N_NONE, 0, -1, 0, 0 }; }
+        if (ty(t).k != K_CLASS || !define(t)) return { N_NONE, 0, -1, 0, 0 };
+        const i32 d = (i32)D->sel[t] - 1; const i32 e = find(en(d).sub, h); if (e >= 0) { Name n = choose(e, t, type); if (n.kind) return n; }
+        if (h == en(d).h) return { N_TYPE, t, (i32)ty(t).a, ty(t).own, 0 }; // the class's own name
+        u32 b[8]; const u32 n = bases(t, b); for (u32 i = 0; i < n; i++) { Name m = member(b[i], h, type); if (m.kind) return m; }
+        return { N_NONE, 0, -1, 0, 0 };
+    }
+    NI u32 bases(u32 t, u32* b) {
+        const i32 d = (i32)D->sel[t] - 1; u32 p = en(d).init, n = 0; if (!p) return 0; Scope s{ en(d).ntp ? d : -1, D->selargs[t], ty(t).own, en(d).ns }; // not inside the class itself
+        const u32 e = en(d).body; const int pk = packi; packi = -1;
+        while (p < e && n < 8 && !bad) {
+            while (isk(p, h_public) || isk(p, h_private) || isk(p, h_protected) || isk(p, h_virtual)) p++;
+            u32 q = p; for (; q < e && !isp(q, ',') && !isp(q, DOTS); q++) { const u32 a = isp(q, '<') ? angles(q) : 0; if (a) q = a - 1; }
+            if (isp(q, DOTS)) { const int c = pack_len(p, q, s); for (int i = 0; i < c && n < 8; i++) { packi = i; u32 r = p; b[n] = nocv(ptype(r, s)); if (b[n]) n++; } packi = -1; p = q + 1; }
+            else { b[n] = nocv(ptype(p, s)); if (b[n]) n++; }
+            if (isp(p, ',')) p++; else break;
+        }
+        packi = pk; return n;
+    }
+    // ------------------------------------------------------------ template parameters and arguments
+    HD const TPar& tp(i32 e, u32 i) const { return D->tpar[en(e).tp0 + i]; }
+    NI bool param(i32 e, u32 args, u64 h, Name& n) { // is h a template parameter of e?
+        if (e < 0 || !args || !h) return false;
+        for (u32 i = 0; i < en(e).ntp && i < ln(args); i++) if (tp(e, i).h == h) {
+            u32 t = li(args, i); n = { N_TYPE, t, -1, 0, 0 }; if (!t) { n.kind = N_NONE; return true; }
+            if (ty(t).k == K_PACK && packi >= 0) { if ((u32)packi >= ln(ty(t).list)) { n.kind = N_NONE; return true; } n.t = t = li(ty(t).list, packi); }
+            if (ty(t).k == K_VALUE) n.kind = N_VAL; else if (ty(t).k == K_TMPL) { n.kind = N_TMPL; n.e = (i32)ty(t).a; n.cls = ty(t).own; } else if (ty(t).k == K_TPARAM || ty(t).k == K_DEP) n.kind = tp(e, i).kind == 0 ? N_TYPE : tp(e, i).kind == 1 ? N_VAL : N_TMPL;
+            return true;
+        }
+        return false;
+    }
+    NI Name lookup(u64 h, const Scope& s, bool type) {
+        Name n{ N_NONE, 0, -1, 0, 0 }; if (param(s.te, s.ta, h, n)) return n;
+        i32 ns = s.ns;
+        for (u32 c = s.cls; c; c = ty(c).own) {
+            n = member(c, h, type); if (n.kind) return n; if (!D->sel[c]) return n;
+            if (param((i32)D->sel[c] - 1, D->selargs[c], h, n)) return n;
+        }
+        for (;; ns = en(ns).ns) { n = in_ns(ns_scope(ns), h, type); if (n.kind || ns < 0) return n; }
+    }
+    // Length of the packs used in tokens [p, q): -1 if there is none, -2 if a pack is not filled in yet.
+    NI int pack_len(u32 p, u32 q, const Scope& s) {
+        const int pk = packi; packi = -1; int r = -1;
+        for (; p < q; p++) if (isid(p) && !isp(p - 1, COLONS) && !isp(p - 1, '.')) {
+            if (isk(p, h_sizeof) && isp(p + 1, DOTS)) { p += 4; continue; }
+            Name n; bool f = param(s.te, s.ta, tk(p).h, n); for (u32 c = s.cls; !f && c; c = ty(c).own) f = D->sel[c] && param((i32)D->sel[c] - 1, D->selargs[c], tk(p).h, n);
+            if (!f || !n.t) continue; if (ty(n.t).k == K_PACK) r = (int)ln(ty(n.t).list); else if (ty(n.t).k == K_TPARAM && ty(n.t).n) { r = -2; break; }
+        }
+        packi = pk; return r;
+    }
+    HD u32 arg_end(u32 q, u32 end) const { for (; q < end && !isp(q, ',');) { const u32 a = isp(q, '<') && isid(q - 1) ? angles(q) : 0; q = a ? a : skip(q); } return q; }
+    NI u32 one_arg(u32 p, u32 e, const Scope& s) {
+        const u32 sb = bad; const char* sm = msg; bad = 0; u32 q = p;
+        if (isid(p) || isp(p, COLONS)) { // a template used as an argument
+            Name n = name(q, s, true); if (!bad && q == e && n.kind == N_TMPL) { bad = sb; msg = sm; return n.t ? n.t : mk(K_TMPL, (u32)n.e, 0, 0, n.cls); }
+            bad = 0; q = p;
+        }
+        u32 t = ptype(q, s); if (!bad && t && q == e) { bad = sb; msg = sm; return t; }
+        const u32 tb = bad; const char* tm = msg; bad = 0; q = p; const u32 ps = stop; stop = e; Val v = expr(q, s, 1); stop = ps;
+        if (!bad && q == e) { bad = sb; msg = sm; if (v.t && ty(v.t).dep) return v.cat == 3 ? v.t : mk(K_DEP); if (v.known) return mkval(nocv(noref(v.t)), v.v); return err(p, "template argument is not a constant"); }
+        if (tb) { bad = tb; msg = tm; } else err(p, "template argument not understood"); return 0;
+    }
+    NI u32 args(u32& p, const Scope& s) { // p at '<'; the arguments as written
+        const u32 end = angles(p); if (!end) return err(p, "template arguments not understood"); u32 a[MAXT], n = 0; const int pk = packi;
+        for (p++; p + 1 < end && !bad;) {
+            const u32 e = arg_end(p, end - 1);
+            if (isp(e - 1, DOTS)) {
+                const int c = pack_len(p, e - 1, s);
+                if (c == -2) { if (n < MAXT) { u32 t = one_arg(p, e - 1, s); a[n++] = t ? mk(K_EXPAND, t) : 0; } }
+                else for (int i = 0; i < c && !bad; i++) { packi = i; if (n >= MAXT) { err(p, "too many template arguments"); break; } a[n++] = one_arg(p, e - 1, s); }
+                packi = pk;
+            } else { if (n >= MAXT) return err(p, "too many template arguments"); a[n++] = one_arg(p, e, s); }
+            p = e + (isp(e, ',') ? 1 : 0);
+        }
+        p = end; return bad ? 0 : mklist(a, n);
+    }
+    // Fits written arguments to the parameters of e: collects packs, fills in defaults, converts values.
+    NI u32 bind(i32 e, u32 given, u32 cls, u32 at) {
+        const Ent& x = en(e); u32 a[MAXT], g = 0; const u32 ng = given ? ln(given) : 0; if (x.ntp > MAXT) return err(at, "too many template parameters");
+        for (u32 i = 0; i < x.ntp; i++) a[i] = 0;
+        for (u32 i = 0; i < x.ntp; i++) {
+            const TPar& P = tp(e, i);
+            if (P.pack) { u32 b[MAXT], n = 0; while (g < ng && n < MAXT) b[n++] = li(given, g++); a[i] = n == 1 && ty(b[0]).k == K_EXPAND && ty(ty(b[0]).a).k == K_TPARAM ? ty(b[0]).a : mk(K_PACK, 0, 0, mklist(b, n)); continue; }
+            if (g < ng) { a[i] = li(given, g); if (ty(a[i]).k == K_EXPAND) a[i] = mk(K_DEP); else g++; }
+            else {
+                i32 d = e; if (!P.def) for (d = find(x.scope, x.h); d >= 0; d = en(d).next) if (en(d).kind == x.kind && en(d).ntp == x.ntp && tp(d, i).def) break;
+                if (d < 0) return err(at, "too few template arguments");
+                Scope s{ d, mklist(a, x.ntp), cls, x.ns }; u32 q = tp(d, i).def; const u32 b0 = q; const int pk = packi; packi = -1; u32 e1 = def_end(b0); a[i] = one_arg(b0, e1, s); packi = pk; (void)q; if (!a[i]) return 0;
+            }
+            if (P.kind == 1 && a[i] && ty(a[i]).k == K_VALUE) { // a value takes the type of its parameter
+                a[i] = to_param(e, i, a, cls); if (!a[i]) return 0;
+            } else if (P.kind == 0 && ty(a[i]).k == K_VALUE) return err(at, "value where a type is expected");
+            else if (P.kind == 1 && ty(a[i]).k < K_VALUE) return err(at, "type where a value is expected");
+        }
+        if (g < ng) return err(at, "too many template arguments");
+        return mklist(a, x.ntp);
+    }
+    NI u32 to_param(i32 e, u32 i, const u32* a, u32 cls) { // value a[i], converted to the type of parameter i
+        if (!a[i] || ty(a[i]).k != K_VALUE) return a[i]; Scope s{ e, mklist(a, en(e).ntp), cls, en(e).ns }; u32 q = tp(e, i).type, nm = 0; const int pk = packi; packi = -1; u32 t = specs(q, s); if (t) t = declarator(q, t, s, nm); packi = pk;
+        if (!t) return 0; t = nocv(t); return t == K_AUTO || ty(t).dep ? a[i] : mkval(t, fit(ty(a[i]).val, t));
+    }
+    HD u32 def_end(u32 q) const { // end of a default argument: the ',' or '>' after it
+        for (;; ) { if (isp(q, ',') || isp(q, '>') || tk(q).kind == T_EOF) return q; const u32 a = isp(q, '<') && isid(q - 1) ? angles(q) : 0; q = a ? a : skip(q); }
+    }
+    NI u32 holes(i32 e) const { u32 a[MAXT]; const u32 n = en(e).ntp < MAXT ? en(e).ntp : MAXT; for (u32 i = 0; i < n; i++) a[i] = mk(K_TPARAM, i, tp(e, i).pack); return mklist(a, n); } // parameters standing for themselves
+
+    // Does pattern P fit type A? Fills b with what each parameter stands for.
+    NI bool unify(u32 P, u32 A, u32* b) {
+        if (P == A && !ty(P).dep) return true; if (!P || !A) return false; const Type x = ty(P), y = ty(A);
+        if (!x.dep) return false;
+        switch (x.k) {
+        case K_DEP: return true;
+        case K_TPARAM:
+            if (x.list) { if (y.k != K_CLASS || !y.list) return false; const u32 t = mk(K_TMPL, y.a, 0, 0, y.own); if (b[x.a] && b[x.a] != t) return false; b[x.a] = t; return unify_list(x.list, y.list, b); }
+            if (b[x.a]) return b[x.a] == A || (ty(b[x.a]).k == K_VALUE && y.k == K_VALUE && ty(b[x.a]).val == y.val); b[x.a] = A; return true;
+        case K_CV: { const u32 q = cvof(A); if ((q & x.n) != x.n) return false; const u32 r = q & ~x.n; return unify(x.a, mkcv(uncv(A), r), b); }
+        case K_PTR: case K_LREF: case K_RREF: case K_UARR: return y.k == x.k && unify(x.a, y.a, b);
+        case K_ARR: return y.k == K_ARR && (x.own ? unify(x.own, mkval(K_ULLONG, y.n), b) : x.n == y.n) && unify(x.a, y.a, b); // own: the parameter in T[N]
+        case K_MEMPTR: return y.k == K_MEMPTR && unify(x.a, y.a, b) && unify(x.own, y.own, b);
+        case K_FUNC: return y.k == K_FUNC && x.n == y.n && unify(x.a, y.a, b) && unify_list(x.list, y.list, b);
+        case K_CLASS: return y.k == K_CLASS && x.a == y.a && (x.own == y.own || unify(x.own, y.own, b)) && (x.list == y.list || unify_list(x.list, y.list, b));
+        case K_PACK: return y.k == K_PACK && unify_list(x.list, y.list, b);
+        }
+        return false;
+    }
+    NI bool unify_list(u32 P, u32 A, u32* b) {
+        const u32 n = P ? ln(P) : 0, m = A ? ln(A) : 0; u32 i = 0;
+        for (; i < n; i++) {
+            const u32 p = li(P, i);
+            if (ty(p).k == K_EXPAND || (ty(p).k == K_TPARAM && ty(p).n)) {
+                if (ty(p).k == K_TPARAM) { if (i >= m || b[p ? ty(p).a : 0]) return i < m && b[ty(p).a] == li(A, i); b[ty(p).a] = li(A, i); continue; } // a whole pack against a whole pack
+                const u32 pat = ty(p).a; u32 got[MAXT], own = 0xFFFFFFFFu, c = 0; pack_of(pat, own); if (own >= MAXT) return true;
+                for (; i < m; i++) { u32 t[MAXT]; for (u32 j = 0; j < MAXT; j++) t[j] = b[j]; t[own] = 0; if (!unify(pat, li(A, i), t) || c >= MAXT) return false; got[c++] = t[own]; for (u32 j = 0; j < MAXT; j++) if (j != own) b[j] = t[j]; }
+                const u32 pk = mk(K_PACK, 0, 0, mklist(got, c)); if (b[own] && b[own] != pk) return false; b[own] = pk; return true;
+            }
+            if (i >= m || !unify(p, li(A, i), b)) return false;
+        }
+        return i >= m;
+    }
+    NI void pack_of(u32 t, u32& own) const { const Type& x = ty(t); if (x.k == K_TPARAM && x.n) { own = x.a; return; } if (!x.dep || x.k == K_DEP) return; if (x.k != K_CLASS && x.k != K_ENUM && x.a) pack_of(x.a, own); if (x.list) for (u32 i = 0; i < ln(x.list); i++) pack_of(li(x.list, i), own); if (x.own) pack_of(x.own, own); }
+    HD u32 spec_args(i32 e) const { return en(e).kind == E_SPEC ? en(e).decl : en(e).aux; }
+
+    // Of the specializations of template e that fit `args`, the most specialized one, or e itself. `out`: its own arguments.
+    NI i32 specialize(i32 e, u32 args_, u32 cls, u32& out) {
+        i32 best = -1; u32 bestp = 0; out = args_; const u32 kind = en(e).kind == E_CLASS ? E_SPEC : E_VARSPEC; const int pk = packi; packi = -1;
+        for (i32 i = find(en(e).scope, en(e).h); i >= 0; i = en(i).next) {
+            if (en(i).kind != kind || !spec_args(i) || (kind == E_SPEC && !en(i).body && find_body(i))) continue;
+            const u32 sb = bad; const char* sm = msg; bad = 0; const Ent& x = en(i); u32 p = spec_args(i); Scope s{ x.ntp ? i : -1, x.ntp ? holes(i) : 0, cls, x.ns };
+            u32 P = args(p, s); if (P) P = bind(e, P, cls, spec_args(i)); bool ok = P && !bad; u32 b[MAXT] = {}; u32 a = 0;
+            if (ok && !x.ntp) ok = P == args_;
+            else if (ok) {
+                ok = unify_list(P, args_, b); for (u32 j = 0; j < x.ntp && ok; j++) if (!b[j]) { if (tp(i, j).pack) b[j] = mk(K_PACK, 0, 0, mklist(b, 0)); else ok = false; }
+                for (u32 j = 0; j < x.ntp && ok; j++) if (tp(i, j).kind == 1) { b[j] = to_param(i, j, b, cls); ok = b[j] != 0; }
+                if (ok) { a = mklist(b, x.ntp); s.ta = a; p = spec_args(i); u32 Q = args(p, s); if (Q) Q = bind(e, Q, cls, p); ok = Q == args_ && !bad; } // fill in and compare: this is where SFINAE happens
+            }
+            bad = sb; msg = sm; if (!ok) continue;
+            if (best >= 0) { u32 c[MAXT] = {}; if (en(best).ntp == 0) continue; if (x.ntp && !unify_list(bestp, P, c)) continue; }
+            best = i; bestp = P; out = a;
+        }
+        packi = pk; return best < 0 ? e : best;
+    }
+    NI bool find_body(i32) const { return false; }
+    NI bool define(u32 t) { // finds the definition of a class type; false if there is none
+        if (D->sel[t]) return true; const Type x = ty(t); if (x.k != K_CLASS || x.dep) return false;
+        if (low()) { err(0, "templates nested too deeply"); return false; }
+        u32 a = 0; i32 d = (i32)x.a; if (en(d).flags & F_TEMPLATE) d = specialize(d, x.list, x.own, a);
+        if (stopped()) return false; if (!en(d).body) return false; D->selargs[t] = a; a_store(D->sel + t, (u32)d + 1); return true;
+    }
+
+    // ------------------------------------------------------------ names
+    NI Name apply(Name n, u32& p, const Scope& s) { // p at '<'
+        const u32 at = p; u32 a = args(p, s); if (bad) return { N_NONE, 0, -1, 0, 0 };
+        if (n.t && n.e < 0) { Type d = ty(n.t); if (d.k == K_TPARAM) { d.list = a; return { N_TYPE, mk(d), -1, 0, 0 }; } return { N_DEP, mk(K_DEP), -1, 0, 0 }; }
+        if (en(n.e).kind == E_FUNC) { n.kind = N_ENT; n.args = a; return n; }
+        a = bind(n.e, a, n.cls, at); if (!a) return { N_NONE, 0, -1, 0, 0 };
+        if (en(n.e).kind == E_CLASS) { n.t = mk(K_CLASS, (u32)n.e, 0, a, n.cls); n.kind = N_TYPE; return n; }
+        if (en(n.e).kind == E_TYPEDEF) { if (low()) { err(at, "templates nested too deeply"); return { N_NONE, 0, -1, 0, 0 }; } n.t = typedef_type(n.e, n.cls, a); n.kind = n.t ? N_TYPE : N_NONE; return n; }
+        n.kind = N_ENT; n.args = a; return n;
+    }
+    // The same name is often read again: as a template, then as a type, then in an expression. Without this memory
+    // the work would multiply with every level of A<B<C<...>>>.
+    NI Name name(u32& p, const Scope& s, bool type = false) {
+        Seen& c = seen[(p * 7 + s.ta + s.cls * 3 + (u32)packi) & 15];
+        if (c.p == p && c.s.te == s.te && c.s.ta == s.ta && c.s.cls == s.cls && c.s.ns == s.ns && c.packi == packi && (c.type == 2 || c.type == (u32)type)) { p = c.end; return c.n; }
+        const u32 at = p, b = bad; const bool two0 = two; two = false; const Name n = read_name(p, s, type); const u32 which = two ? (u32)type : 2; two |= two0; if (!b && !bad && !stopped() && n.kind) c = { at, p, s, packi, which, n }; return n;
+    }
+    NI Name read_name(u32& p, const Scope& s, bool type) {
+        Name cur{ N_NONE, 0, -1, 0, 0 }; bool first = true; const u32 at = p;
+        if (isk(p, h_typename)) { p++; type = true; }
+        if (isp(p, COLONS)) { cur = { N_NS, 0, -1, 0, 0 }; p++; first = false; }
+        for (;;) {
+            Name n{ N_NONE, 0, -1, 0, 0 };
+            if (isk(p, h_template)) p++;
+            if (first && isk(p, h_decltype)) { n = { N_TYPE, decl_type(p, s), -1, 0, 0 }; if (!n.t) return n; }
+            else {
+                if (!isid(p)) { err(p, "name expected"); return n; }
+                const u64 h = tk(p).h; const u32 a = isp(p + 1, '<') ? angles(p + 1) : 0; const bool more = isp(p + 1, COLONS) || (a && isp(a, COLONS)); p++;
+                n = first ? lookup(h, s, type || more) : cur.kind == N_NS ? in_ns(ns_scope(cur.e), h, type || more) : cur.kind == N_TYPE ? member(cur.t, h, type || more) : cur.kind == N_DEP ? cur : n;
+                if (bad) return { N_NONE, 0, -1, 0, 0 };
+                if (n.kind == N_DEP) { if (a && isp(p, '<')) { args(p, s); if (bad) return n; } }
+                else if (isp(p, '<') && a) {
+                    if (n.kind == N_TYPE && n.e >= 0 && en(n.e).kind == E_CLASS && (en(n.e).flags & F_TEMPLATE)) { n.kind = N_TMPL; n.t = 0; n.cls = ty(nocv(n.t ? n.t : 1)).own; } // the class's own name with other arguments
+                    if (n.kind == N_TMPL) n = apply(n, p, s); if (bad) return { N_NONE, 0, -1, 0, 0 };
+                }
+            }
+            if (!n.kind) { err(p - 1, "this name is not declared"); p = at; return n; }
+            if (isp(p, COLONS) && (isid(p + 1) || isp(p + 1, '~')) && n.kind != N_ENT && n.kind != N_VAL) { p++; cur = n; first = false; continue; }
+            return n;
+        }
+    }
+    NI u32 decl_type(u32& p, const Scope& s) { // decltype(...)
+        const u32 q = p + 2, e = tk(p + 1).match; p = e + 1; if (isk(q, h_auto)) return K_DAUTO;
+        u32 r = q; const u32 sb = bad; const char* sm = msg; bad = 0; Name n = isid(q) || isp(q, COLONS) ? name(r, s) : Name{ N_NONE, 0, -1, 0, 0 };
+        if (!bad && r == e && n.kind == N_ENT && en(n.e).kind == E_VAR) { bad = sb; msg = sm; return var_type(n); }
+        bad = sb; msg = sm; r = q; Val v = expr(r, s, 0); if (bad || r != e) return err(q, "decltype not understood"); if (ty(v.t).dep) return mk(K_DEP);
+        return v.cat == 1 ? mkref(v.t, false, q) : v.cat == 2 ? mkref(v.t, true, q) : v.t;
+    }
+
+    // ------------------------------------------------------------ types
+    NI u32 specs(u32& p, const Scope& s) { // the part of a type before * and &
+        u32 cv = 0, b = 0, t = 0; int lg = 0; bool un = false, si = false, sh = false, i = false;
+        for (;; p++) {
+            if (!isid(p)) break; const u64 h = tk(p).h;
+            if (h == h_const) cv |= 1; else if (h == h_volatile) cv |= 2;
+            else if (is_spec(p)) { if (isk(p, h_explicit) && isp(p + 1, '(')) p = tk(p + 1).match; }
+            else if (h == h_unsigned) un = true; else if (h == h_signed) si = true; else if (h == h_long) lg++; else if (h == h_short) sh = true; else if (h == h_int) i = true; else if (h == h___int64) { lg = 2; }
+            else if (h == h_char) b = K_CHAR; else if (h == h_bool) b = K_BOOL; else if (h == h_void) b = K_VOID; else if (h == h_float) b = K_FLOAT; else if (h == h_double) b = K_DOUBLE; else if (h == h_auto) b = K_AUTO;
+            else if (h == h_wchar_t) b = K_WCHAR; else if (h == h_char16_t) b = K_CHAR16; else if (h == h_char32_t) b = K_CHAR32;
+            else if (b || t || un || si || lg || sh || i) break;
+            else if (h == h_class || h == h_struct || h == h_union || h == h_enum) {
+                p++; if (isk(p, h_class) || isk(p, h_struct)) p++;
+                if (isp(p, '{')) { Name n = lookup(mix(0xA0A0, p), s, true); if (n.kind != N_TYPE) return err(p, "unnamed type not found"); t = n.t; p = tk(p).match; continue; }
+                Name n = name(p, s, true); if (n.kind != N_TYPE) return err(p, "type not found"); t = n.t;
+                if (isp(p, ':') || isp(p, '{') || isk(p, h_final)) { while (!isp(p, '{')) p++; p = tk(p).match + 1; } p--;
+            }
+            else if (h == h___underlying_type) { u32 q = p + 2; t = ptype(q, s); if (!t) return 0; p = tk(p + 1).match; if (!ty(t).dep) { t = underlying(t); if (!t) return err(q, "not an enum"); } else t = mk(K_DEP); }
+            else if (h == h_operator || h == h_sizeof || h == h_this || h == h_true || h == h_false || h == h_nullptr || h == h_noexcept || h == h_alignof || h == h_static_cast || h == h_new) return err(p, "type expected");
+            else { u32 q = p; Name n = name(q, s, true); if (bad) return 0; if (n.kind != N_TYPE && n.kind != N_DEP) return err(p, "this is not a type"); t = n.t; if (!t) return err(p, "this is not a type"); p = q - 1; if (ty(t).k == K_DEP && n.kind == N_DEP) t = mk(K_DEP); }
+        }
+        if (b == K_CHAR) t = un ? K_UCHAR : si ? K_SCHAR : K_CHAR; else if (b == K_DOUBLE && lg) t = K_LDOUBLE; else if (b) t = b;
+        else if (!t) { if (!(un || si || lg || sh || i)) return err(p, "type expected"); t = sh ? (un ? K_USHORT : K_SHORT) : lg > 1 ? (un ? K_ULLONG : K_LLONG) : lg ? (un ? K_ULONG : K_LONG) : un ? K_UINT : K_INT; }
+        return mkcv(t, cv);
+    }
+    HD bool memptr_at(u32 p) const { // C::* or C<A>::*
+        if (!isid(p) && !isp(p, COLONS)) return false; for (;;) { if (isp(p, COLONS)) { p++; if (isp(p, '*')) return true; continue; } if (!isid(p)) return false; p++; if (isp(p, '<')) { const u32 a = angles(p); if (!a) return false; p = a; } if (!isp(p, COLONS)) return false; }
+    }
+    NI u32 declarator(u32& p, u32 t, const Scope& s, u32& nm) { // the part of a type around the name
+        for (; t; ) {
+            if (isp(p, '*')) { t = mkptr(t, p); p++; } else if (isp(p, '&')) { t = mkref(t, false, p); p++; } else if (isp(p, ANDAND)) { t = mkref(t, true, p); p++; }
+            else if (isk(p, h_const)) { t = mkcv(t, 1); p++; } else if (isk(p, h_volatile)) { t = mkcv(t, 2); p++; }
+            else if (memptr_at(p)) { u32 q = p; Name n{ N_NONE, 0, -1, 0, 0 }; u32 r = p; while (!(isp(r, COLONS) && isp(r + 1, '*'))) { const u32 a = isp(r, '<') ? angles(r) : 0; r = a ? a : r + 1; } n = name(q, s, true); if (bad || (n.kind != N_TYPE && n.kind != N_DEP) || q != r) return err(p, "class expected"); Type m{}; m.k = K_MEMPTR; m.a = t; m.own = nocv(n.t); t = mk(m); p = r + 2; }
+            else break;
+        }
+        if (!t) return 0;
+        u32 inner = 0;
+        if (isp(p, '(') && (isp(p + 1, '*') || isp(p + 1, '&') || isp(p + 1, ANDAND) || memptr_at(p + 1) || (isid(p + 1) && isp(p + 2, ')') && isp(p + 3, '(') && nm != 0xFFFFFFFFu && !is_builtin_type(p + 1) && in_name(p + 1, s)))) { inner = p + 1; p = tk(p).match + 1; }
+        else if (isp(p, DOTS) && nm != 0xFFFFFFFFu) { p++; if (isid(p) && !isp(p + 1, COLONS)) { nm = p; p++; } }
+        else if (isid(p) && !isk(p, h_noexcept) && !isk(p, h_operator)) { nm = p; p++; if (isp(p, '<') && (isp(angles(p), '=') || isp(angles(p), '{') || isp(angles(p), ';'))) p = angles(p); }
+        t = suffix(p, t, s); if (!t) return 0;
+        if (inner) { u32 q = inner; t = declarator(q, t, s, nm); }
+        return t;
+    }
+    HD bool in_name(u32 p, const Scope&) const { return isp(p - 2, COLONS) || true; }
+    NI u32 suffix(u32& p, u32 t, const Scope& s) { // [N] and (parameters)
+        if (isp(p, '[')) {
+            const u32 e = tk(p).match; u32 q = p + 1; p = e + 1; Val v{ K_INT, 0, true, 0 }; if (q < e) { v = expr(q, s, 0); if (bad) return 0; } t = suffix(p, t, s); if (!t) return 0;
+            if (nocv(t) == K_VOID || isref(t) || ty(t).k == K_FUNC || ty(t).k == K_UARR) return err(e, "array of this type"); if (q > e) return 0; if (isp(e - 1, '[')) return mk(K_UARR, t);
+            if (ty(v.t).dep) { if (v.cat != 3) return mk(K_DEP); Type d{}; d.k = K_ARR; d.a = t; d.own = v.t; return mk(d); } if (!v.known || v.v <= 0) return err(e, "array length must be a positive constant"); return mk(K_ARR, t, (u32)v.v);
+        }
+        if (isp(p, '(')) {
+            const u32 e = tk(p).match; u32 a[MAXT], n = 0, fl = 0; const int pk = packi;
+            if (isk(p + 1, h_void) && p + 2 == e) p = e;
+            else for (p++; p < e && !bad;) {
+                if (isp(p, DOTS)) { fl |= FF_ELLIPSIS; break; }
+                u32 q = arg_end(p, e), z = p; for (; z < q && !isp(z, DOTS) && !isp(z, '='); z = skip(z)) if (isp(z, '<') && angles(z)) z = angles(z) - 1; int c = isp(z, DOTS) ? pack_len(p, z, s) : -1; if (c == -1 && isp(z, DOTS)) fl |= FF_ELLIPSIS;
+                for (int i = 0; i < (c >= 0 ? c : 1) && !bad; i++) { if (c >= 0) packi = i; u32 r = p, nm = 0, x = specs(r, s); if (x) x = declarator(r, x, s, nm); if (!x) return 0; if (n >= MAXT) return err(p, "too many parameters"); a[n++] = c == -2 ? mk(K_EXPAND, param_type(x)) : param_type(x); }
+                packi = pk; p = q + (isp(q, ',') ? 1 : 0);
+            }
+            if (bad) return 0; p = e + 1;
+            for (;; p++) { if (isk(p, h_const)) fl |= FF_CONST; else if (isk(p, h_volatile)) fl |= FF_VOLATILE; else if (isp(p, '&')) fl |= FF_LREF; else if (isp(p, ANDAND)) fl |= FF_RREF; else if (isk(p, h_noexcept)) { if (isp(p + 1, '(')) { u32 q = p + 2; Val v = expr(q, s, 0); if (bad) return 0; if (v.v) fl |= FF_NOEXCEPT; p = tk(p + 1).match; } else fl |= FF_NOEXCEPT; } else break; }
+            if (ty(t).k == K_FUNC || ty(t).k == K_ARR) return err(e, "function returning an array or a function");
+            return mk(K_FUNC, t, fl, mklist(a, n));
+        }
+        return t;
+    }
+    HD u32 param_type(u32 t) { const Type& x = ty(t); if (x.k == K_ARR || x.k == K_UARR) return mk(K_PTR, x.a); if (x.k == K_FUNC) return mk(K_PTR, t); return nocv(t); }
+    NI u32 ptype(u32& p, const Scope& s) { // a type without a name, as in a template argument or a cast
+        if (low()) { return err(p, "nested too deeply"); }
+        u32 t = specs(p, s), nm = 0xFFFFFFFFu; const u32 q = p; if (t) t = declarator(p, t, s, nm); if (t && nm != 0xFFFFFFFFu) t = err(q, "unexpected name in a type"); return t;
+    }
+    NI u32 underlying(u32 t) { t = nocv(t); if (ty(t).k != K_ENUM) return 0; const Ent& e = en((i32)ty(t).a); if (!e.init) return K_INT; u32 p = e.init; Scope s{ -1, 0, ty(t).own, e.ns }; return nocv(ptype(p, s)); }
+    NI u32 var_type(const Name& n) {
+        const Ent& x = en(n.e); if (x.kind == E_ENUMR) return mk(K_ENUM, x.aux, 0, 0, n.cls);
+        u32 a = n.args; i32 e = n.e; if (n.args && (x.flags & F_TEMPLATE)) e = specialize(n.e, n.args, n.cls, a);
+        Scope s = scope_of(e, n.cls, a); u32 p = en(e).type, nm = 0; const int pk = packi; packi = -1; u32 t = specs(p, s); if (t) { if (en(e).decl) p = en(e).decl; t = declarator(p, t, s, nm); } packi = pk;
+        if (t && (en(e).flags & F_CONSTEXPR)) t = mkcv(t, 1); return t;
+    }
+    NI Val var_value(const Name& n, u32 at) {
+        if (const Memo* m = recall(n.e, n.cls, n.args)) return { m->t, (u8)m->cat, m->known != 0, m->v }; if (later(n.e, n.cls, n.args, at)) return { 0, 0, false, 0 };
+        const Ent& x = en(n.e); Val v{ var_type(n), 1, false, 0 }; if (!v.t) return v; if (ty(v.t).dep) return v;
+        if (low()) { err(at, "nested too deeply"); return v; }
+        const int pk = packi; packi = -1;
+        if (x.kind == E_ENUMR) { v.cat = 0; v.known = true; v.v = x.npar; if (x.init) { Scope s{ -1, 0, n.cls, (i32)x.aux }; u32 p = x.init; Val i = expr(p, s, 1); v.known = i.known; v.v += i.v; } }
+        else if (cvof(v.t) & 1) {
+            u32 a = n.args; i32 e = n.e; if (n.args && (x.flags & F_TEMPLATE)) e = specialize(n.e, n.args, n.cls, a);
+            u32 p = en(e).init; Scope s = scope_of(e, n.cls, a);
+            if (p && is_scalar(v.t)) { const bool br = isp(p, '{'); if (br) p++; if (br && isp(p, '}')) v.known = true; else { Val i = expr(p, s, 1); if (!bad) { if (i.t && ty(i.t).dep) v.t = mk(K_DEP); v.known = i.known; v.v = fit(i.v, v.t); } } }
+        }
+        packi = pk; if (!bad && !stopped()) remember({ n.e, n.cls, n.args, v.t, v.cat, v.known, v.v }); return v;
+    }
+#include "expr.cuh"
+};

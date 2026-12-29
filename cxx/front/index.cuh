@@ -9,8 +9,8 @@ HD bool c_name(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 struct Lexer : Core {
     // Returns 0, or the number of the token with a bracket that has no partner.
     NI u32 run() {
-        const char* s = D->src; const u32 n = D->nsrc; u32 i = 0, k = 0, sp = 0, end = 0, st[512];
-        auto put = [&](u8 kind, u32 off, u32 len, u64 h) { Tok& t = D->tok[k]; t.kind = kind; t.off = off; t.len = len; t.h = h; t.match = 0; t.encl = sp ? st[sp - 1] : 0; t.adj = off == end; end = off + len; };
+        const char* s = D->src; const u32 n = D->nsrc; u32 i = 0, k = 0, sp = 0, end = 0, st[512]; u8 al = 0;
+        auto put = [&](u8 kind, u32 off, u32 len, u64 h) { Tok& t = D->tok[k]; t.kind = kind; t.off = off; t.len = len; t.h = h; t.match = 0; t.encl = sp ? st[sp - 1] : 0; t.adj = (u8)((off == end) | al); al = 0; end = off + len; };
         put(T_EOF, 0, 0, 0); k = 1; end = 1u << 31; // token 0 is unused, so 0 can mean "none"
         while (i < n && k + 2 < D->cap_tok) {
             char c = s[i];
@@ -35,6 +35,7 @@ struct Lexer : Core {
                 const bool prefix = (s[i] == '"' || s[i] == '\'') && (h == h_L || h == h_u8 || h == h_u || h == h_U);
                 if (!prefix) {
                     if (h == h___pragma || h == h___declspec || h == h___attribute__ || h == h__Pragma || h == h_alignas) { // carries no meaning here
+                        u32 q = i; while (s[q] == ' ' || s[q] == '(') q++; if (h == h_alignas || (h == h___declspec && s[q] == 'a' && s[q + 1] == 'l' && s[q + 2] == 'i')) al = 2;
                         u32 d = 0; for (; i < n; i++) { if (s[i] == '(') d++; else if (s[i] == ')' && !--d) { i++; break; } } continue;
                     }
                     if (h == h___cdecl || h == h___stdcall || h == h___fastcall || h == h___vectorcall || h == h___thiscall || h == h___clrcall || h == h___ptr64 || h == h___ptr32 || h == h___unaligned || h == h___restrict || h == h___w64 || h == h___extension__) continue;
@@ -151,7 +152,7 @@ struct Index : Core {
         ent(f, w); return p;
     }
     NI u32 klass(u32 p, Ent c, Where& w, bool& defined) { // p at class, struct or union
-        const u32 key = p; defined = false; c.kind = E_CLASS; c.type = key; if (isk(p, h_union)) c.flags |= F_UNION; p++;
+        const u32 key = p; defined = false; c.kind = E_CLASS; c.type = key; if (isk(p, h_union)) c.flags |= F_UNION; if (tk(p).adj & 2 || tk(p + 1).adj & 2) c.flags |= F_ALIGNED; p++;
         if (isp(p, '{')) { c.name = 0; c.h = mix(0xA0A0, p); }
         else {
             while (isid(p) && isp(p + 1, COLONS)) p += 2; // A::B: a nested class defined outside
@@ -195,7 +196,7 @@ struct Index : Core {
         const u32 first = p;
         if (isp(p, ';')) return p + 1;
         if ((isk(p, h_public) || isk(p, h_private) || isk(p, h_protected)) && isp(p + 1, ':')) return p + 2;
-        if (isk(p, h_static_assert)) return past(p, ';') + 1;
+        if (isk(p, h_static_assert)) { Ent a{}; a.kind = E_ASSERT; a.name = p; a.init = p + 2; ent(a, w, false); return past(p, ';') + 1; }
         Ent e{}; e.flags = w.flags;
         if (isk(p, h_inline) && isk(p + 1, h_namespace)) { p++; e.flags |= F_INLINE; }
         if (isk(p, h_namespace)) {
@@ -275,7 +276,7 @@ struct Index : Core {
                         else {
                             u64 op = tk(q).h; if (isp(q, '(') || isp(q, '[')) q++; // operator() and operator[]
                             if (isid(q) && isp(q + 1, '[')) { op = mix(op, '['); q += 2; }
-                            if (isp(q, '>') && isp(q + 1, '>') && tk(q + 1).adj) { op = P2('>', '>'); q++; } else if (isp(q, '>') && isp(q + 1, P2('>', '=')) && tk(q + 1).adj) { op = P3('>', '>', '='); q++; }
+                            if (isp(q, '>') && isp(q + 1, '>') && (tk(q + 1).adj & 1)) { op = P2('>', '>'); q++; } else if (isp(q, '>') && isp(q + 1, P2('>', '=')) && (tk(q + 1).adj & 1)) { op = P3('>', '>', '='); q++; }
                             f.h = h_oper(op); q++;
                         }
                         if (isp(q, '<')) { const u32 a = angles(q); if (a) q = a; }

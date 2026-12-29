@@ -13,6 +13,8 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUD
     foreach ($l in (cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && set")) { $i = $l.IndexOf("="); if ($i -gt 0) { [Environment]::SetEnvironmentVariable($l.Substring(0, $i), $l.Substring($i + 1), "Process") } }
 }
 New-Item -ItemType Directory -Force (Join-Path $root "build") | Out-Null
+$out = Join-Path $root ("build\$Name" + $(if ($HostOnly) { ".cpu.exe" } else { ".exe" }))
+if (Test-Path $out) { Remove-Item $out -ErrorAction Stop } # after a failed build, no old program may be left to test
 if ($HostOnly) {
     & cl.exe /nologo /O2 /std:c++17 /EHsc /bigobj /F 67108864 /TP "$PSScriptRoot\$Name.cu" "/Fo$root\build\$Name.cpu.obj" "/Fe$root\build\$Name.cpu.exe"
 } else {

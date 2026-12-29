@@ -22,8 +22,11 @@ Two ideas make C++ fit on a GPU:
 | Step | State |
 |---|---|
 | Overloads, classes, destructors, virtual calls, simple templates | done in `prototype.cu` |
-| Namespaces, nested types, partial specialization, SFINAE, parameter packs, `constexpr` | next |
-| Microsoft's `<type_traits>` | |
+| Reading all declarations of Microsoft's `<vector>` | done in `front.cu` |
+| Namespaces, nested types, partial specialization, SFINAE, parameter packs, constants | done in `front.cu`, for types and constants |
+| Microsoft's `<type_traits>` | about 50 of its checks and conversions, on up to 53 types, answer the same as Microsoft's compiler |
+| Choosing between functions: argument deduction, overloads, constructors, `constexpr` functions | next |
+| Writing C from the new front end | |
 | Microsoft's `<vector>`, first with exceptions turned off | |
 | Exceptions, Microsoft's class layout and function names | |
 | Microsoft's `<iostream>` | |
@@ -33,10 +36,28 @@ Two ideas make C++ fit on a GPU:
 ```powershell
 powershell -ExecutionPolicy Bypass -File cxx\build.ps1
 python cxx\test.py
+
+powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Name front
+powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Name front -HostOnly
+python cxx\test_meta.py
 ```
 
 The tests need `build\gpu2exe.exe`. Every program in `tests` is also built with Microsoft's compiler, and the output
 must be identical. Programs named `x_*` are not valid C++ and must be rejected.
+
+`test_meta.py` tests the new front end, on the CPU and on the GPU. It checks every `static_assert` in `tests/meta` and
+asks 10,220 questions about Microsoft's `<type_traits>`; the right answers come from Microsoft's compiler. A second
+copy has every answer wrong, and there all of them must fail.
+
+The front end reports what it cannot do yet as an error, never as a guess. Still missing around types: constructors and
+conversions written by the user, `noexcept(...)` of an expression, calls that need a choice between functions, classes
+with bit-fields or `alignas`.
+
+## Deep templates
+
+GPU threads have a small stack (32 KB here), and templates can need each other in long chains. A thread that has used
+half of its stack puts the next constant or alias in a shared table and stops. Another thread works it out in the next
+wave, and then the first one runs again. Endless recursion ends after 100 waves with an error.
 
 ## Speed
 
@@ -50,3 +71,13 @@ RTX 3060 Ti against one core of a Ryzen 5 5500, both running the prototype's own
 
 With about 1,400 functions the CPU core is slightly faster. Splitting the text into tokens is slow in the prototype
 (620 ms) because it uses a single GPU thread there; gpu2exe itself does this step in parallel.
+
+The new front end does not beat one CPU core yet. Same code on both, five runs each:
+
+| | GPU | One CPU core |
+|---|---:|---:|
+| 10,220 questions about `<type_traits>` | 22 to 28 ms | 19 ms |
+| Reading the 11,568 declarations of `<vector>` | 35 ms (one run) | 6 ms (one run) |
+| Splitting `<vector>` into 217,306 tokens (one GPU thread) | 204 ms (one run) | 4 ms (one run) |
+
+Long chains of templates are the worst case, because only one thread has work.
