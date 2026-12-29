@@ -77,7 +77,15 @@ Ryzen 5 5500:
 | mbedTLS | 1.11 s | 0.40 s | 0.51 s |
 | SQLite | 0.85 s | 0.39 s | 0.45 s |
 
-The background process uses up to about 4.5 GB of graphics memory. It stops with `--server-stop`, or after 15 minutes without
+When **every** file has changed, nothing can be skipped and both compilers have to build everything again:
+
+| Project | gpu2exe, background | Microsoft `cl /Od` |
+|---|---:|---:|
+| Lua | **0.39 s** | 0.62 s |
+| mbedTLS | **0.67 s** | 1.34 s |
+| SQLite | **0.47 s** | 0.86 s |
+
+The background process uses about 4.5 GB of graphics memory, and up to 7 GB after several large projects. It stops with `--server-stop`, or after 15 minutes without
 a compile.
 
 **How fast the resulting programs run:**
