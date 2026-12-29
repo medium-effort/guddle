@@ -69,6 +69,10 @@ def main():
         front = BUILD / f"{a.front}.cpu.exe"
     print(f"testing {front.name}{' --cpu' if a.cpu and not front.stem.endswith('.cpu') else ''}")
     tests = [t for t in sorted((HERE / "tests").glob("*.cpp")) if not a.names or any(n in t.stem for n in a.names)]
+    if a.front == "prototype" and not a.names:  # h_* and later are for the new front end, which is not finished
+        later = [t for t in tests if t.stem[0] >= "h" and not t.stem.startswith("x_")]
+        tests = [t for t in tests if t not in later]
+        print(f"left out: {len(later)} tests for the unfinished new front end")
     env = msvc_env()
     os.environ["PATH"] = env.get("Path", env.get("PATH", ""))
     # Two at a time on the GPU: each run reserves over a gigabyte of its memory.

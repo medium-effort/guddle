@@ -22,15 +22,22 @@ Afterwards, 288,000 random `#if` conditions gave the same answers as Microsoft's
 compiling, removes unneeded work, makes calls shorter and turns dense `switch` statements into jump tables. Programs run up
 to 2.6 times as fast as before. SQLite's main file takes about 0.1 s longer to compile.
 
+**The optimizer does more, in less time.**
+
+- Small functions are placed directly where they are called.
+- Registers are given to variables for the part of a function where they are used, not for all of it, and there are more
+  registers to give.
+- Rotations, addresses and multiplications by constants take fewer instructions.
+- Very long functions are handled by 256 GPU threads instead of 32. They used to keep the whole GPU waiting.
+
 All measurements: [benchmarks.md](benchmarks.md). How it works: [development.md](development.md).
 
 ## Next
 
-1. **Faster programs.** `cl /O2` is still about twice as fast. Not done yet:
-   - putting small functions directly where they are called
+1. **Faster programs.** `cl /O2` still makes clearly faster ones. Not done yet:
    - moving work out of loops, and reusing values that were already calculated
    - dividing by a constant without a division
-   - giving registers to variables per part of a function, instead of for the whole function
+   - respecting `noinline`, which is ignored now: results stay correct, but the function can be copied to its callers
    - using the processor's vector instructions
 2. **Errors for more invalid C**, such as `p->(x)`, which is accepted now.
 3. **Less time around the GPU.** For SQLite, the GPU works for 0.32 s of the 0.85 s. The rest is starting CUDA, reading

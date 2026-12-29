@@ -99,12 +99,16 @@ a compile.
 gpu2exe has an optimizer that runs on the GPU. Its programs are as fast as with `cl /Od` or faster, but still take 1.7 to
 2.1 times as long as with `cl /O2`.
 
+These tables were measured before the latest work on the optimizer (small functions placed at their calls, better use of
+registers). New measurements will follow.
+
 How this was measured: [docs/benchmarks.md](docs/benchmarks.md).
 
 ### Known limits
 
 - C99, C11 and common GNU extensions only.
-- The optimizer always runs and is much simpler than that of `cl /O2`. Options such as `-O0` and `-O2` change nothing.
+- The optimizer always runs and is much simpler than that of `cl /O2`. Options such as `-O0` and `-O2` change nothing,
+  and `noinline` is ignored.
 - It does not reject all invalid C. Test your code with another compiler too.
 - Not supported: SSE/AVX intrinsics, computed `goto`, 128-bit division, weak symbols, `u""` and `U""`
   strings, importing variables with `__declspec(dllimport)`, `#pragma comment(lib, ...)`.
@@ -119,8 +123,9 @@ How this was measured: [docs/benchmarks.md](docs/benchmarks.md).
 |---|---|
 | Stay ready in the background | done |
 | Faster and more correct preprocessor | done |
-| An optimizer on the GPU | done, first version |
-| Faster programs, and errors for more invalid C | next |
+| An optimizer on the GPU | done |
+| Small functions placed directly at their calls | done |
+| Even faster programs, and errors for more invalid C | next |
 
 Details: [docs/c-progress.md](docs/c-progress.md). To work on the compiler yourself: [docs/development.md](docs/development.md).
 

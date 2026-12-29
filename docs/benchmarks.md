@@ -3,6 +3,8 @@
 Measured on 2026-12-29 on one computer: Ryzen 5 5500 (6 cores, 12 threads), RTX 3060 Ti (8 GB),
 Windows 11, CUDA 12.8, Visual Studio 2022 (MSVC 14.44), TinyCC 0.9.28rc.
 
+These numbers are from before the latest work on the optimizer, see [c-progress.md](c-progress.md). New ones will follow.
+
 ## From source files to an .exe
 
 Total time of one command, including starting the compiler and linking. Lower is better.

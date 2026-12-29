@@ -9,7 +9,8 @@ gpucc's documentation of the original design is in [upstream](upstream/README.md
 |---|---|---:|
 | `frontend.cu`, `gpu_preprocess.cuh`, `gpu_lexer.cuh` | preprocessor and lexer | 1.7 min |
 | `arch_d.cu`, `gpu_func_codegen.cuh`, `gpu_parse_lean.cuh` | declarations, parser, intermediate code | 2.3 min |
-| `optimize.cu` | optimizer, machine code | 25 s |
+| `inline_calls.cu` | places small functions at their calls | 20 s |
+| `optimize.cu` | optimizer, machine code | 50 s |
 | `main.cu`, `host_vfs.hpp` | command line, reading files | 20 s |
 | `host_server.cpp` | background process | seconds |
 | `host_coff.cpp`, `host_link.cpp`, `host_asm_emit.hpp` | object files, linking, inline assembly | seconds |
@@ -20,7 +21,7 @@ The parts compile at the same time, so a full build takes about 2 minutes. To re
 powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only optimize,main"
 ```
 
-`-Only` does not notice changed headers. `gpu_ir.cuh` and `gpu_x86_enc.cuh` are used by `arch_d` and `optimize`,
+`-Only` does not notice changed headers. `gpu_ir.cuh` and `gpu_x86_enc.cuh` are used by `arch_d`, `inline_calls` and `optimize`,
 `common.cuh` by all.
 
 ## CUDA settings that matter
@@ -35,8 +36,11 @@ Found by measuring, with CUDA 12.8 on one RTX 3060 Ti:
   each step with `clock64()` showed it.
 - **Look again only at what changed.** The analysis of which registers are still needed keeps a list of blocks and
   skips every block whose successors stayed the same.
-- **Small functions run side by side, a large one runs alone.** The largest function often decides the total time, so
-  measure with SQLite's `sqlite3VdbeExec` or Lua's `luaV_execute`, not only with many small functions.
+- **Give long functions more threads.** Three functions of SQLite took as long as the other 2500 together, because one
+  warp of 32 threads handled each function. Functions of 1000 operations or more now get 256 threads.
+- **Shared memory decides how many functions run at the same time.** A table of 20 KB in shared memory left room for only
+  three groups of threads per processor. In normal GPU memory it is slower to read, but the total is much faster.
+- **The largest function often decides the total time,** so measure with SQLite's `sqlite3VdbeExec` or Lua's `luaV_execute`, not only with many small functions.
 - **Starting CUDA takes longer than compiling a small file.** That is what the background process is for.
 
 ## The optimizer
@@ -49,9 +53,13 @@ The parser writes simple code: every value goes through RAX and the stack. `opti
 | 1 | `stack_to_registers`: pushed values and call arguments use free registers |
 | 2 | `forward`: copies, constants and addresses move to where they are used |
 | 4 | `coalesce`: a value is computed in the register where it ends up |
-| 8 | `promote_locals`: the most used local variables get registers that calls preserve |
+| 8 | `promote_locals`: local variables get registers. Variables that are never needed at the same time can share one |
 | 16 | `simplify_calls`: the stack is aligned once per function |
 | 32 | `simplify_jumps`: jumps to jumps, and jumps to the next instruction |
+
+Before that, `inline_calls.cu` copies small functions to the places that call them. `GPU2EXE_INLINE=0` turns this off.
+Its default is `1,200,40,3000`: one round, at most 200 operations for a function without calls and 40 for one with calls,
+and at most 3000 operations added to one caller.
 
 Rules that must hold, because every step relies on them:
 
@@ -59,6 +67,8 @@ Rules that must hold, because every step relies on them:
   mark that with `extend`.
 - Each lane works on its own piece of a function and changes nothing outside it. A piece can start in the middle of a
   statement, so it may not assume anything about earlier code.
+- An operation may not move past a jump if the other side of the jump can need its result.
+- The result may not depend on how many lanes work on a function: that is 32 or 256.
 - A register that holds a local variable has the variable's upper bits (zeros or sign) at the end of each
   statement, not in the middle of one.
 - Functions with inline assembly are left alone. Functions that call `setjmp` keep their variables in memory.
@@ -73,6 +83,7 @@ If a program differs:
 
 1. Set `GPU2EXE_PASSES` to a sum of the numbers above, to find the step. 0 turns the optimizer off, 127 is everything.
    Stop the background process first: it only reads the variable when it starts.
+   `GPU2EXE_LONG` is the number of operations from which a function gets 256 threads: 0 means all, 99999999 none.
 2. Put `__asm__ __volatile__("");` at the start of functions. That keeps one function out of the optimizer, so it shows
    which one goes wrong.
 3. Remove lines for as long as the result stays wrong, then look at the machine code with `dumpbin /disasm`.
