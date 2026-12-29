@@ -1,0 +1,170 @@
+// Writes function trees as C. Every piece of the output (a type, a prototype, a function) is written by its own thread:
+// once to count its length and to mark what else it needs, and once more, at its place in the output.
+// Names in the output: C12 struct, t12 other type, f12 function, g12 variable, m12 field, b0 base, v3 local.
+#pragma once
+#include "sema.cuh"
+
+struct Out { char* text; u32 *ref, *used, *tag, *depth; }; // text: null while counting. ref: per instance; per type: used: must be defined, tag: is named, depth: comes after types of lower depth
+enum PieceKind : u32 { P_TAG, P_TYPE, P_PROTO, P_BODY, P_START };
+
+struct Print : Sema {
+    Out O; u32 pos, cur; // cur: the instance that is being written
+    HD void c(char x) { if (O.text) O.text[pos] = x; pos++; }
+    NI void s(const char* x) { while (*x) c(*x++); }
+    NI void num_(u64 v) { char b[20]; int n = 0; do b[n++] = (char)('0' + v % 10); while (v /= 10); while (n) c(b[--n]); }
+    HD void id(char k, u32 n) { c(k); num_(n); }
+    HD void src(u32 from, u32 n) { for (u32 i = 0; i < n; i++) c(D->src[from + i]); }
+    HD void mark(u32* p, u32 i) { if (!O.text && !a_load(p + i)) a_cas(p + i, 0, 1); }
+
+    // ------------------------------------------------------------ types
+    NI void need(u32 t) { // t is used by value: its definition must come before
+        for (;;) { const Type& x = ty(t); switch (x.k) {
+            case K_CV: t = x.a; continue; case K_CLASS: mark(O.tag, t); mark(O.used, t); return; case K_ARR: case K_UARR: case K_FUNC: mark(O.used, t); return;
+            case K_PTR: case K_LREF: case K_RREF: { t = nocv(x.a); if (ty(t).k == K_CLASS) { mark(O.tag, t); return; } continue; }
+            default: return; } }
+    }
+    NI void type(u32 t) {
+        need(t); u32 stars = 0; bool vol[8] = {}; for (;;) { const Type& x = ty(t); if (x.k == K_CV) { if ((x.n & 2) && stars < 8) vol[stars] = true; t = x.a; } else if (x.k == K_PTR || x.k == K_LREF || x.k == K_RREF) { stars++; t = x.a; } else break; }
+        const Type& x = ty(t);
+        switch (x.k) {
+        case K_VOID: case K_NULLPTR: s("void"); break; case K_BOOL: s("_Bool"); break; case K_CHAR: s("char"); break; case K_SCHAR: s("signed char"); break; case K_UCHAR: s("unsigned char"); break;
+        case K_WCHAR: case K_CHAR16: case K_USHORT: s("unsigned short"); break; case K_SHORT: s("short"); break; case K_INT: s("int"); break; case K_CHAR32: case K_UINT: s("unsigned int"); break; case K_LONG: s("long"); break; case K_ULONG: s("unsigned long"); break;
+        case K_LLONG: s("long long"); break; case K_ULLONG: s("unsigned long long"); break; case K_FLOAT: s("float"); break; case K_DOUBLE: case K_LDOUBLE: s("double"); break;
+        case K_CLASS: tagname(t); break; case K_ENUM: type(underlying(t)); break; case K_ARR: case K_UARR: case K_FUNC: id('t', t); break;
+        default: err(1, "a type that cannot be written yet"); }
+        if (x.k == K_NULLPTR) c('*'); for (u32 i = stars;; i--) { if (i < 8 && vol[i]) s(" volatile"); if (!i) break; c('*'); }
+    }
+    HD void tagname(u32 t) { s(en((i32)ty(t).a).flags & F_UNION ? "union " : "struct "); id('C', t); }
+    HD void param(u32 t) { type(t); if (!isref(t) && by_ptr(t)) c('*'); }
+    NI void signature(u32 r, u32 self_, u32 list, u32 flags) { // (parameters) without names, as in a prototype
+        bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; c('('); if (!isref(r) && by_ptr(r)) { sep(); type(r); c('*'); } if (self_) { sep(); if (self_ == K_VOID) s("void*"); else { type(self_); c('*'); } }
+        for (u32 i = 0; i < ln(list); i++) { sep(); param(li(list, i)); } if (flags & FF_ELLIPSIS) { if (any) s(", ..."); } else if (!any) s("void"); c(')');
+    }
+    HD void rtype_(u32 r) { if (!isref(r) && by_ptr(r)) s("void"); else type(r); }
+    NI u32 depth_of(u32 t) const { // a type that contains t comes after types of this depth
+        for (;;) { const Type& x = ty(t); switch (x.k) { case K_CV: t = x.a; continue; case K_CLASS: case K_ARR: case K_UARR: case K_FUNC: return O.depth[t]; case K_PTR: case K_LREF: case K_RREF: t = nocv(x.a); if (ty(t).k == K_CLASS) return 0; continue; default: return 0; } }
+    }
+    template <class F> HD void parts(u32 t, F f) { // the types that a struct, array or function type is made of
+        const Type x = ty(t); if (x.k == K_ARR || x.k == K_UARR) { f(x.a, 0, 0); return; } if (x.k == K_FUNC) { if (is_class(x.a)) mark(O.tag, nocv(x.a)); else f(x.a, 0, 0); for (u32 i = 0; i < ln(x.list); i++) { const u32 p = li(x.list, i); if (is_class(p)) mark(O.tag, nocv(p)); else f(p, 0, 0); } return; }
+        const i32 d = def_of(t); if (d < 0) return; u32 b[8]; const u32 n = bases(t, b); u32 o[8]; layout(b, n, o); for (u32 i = 0; i < n; i++) if (!is_empty(b[o[i]])) f(b[o[i]], 1, o[i]); for (i32 m = next_field(en(d).child); m >= 0; m = next_field(en(m).sib)) { const u32 ft = var_type(field_name(m, t)); if (!ft) return; f(ft, 2, (u32)m); }
+    }
+    NI void expand(u32 t) { a_store(O.used + t, 2); parts(t, [&](u32 p, u32, u32) { need(p); }); }
+    NI bool deeper(u32 t) { u32 d = 0; parts(t, [&](u32 p, u32, u32) { const u32 k = depth_of(p); if (k > d) d = k; }); if (d + 1 <= O.depth[t]) return false; O.depth[t] = d + 1; return true; }
+    NI void define_type(u32 t) {
+        const Type x = ty(t); if (x.k == K_ARR || x.k == K_UARR) { s("typedef "); type(x.a); c(' '); id('t', t); c('['); if (x.k == K_ARR) num_(x.n); s("];\n"); return; }
+        if (x.k == K_FUNC) { s("typedef "); rtype_(x.a); c(' '); id('t', t); signature(x.a, 0, x.list, x.n); s(";\n"); return; }
+        const i32 d = def_of(t); if (d < 0) return; if (en(d).flags & F_ALIGNED) { err(en(d).name, "alignas is not supported yet"); return; } tagname(t); s(" { "); bool any = false, pb = false; u32 b[8]; const u32 n = bases(t, b); for (u32 i = 0; i < n; i++) pb |= poly(b[i]); if (poly(t) && !pb) { s("void** vp; "); any = true; }
+        parts(t, [&](u32 p, u32 what, u32 k) {
+            any = true; if (what == 1) { type(p); c(' '); id('b', k); s("; "); return; } const Ent& m = en((i32)k); type(p); c(' ');
+            if (m.bits) { const u32 w = bit_width((i32)k, t); if (w) id('m', k); s(" : "); num_(w); } else id('m', k); s("; "); });
+        if (!any) s("char e; "); s("};\n");
+    }
+
+    // ------------------------------------------------------------ expressions
+    NI void oper(u32 o) { for (; o; o >>= 8) c((char)(o & 255)); }
+    HD i64 value_of(const Node& x) const { return (i64)((u64)x.a | (u64)x.b << 32); }
+    NI void integer(u32 t, i64 v) {
+        const u32 k = ty(nocv(t)).k; if (k == K_PTR || k == K_NULLPTR) { s("(("); type(t); c(')'); num_((u64)v); s("ULL)"); return; } if (is_float(t)) { s(k == K_FLOAT ? "0.0f" : "0.0"); return; }
+        const u32 u = k == K_ENUM ? underlying(t) : nocv(t); const bool us = u == K_UINT || u == K_ULONG || u == K_ULLONG || u == K_CHAR32; const char* end = u == K_ULLONG ? "ULL" : u == K_LLONG ? "LL" : u == K_ULONG ? "UL" : u == K_LONG ? "L" : us ? "U" : "";
+        if (us || v >= 0) { num_((u64)v); s(end); return; } const bool low_ = u == K_LLONG ? v == INT64_MIN : v == -2147483647LL - 1; s("(-"); num_(low_ ? 0 - (u64)(v + 1) : 0 - (u64)v); s(end); if (low_) s("-1"); c(')');
+    }
+    NI void string(u32 p, u32 n) { // neighbouring strings are one string
+        for (u32 i = 0; i < n; i++, p++) {
+            const Tok& t = tk(p); if (i) c(' '); const char* x = D->src + t.off; u32 k = 0; while (x[k] != '"') { if (x[k] != 'R' && x[k] != '8' && !(x[k] == 'u' && x[k + 1] == '8')) c(x[k]); k++; } const bool raw = k && x[k - 1] == 'R';
+            if (!raw) { src(t.off + k, t.len - k); continue; } u32 a = k + 1, z = t.len - 1; while (x[a] != '(') a++, z--; a++; z--; c('"'); // R"d(...)d"
+            for (; a < z; a++) { const u8 y = (u8)x[a]; if (y == '\r') continue; if (y == '"' || y == '\\' || y < 32 || y == '?') { c('\\'); c((char)('0' + (y >> 6))); c((char)('0' + (y >> 3 & 7))); c((char)('0' + (y & 7))); } else c((char)y); } c('"');
+        }
+    }
+    HD void list_(u32 n) { for (; n; n = nd(n).next) { expr_(n); if (nd(n).next) s(", "); } }
+    HD void fname(u32 i) { mark(O.ref, i); const Inst& I = D->inst[i]; if (I.args < SPECIAL && en(I.ent).h == h_main && en(I.ent).scope == GLOBAL) s("main"); else if (helper(I)) src(tk(en(I.ent).name).off, tk(en(I.ent).name).len); else id('f', i); }
+    HD void target(u32 n) { if (nd(n).op == X_DEREF) expr_(nd(n).a); else { c('&'); expr_(n); } } // the address of n
+    NI void library(u32 w) { const char* n[] = { "malloc", "free", "memcpy", "memset", "strlen", "gx_wcslen", "memcmp", "memchr", "gx_wmemchr", "gx_wmemcmp", "gx_inf", "gx_inff", "gx_nan", "gx_nanf", "gx_nans", "gx_nansf" }; s(n[w]); } // gx_: see helpers() in main.cuh
+    // Functions that Microsoft's compiler replaces by an instruction. helpers() in main.cuh has them as C, under their own names.
+    NI bool helper(const Inst& I) const {
+        if (I.root || I.args || I.cls || (I.ent & EMIT)) return false; const Ent& x = en(I.ent); if (x.kind != E_FUNC || !(x.flags & F_EXTC)) return false; const char* a[] = { "_Interlocked", "__iso_volatile_", "_BitScan", "_ReadWriteBarrier", "_byteswap_" }; const char* p = D->src + tk(x.name).off;
+        for (const char* q : a) { u32 i = 0; while (q[i] && q[i] == p[i]) i++; if (!q[i]) return true; } return false;
+    }
+    NI void expr_(u32 n) {
+        if (low()) { err(1, "nested too deeply"); return; } if (!n) { c('0'); return; } const Node& x = nd(n); if (x.t && !O.text) need(x.t);
+        switch (x.op) {
+        case X_ICE: c('0'); return;
+        case X_INT: integer(x.t, value_of(x)); return;
+        case X_TOK: { const Tok& t = tk(x.a); for (u32 i = 0; i < t.len; i++) if (D->src[t.off + i] != '\'') c(D->src[t.off + i]); return; }
+        case X_STR: string(x.a, x.b); return;
+        case X_LOCAL: vname(x.b ? 'o' : 'v', x.a); return;
+        case X_GLOBAL: mark(O.ref, x.a); id('g', x.a); return;
+        case X_FN: fname(x.a); return;
+        case X_SELF: s("self"); return;
+        case X_UN: c('('); oper(x.c); c(' '); expr_(x.a); c(')'); return;
+        case X_POST: c('('); expr_(x.a); oper(x.c); c(')'); return;
+        case X_BIN: case X_ASSIGN: c('('); expr_(x.a); c(' '); oper(x.c); c(' '); expr_(x.b); c(')'); return;
+        case X_COND: c('('); expr_(x.a); s(" ? "); expr_(x.b); s(" : "); expr_(x.c); c(')'); return;
+        case X_COMMA: c('('); expr_(x.a); s(", "); expr_(x.b); c(')'); return;
+        case X_CALL:
+            if (x.a) expr_(x.a); else library(x.c - 1); c('('); list_(x.b); c(')'); return;
+        case X_FIELD: expr_(x.a); s(".m"); num_(x.b); return;
+        case X_BASE: if (x.c) { s("(*("); type(nocv(x.t)); s("*)"); target(x.a); c(')'); } else { expr_(x.a); s(".b"); num_(x.b); } return;
+        case X_DEREF: if (nd(x.a).op == X_ADDR) { expr_(nd(x.a).a); return; } s("(*"); expr_(x.a); c(')'); return;
+        case X_ADDR: if (nd(x.a).op == X_DEREF) { expr_(nd(x.a).a); return; } s("(&"); expr_(x.a); c(')'); return;
+        case X_CAST: if (!x.t) { expr_(x.a); return; } if (nocv(x.t) == K_BOOL) { s("(("); expr_(x.a); s(") != 0)"); return; } s("(("); type(x.t); c(')'); expr_(x.a); c(')'); return;
+        case X_ZERO: s("memset("); target(x.a); s(", 0, sizeof("); type(nocv(x.t)); s("))"); return;
+        case X_COPYSTR: { const Type& A = ty(nocv(x.t)); const u32 have = ty(nocv(nd(x.b).t)).n; s("(memset("); target(x.a); s(", 0, sizeof("); type(nocv(x.t)); s(")), memcpy("); target(x.a); s(", "); expr_(x.b); s(", "); num_((u64)(have < A.n ? have : A.n) * bits_of(ty(nocv(A.a)).k)); s("))"); return; }
+        case X_HOLE: if (!x.a) err(1, "internal error: a value without a place"); else expr_(x.a); return;
+        case X_VPTR: s("(*(void***)"); target(x.a); c(')'); return;
+        case X_VTABLE: mark(O.ref, x.a); id('g', x.a); return;
+        case X_SLOT: s("(("); rtype_(x.t); s("(*)"); signature(x.t, K_VOID, x.c, 0); s(")(*(void***)"); target(x.a); s(")["); num_(x.b); s("])"); return;
+        }
+        err(1, "internal error: this expression cannot be written");
+    }
+
+    // ------------------------------------------------------------ statements and functions
+    HD void vname(char k, u32 l) { if (nd(l).c & LF_STATIC) { c('s'); num_(cur); c('_'); } id(k, nd(l).d); } // static variables stand outside the function, for the code that destroys them
+    NI void stmts(u32 n) {
+        for (; n && !bad; n = nd(n).next) {
+            if (low()) { err(1, "nested too deeply"); return; } const Node& x = nd(n);
+            switch (x.op) {
+            case S_EXPR: if (x.a) { expr_(x.a); s(";\n"); } break;
+            case S_IF: s("if ("); expr_(x.a); s(") {\n"); stmts(x.b); c('}'); if (x.c) { s(" else {\n"); stmts(x.c); c('}'); } c('\n'); break;
+            case S_WHILE: s("while ("); expr_(x.a); s(") {\n"); stmts(x.b); s("}\n"); break;
+            case S_DO: s("do {\n"); stmts(x.b); s("} while ("); expr_(x.a); s(");\n"); break;
+            case S_FOR: s("for (; "); if (x.b) expr_(x.b); s("; "); if (x.c) expr_(x.c); s(") {\n"); stmts(x.d); s("}\n"); break;
+            case S_RET: s("return"); if (x.a) { c(' '); expr_(x.a); } s(";\n"); break;
+            case S_BREAK: s("break;\n"); break; case S_CONT: s("continue;\n"); break;
+            case S_BLOCK: s("{\n"); stmts(x.a); s("}\n"); break;
+            case S_SWITCH: s("switch ("); expr_(x.a); s(") {\n"); stmts(x.b); s("}\n"); break;
+            case S_CASE: s("case "); expr_(x.a); s(":;\n"); break; case S_DEFAULT: s("default:;\n"); break;
+            case S_ONCE: s("if (!"); vname('o', x.a); s(") { "); vname('o', x.a); s(" = 1;\n"); stmts(x.b); if (nd(x.a).c & LF_DTOR) { s("atexit("); vname('d', x.a); s(");\n"); } s("}\n"); break;
+            default: err(1, "internal error: this statement cannot be written"); return;
+            }
+        }
+    }
+    NI void var_decl(u32 l) { const Node& v = nd(l); type(v.t); if ((v.c & LF_BYPTR) && !isref(v.t)) c('*'); c(' '); vname('v', l); }
+    NI void locals_(u32 l) {
+        for (; l; l = nd(l).e) { const u32 f = nd(l).c; if (f & (LF_PARAM | LF_STATIC)) continue; var_decl(l); s(";\n"); if (f & LF_MAYBE) { s("char "); id('o', nd(l).d); s(" = 0;\n"); } }
+    }
+    NI void statics(u32 l) { for (; l; l = nd(l).e) if (nd(l).c & LF_STATIC) { s("static "); var_decl(l); s("; static char "); vname('o', l); s(";\n"); if (nd(l).c & LF_DTOR) { s("static void "); vname('d', l); s("(void);\n"); } } }
+    NI void static_ends(u32 l) { for (; l; l = nd(l).e) if ((nd(l).c & (LF_STATIC | LF_DTOR)) == (LF_STATIC | LF_DTOR)) { s("static void "); vname('d', l); s("(void) {\n"); stmts(nd(l).next); s("}\n"); } }
+    HD bool is_var(const Inst& I) const { return !I.args || I.args < SPECIAL ? (I.ent & EMIT) != 0 : false; }
+    HD bool is_vtable(const Inst& I) const { return I.args >= SPECIAL && (I.args & 15) == SP_VTABLE; }
+    HD u32 self_of(const Inst& I) const { if (I.args >= SPECIAL) return (I.args & 15) == SP_STATIC ? 0 : I.cls; return I.cls && !(en(I.ent).flags & (F_STATIC | F_FRIEND)) ? I.cls : 0; }
+    HD bool is_main(const Inst& I) const { return I.args < SPECIAL && !(I.ent & EMIT) && en(I.ent).h == h_main && en(I.ent).scope == GLOBAL; }
+    NI void extern_name(const Ent& x) { // what a function or variable that is defined elsewhere is called there
+        const u64 nw = h_oper(h_new), dl = h_oper(h_delete); s(" __asm__(\""); if (x.h == nw || x.h == h_oper(mix(h_new, '['))) s("malloc"); else if (x.h == dl || x.h == h_oper(mix(h_delete, '['))) s("free"); else { if (!(x.flags & F_EXTC) && x.kind == E_FUNC) err(x.name, "this function has no body"); src(tk(x.name).off, tk(x.name).len); } s("\")");
+    }
+    NI void proto(u32 i) {
+        const Inst& I = D->inst[i]; cur = i; statics(I.vars); if (is_main(I) || helper(I)) return;
+        if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k); s("];\n"); return; }
+        if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); s(I.params == 2 ? "extern " : "static "); type(I.sig); s(" "); id('g', i); if (I.params == 2) extern_name(x); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
+        const Ent& x = en(I.ent); const bool ext = !I.root; s(ext ? "extern " : "static "); rtype_(I.ret); c(' '); id('f', i); signature(I.ret, self_of(I), I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext) extern_name(x); s(";\n");
+    }
+    NI void body(u32 i) {
+        const Inst& I = D->inst[i]; cur = i; static_ends(I.vars);
+        if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k); s("] = { "); for (u32 n = I.root; n; n = nd(n).next) { s("(void*)"); expr_(n); s(", "); } s("0 };\n"); return; }
+        if (is_var(I)) { if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void) {\n"); locals_(I.vars); stmts(I.root); s("}\n"); } if (I.fini) { s("static void d"); num_(i); s("(void) {\n"); stmts(I.fini); s("}\n"); } return; }
+        if (!I.root) return; const bool mn = is_main(I); if (!mn) s("static "); rtype_(I.ret); c(' '); fname(i); c('('); bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; const u32 sf = self_of(I); u32 p = I.params;
+        if (p && !isref(I.ret) && by_ptr(I.ret)) { sep(); var_decl(nd(p).a); p = nd(p).next; } if (sf) { sep(); type(sf); s("* self"); } for (; p; p = nd(p).next) { sep(); var_decl(nd(p).a); } if (I.args < SPECIAL && (en(I.ent).flags & F_ELLIPSIS)) s(", ..."); else if (!any) s("void"); s(") {\n");
+        locals_(I.vars); if (mn) s("start_();\n"); stmts(I.root); if (mn) s("return 0;\n"); s("}\n");
+    }
+    NI void start_line(u32 i) { const Inst& I = D->inst[i]; if (!is_var(I) || I.params != 3) return; if (I.root) { id('i', i); s("();\n"); } if (I.fini) { s("atexit("); id('d', i); s(");\n"); } } // global variables, in the order of the file
+    HD void piece(u32 kind, u32 n) { switch (kind) { case P_TAG: tagname(n); s(";\n"); break; case P_TYPE: define_type(n); break; case P_PROTO: proto(n); break; case P_BODY: body(n); break; case P_START: start_line(n); break; } }
+};

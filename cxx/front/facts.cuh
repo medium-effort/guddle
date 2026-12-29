@@ -1,28 +1,8 @@
     // Part of struct Sema: facts about types and classes, the compiler's own type checks, and literals.
-    u32 stop;
-    HD Val val(u32 t, i64 v, bool known = true) const { return { t, 0, known, v }; }
-    HD Val none() const { return { 0, 0, false, 0 }; }
-    HD Val unknown() const { return { mk(K_DEP), 0, false, 0 }; }
-
-    NI u32 common(u32 a, u32 b) const { // usual arithmetic conversions
-        u32 x = ty(nocv(noref(a))).k, y = ty(nocv(noref(b))).k; if (x == K_ENUM) x = K_INT; if (y == K_ENUM) y = K_INT;
-        if (x >= K_FLOAT || y >= K_FLOAT) return x > y ? x : y;
-        auto up = [](u32 k) -> u32 { return k == K_CHAR32 ? K_UINT : k < K_INT ? K_INT : k; }; x = up(x); y = up(y); if (x < y) { const u32 z = x; x = y; y = z; }
-        return x == K_LONG && y == K_UINT ? K_ULONG : x;
-    }
-    NI int binary(u32 p, u64& op, u32& len) const { // strength of the operator at p, 0 if there is none
-        if (p == stop || tk(p).kind != T_P) return 0; op = tk(p).h; len = 1;
-        if (op == '>' && isp(p + 1, '>') && (tk(p + 1).adj & 1) && p + 1 != stop) { op = P2('>', '>'); len = 2; return 11; }
-        switch (op) {
-        case ',': return -1; case '=': case P2('+', '='): case P2('-', '='): case P2('*', '='): case P2('/', '='): case P2('%', '='): case P2('&', '='): case P2('|', '='): case P2('^', '='): case P3('<', '<', '='): return 1;
-        case '?': return 2; case P2('|', '|'): return 3; case ANDAND: return 4; case '|': return 5; case '^': return 6; case '&': return 7; case P2('=', '='): case P2('!', '='): return 8;
-        case '<': case '>': case P2('<', '='): case P2('>', '='): return 9; case P2('<', '<'): return 11; case '+': case '-': return 12; case '*': case '/': case '%': return 13; case P2('.', '*'): case P3('-', '>', '*'): return 14;
-        }
-        return 0;
-    }
     HD bool is_ptr(u32 t) const { const u32 k = ty(nocv(t)).k; return k == K_PTR || k == K_ARR || k == K_UARR || k == K_FUNC; }
     NI u32 decay(u32 t) { const Type x = ty(t); if (x.k == K_ARR || x.k == K_UARR) return mk(K_PTR, x.a); if (x.k == K_FUNC) return mk(K_PTR, t); return nocv(t); }
 
+    NI u32 bit_width(i32 m, u32 cls) { const Scope sc{ -1, 0, cls, en(m).ns }; u32 q = en(m).bits; const Keep k = outside(true); const Val v = constant(q, sc, 2); back(k); if (!bad && !v.known) err(en(m).name, "the width of this bit-field is not a constant"); return bad ? 0 : (u32)v.v; }
     NI u32 sizeof_type(u32 t, u32 at, u32& align) {
         t = nocv(t); const Type x = ty(t); align = 1;
         if (x.k == K_LREF || x.k == K_RREF) return sizeof_type(x.a, at, align); if (x.k == K_ARR) return x.n * sizeof_type(x.a, at, align);
@@ -31,10 +11,12 @@
         // Microsoft's layout, for the simple cases; anything else is an error rather than a wrong size
         const i32 d = (i32)D->sel[t] - 1; if (en(d).flags & F_ALIGNED) return err(at, "size of a class with alignas"); if (low()) { return err(at, "nested too deeply"); }
         u32 off = 0, al = 1; const bool un = en(d).flags & F_UNION; u32 b[8]; const u32 nb = bases(t, b); bool any = false, pb = false; for (u32 i = 0; i < nb; i++) pb |= poly(b[i]); if (poly(t) && !pb) { off = al = 8; any = true; }
-        for (u32 i = 0; i < nb && !bad; i++) { u32 a = 1; const u32 z = sizeof_type(b[i], at, a); if (is_empty(b[i])) { if (i) err(at, "size of a class with several empty bases"); continue; } if (a > al) al = a; off = (off + a - 1) / a * a + z; any = true; }
-        for (i32 m = en(d).child; m >= 0 && !bad; m = en(m).sib) {
-            const Ent& e = en(m); if (e.kind != E_VAR || (e.flags & F_STATIC)) continue; if (e.bits || (tk(e.type).adj & 2)) { err(at, "size of a class with bit-fields or alignas"); break; }
-            const u32 ft = var_type({ N_ENT, 0, m, t, 0 }); if (!ft) break; u32 a = 1; const u32 z = ty(ft).k == K_LREF || ty(ft).k == K_RREF ? (a = 8) : sizeof_type(ft, at, a); if (a > al) al = a;
+        u32 o[8]; layout(b, nb, o); for (u32 j = 0; j < nb && !bad; j++) { const u32 i = o[j]; u32 a = 1; const u32 z = sizeof_type(b[i], at, a); if (is_empty(b[i])) { if (j) err(at, "size of a class with several empty bases"); continue; } if (a > al) al = a; off = (off + a - 1) / a * a + z; any = true; }
+        u32 unit = 0, filled = 0; for (i32 m = en(d).child; m >= 0 && !bad; m = en(m).sib) {
+            const Ent& e = en(m); if (e.kind != E_VAR || (e.flags & F_STATIC)) continue; if (tk(e.type).adj & 2) { err(at, "size of a class with alignas"); break; }
+            const u32 ft = var_type({ N_ENT, 0, m, t, 0 }); if (!ft) break; u32 a = 1; const u32 z = ty(ft).k == K_LREF || ty(ft).k == K_RREF ? (a = 8) : sizeof_type(ft, at, a); if (e.bits) { // bit-fields of types of the same size share a unit
+                const u32 w = bit_width(m, t); if (bad) break; if (!w) { unit = 0; continue; } any = true; if (a > al) al = a; if (un) { if (z > off) off = z; continue; } if (unit == z && filled + w <= 8 * z) { filled += w; continue; } unit = z; filled = w; off = (off + a - 1) / a * a + z; continue; }
+            unit = 0; if (a > al) al = a;
             if (un) { if (z > off) off = z; } else off = (off + a - 1) / a * a + z; any = true;
         }
         align = al; return any ? (off + al - 1) / al * al : 1;
@@ -42,9 +24,10 @@
     // ------------------------------------------------------------ facts about classes
     HD i32 def_of(u32 t) { t = nocv(t); return ty(t).k == K_CLASS && define(t) ? (i32)D->sel[t] - 1 : -1; }
     NI bool poly(u32 t) { const i32 d = def_of(t); if (d < 0) return false; for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_FUNC && (en(m).flags & F_VIRTUAL)) return true; u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (poly(b[i])) return true; return false; }
-    NI bool is_empty(u32 t) { const i32 d = def_of(t); if (d < 0 || (en(d).flags & F_UNION) || poly(t)) return false; for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) return false; u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (!is_empty(b[i])) return false; return true; }
+    NI bool is_empty(u32 t) { const i32 d = def_of(t); if (d < 0 || (en(d).flags & F_UNION) || poly(t)) return false; for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) { if ((en(m).flags & F_LAMBDA) && is_empty((u32)la(nocv(t), LA_CAPS))) continue; return false; } u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (!is_empty(b[i])) return false; return true; }
     NI bool derives(u32 d, u32 b) { d = nocv(d); b = nocv(b); if (ty(d).k != K_CLASS || ty(b).k != K_CLASS || !define(d)) return false; u32 x[8]; const u32 n = bases(d, x); for (u32 i = 0; i < n; i++) if (x[i] == b || derives(x[i], b)) return true; return false; }
-    NI bool abstract(u32 t) { const i32 d = def_of(t); if (d < 0) return false; for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_FUNC && (en(m).flags & F_PURE)) return true; u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (abstract(b[i])) { if (en(d).child < 0) return true; err(1, "abstract base class: not supported here yet"); return false; } return false; }
+    NI bool abstract(u32 t) { t = nocv(t); if (def_of(t) < 0 || !poly(t)) return false; Room<Subs, 1> l_(*this); Subs& l = l_[0]; l.n = 0; subs(t, Sub{ t, 0, {} }, l); for (u32 k = 0; k <= l.n && !bad; k++) if (pure(t, k)) return true; return false; }
+    NI bool pure(u32 t, u32 sub) { Room<Slots, 1> s_(*this); Slots& s = s_[0]; Sub at; table(t, sub, s, at); for (int i = 0; i < s.n; i++) if (s.e[i] >= 0 && (en(s.e[i]).flags & F_PURE)) return true; return false; }
     // Only the compiler's own version of this member function, in the class and everything in it? which: F_DTOR, F_CTOR (default) or 0 (copying)
     NI bool trivial(u32 t, u32 which) {
         while (ty(nocv(t)).k == K_ARR) t = ty(nocv(t)).a; if (isref(t)) return which != F_CTOR; if (is_scalar(t)) return true; const i32 d = def_of(t); if (d < 0 || (which != F_DTOR && poly(t))) return false;
@@ -66,8 +49,13 @@
         x = decay(x); y = decay(y); if (ty(x).k != K_PTR || ty(y).k != K_PTR) return 0; const u32 a = ty(x).a, b = ty(y).a, q = cvof(a) | cvof(b);
         const u32 t = nocv(a) == nocv(b) ? nocv(a) : nocv(a) == K_VOID || nocv(b) == K_VOID ? K_VOID : derives(a, b) ? nocv(b) : derives(b, a) ? nocv(a) : 0; return t ? mk(K_PTR, mkcv(t, q)) : 0;
     }
+    NI bool converts(u32 f, int cat, u32 to, u32 at) { (void)at; if (nocv(f) == K_VOID) return nocv(to) == K_VOID; const Val v{ noref(f), (u8)cat, false, 0 }; return rank(v, to) >= 0; }
+    NI bool assignable(u32 l, u32 r, bool& sure, u32 at) { // declval<l>() = declval<r>(). sure: it cannot throw
+        const Val ab[2] = { Val{ noref(l), (u8)(ty(l).k == K_LREF ? 1 : 2), false, 0 }, Val{ noref(r), (u8)(ty(r).k == K_LREF ? 1 : 2), false, 0 } }; const u32 sb = bad; const char* sm = msg; bad = 0; const bool em = emit, cs = cst; const u8 th = throws_; emit = cst = false; throws_ = 1;
+        Val o; if (!overloaded('=', ab, 2, Scope{ -1, 0, 0, -1 }, at, o) && !bad) { assignment(ab[0], ab[1], '=', at); if (is_class(ab[0].t) && !trivial(ab[0].t, 0)) sure = false; } const bool ok = !bad; sure &= throws_ == 1; emit = em; cst = cs; throws_ = th; if (stopped()) return false; bad = sb; msg = sm; return ok;
+    }
     NI Val trait(u64 h, u32& p, const Scope& s, bool& found) { // p at the name, followed by '('
-        found = true; const u32 at = p, e = tk(p + 1).match; u32 a[MAXT], n = 0; const int pk = packi; const u32 ps = stop; stop = 0;
+        found = true; const u32 at = p, e = tk(p + 1).match; List32 a(*this); u32 n = 0; const int pk = packi; const u32 ps = stop; stop = 0;
         auto read = [&]() {
             for (u32 q = p + 2; q < e && !bad;) { const u32 z = arg_end(q, e); if (isp(z - 1, DOTS)) { const int c = pack_len(q, z - 1, s); if (c == -2) a[n++] = mk(K_DEP); for (int i = 0; i < c && !bad && n < MAXT; i++) { packi = i; u32 r = q; a[n++] = ptype(r, s); } packi = pk; } else if (n < MAXT) { u32 r = q; a[n++] = ptype(r, s); if (!bad && r != z) err(r, "type expected"); } q = z + 1; }
             p = e + 1; stop = ps; for (u32 i = 0; i < n; i++) if (a[i] && ty(a[i]).dep) return false; return !bad;
@@ -91,15 +79,16 @@
         if (h == H("__is_destructible") || h == H("__is_nothrow_destructible")) { if (!read()) return bad ? none() : unknown(); if (isref(a[0])) return val(K_BOOL, 1); if (nocv(a[0]) == K_VOID || ty(a[0]).k == K_FUNC || ty(nocv(a[0])).k == K_UARR) return val(K_BOOL, 0); u32 x = a[0]; while (ty(nocv(x)).k == K_ARR) x = ty(nocv(x)).a; if (is_scalar(x)) return val(K_BOOL, 1); const i32 d = def_of(x); if (d < 0) { err(at, "class without a definition"); return none(); } for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_FUNC && (en(m).flags & F_DTOR)) return val(K_BOOL, !(en(m).flags & F_DELETED)); return val(K_BOOL, 1); }
         if (h == H("__is_constructible") || h == H("__is_trivially_constructible") || h == H("__is_nothrow_constructible")) {
             if (!read()) return bad ? none() : unknown(); if (!n) { err(at, "type expected"); return none(); } bool r = constructible(a[0], a + 1, n - 1, at);
-            if (r && is_class(a[0]) && h != H("__is_constructible")) { const bool tr = trivial(a[0], n == 1 ? F_CTOR : 0) && trivial(a[0], F_DTOR); if (h == H("__is_nothrow_constructible") && !tr) err(at, "noexcept of a constructor: not supported here yet"); r = tr; }
+            if (r && h == H("__is_trivially_constructible") && is_class(a[0])) r = trivial(a[0], n == 1 ? F_CTOR : 0) && trivial(a[0], F_DTOR);
+            if (r && h == H("__is_nothrow_constructible") && is_class(a[0])) r = (trivial(a[0], n == 1 ? F_CTOR : 0) && trivial(a[0], F_DTOR)) || nothrow_build(a[0], a + 1, n - 1);
             return bad ? none() : val(K_BOOL, r);
         }
         if (h == H("__is_convertible_to")) { if (!read()) return bad ? none() : unknown(); const u32 f = a[0]; if (nocv(a[1]) == K_VOID) return val(K_BOOL, nocv(f) == K_VOID); if (ty(f).k == K_FUNC && !(ty(f).n & (FF_CONST | FF_VOLATILE | FF_LREF | FF_RREF))) return val(K_BOOL, converts(f, 1, a[1], at)); const bool r = converts(f, ty(f).k == K_LREF ? 1 : 2, a[1], at); return bad ? none() : val(K_BOOL, r); }
         if (h == H("__is_assignable") || h == H("__is_trivially_assignable") || h == H("__is_nothrow_assignable") || h == H("__is_assignable_no_precondition_check")) {
-            if (!read()) return bad ? none() : unknown(); const u32 t = noref(a[0]); if (is_class(t)) { if (nocv(noref(a[1])) == nocv(t) && !cvof(t) && trivial(t, 0)) return val(K_BOOL, 1); err(at, "assignment of classes is not supported here yet"); return none(); }
-            const bool r = ty(a[0]).k == K_LREF && !(cvof(t) & 1) && is_scalar(t) && nocv(a[1]) != K_VOID && (!is_enum(t) || nocv(noref(a[1])) == nocv(t)) && converts(a[1], ty(a[1]).k == K_LREF ? 1 : 2, nocv(t), at); return bad ? none() : val(K_BOOL, r);
+            if (!read()) return bad ? none() : unknown(); const u32 t = noref(a[0]); if (nocv(t) == K_VOID || nocv(a[1]) == K_VOID) return val(K_BOOL, 0); bool sure = true; const bool r = assignable(a[0], a[1], sure, at); if (bad) return none();
+            if (!r || h == H("__is_assignable") || h == H("__is_assignable_no_precondition_check")) return val(K_BOOL, r); if (!is_class(t)) return val(K_BOOL, h != H("__is_trivially_assignable") || !is_class(noref(a[1]))); if (h == H("__is_nothrow_assignable")) return val(K_BOOL, sure); return val(K_BOOL, nocv(noref(a[1])) == nocv(t) && trivial(t, 0));
         }
-        if (h == H("__builtin_is_constant_evaluated")) { p = e + 1; stop = ps; return val(K_BOOL, 1); }
+        if (h == H("__builtin_is_constant_evaluated")) { p = e + 1; stop = ps; if (emit && !cst) return made(K_BOOL, 0, node(X_ICE, K_BOOL)); return val(K_BOOL, 1); }
         #undef IS
         #undef END
         found = false; stop = ps; return none();

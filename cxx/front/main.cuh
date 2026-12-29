@@ -1,10 +1,12 @@
 // Runs the parts in order, on the GPU or (--cpu) with the same code on the CPU.
 #pragma once
-#include "sema.cuh"
+#include "print.cuh"
 static constexpr u32 STACK = 32768; // bytes for each GPU thread
+static constexpr u32 ROOMS = 4096, ROOM = 65536; // how many threads read expressions and functions at the same time, and what each may use besides its stack
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include <typeinfo>
 #include <vector>
 #ifdef __CUDACC__
 #include <thrust/copy.h>
@@ -12,8 +14,8 @@ static constexpr u32 STACK = 32768; // bytes for each GPU thread
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/scan.h>
-#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); exit(9); } } while (0)
-template <class F> __global__ void k_run(F f, u32 n) { const u32 i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) f(i); }
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); fflush(stderr); _Exit(9); } } while (0)
+template <class F> __global__ void k_run(F f, u32 from, u32 n) { const u32 i = from + blockIdx.x * blockDim.x + threadIdx.x; if (i < n) f(i); }
 #endif
 
 struct Machine { // memory and parallel loops on either processor
@@ -38,10 +40,11 @@ struct Machine { // memory and parallel loops on either processor
         memcpy(to, from, n * sizeof(T));
     }
     template <class T> std::vector<T> read(const T* from, size_t n) const { std::vector<T> v(n); if (n) get(v.data(), from, n); return v; }
-    template <class F> void each(u32 n, F f) const {
+    // most: how many threads may run at the same time
+    template <class F> void each(u32 n, F f, u32 most = ~31u) const {
         if (!n) return;
 #ifdef __CUDACC__
-        if (!cpu) { k_run<<<(n + 31) / 32, 32>>>(f, n); CK(cudaDeviceSynchronize()); return; }
+        if (!cpu) { for (u32 at = 0; at < n; at += most) { const u32 k = n - at < most ? n - at : most; k_run<<<(k + 31) / 32, 32>>>(f, at, at + k); const cudaError_t e = cudaDeviceSynchronize(); if (e != cudaSuccess) { fprintf(stderr, "%s in %s, %u threads\n", cudaGetErrorString(e), typeid(F).name(), k); fflush(stderr); _Exit(9); } if (k < most) break; } return; }
 #endif
         for (u32 i = 0; i < n; i++) f(i);
     }
@@ -77,25 +80,43 @@ struct IndexJob { // reads one declaration
     }
 };
 
+struct LambdaTest { Db* D; HD bool operator()(u32 i) const { Index x; x.D = D; return i && x.lambda_at(i); } };
+struct LambdaJob { Db* D; const u32* at; u32 n; u32* cnt; bool dry; u32 e0, t0, p0; HD void operator()(u32 i) const {
+    Index x; x.init(D, dry); const u32 m = n + 1; if (!dry) { x.ne = e0 + cnt[i]; x.nt = t0 + cnt[m + i]; x.np = p0 + cnt[2 * m + i]; }
+    x.lambda(at[i]); if (dry) { cnt[i] = x.ne; cnt[m + i] = x.nt; cnt[2 * m + i] = x.np; } if (x.bad) a_cas(D->cnt + C_ERR, 0, x.bad);
+} };
+
 struct Note { u32 state, tok, of, on; char msg[56]; }; // 0 not finished, 1 true, 2 false, 3 not understood
 struct AssertJob { // one thread per static_assert
     Db* D; const u32* which; Note* out;
     HD void operator()(u32 i) const {
-        Sema x; x.start(D); const Ent& e = x.en((i32)which[i]); u32 p = e.init; Scope s{ -1, 0, 0, e.ns }; Note& n = out[i];
-        const Val v = x.expr(p, s, 1); if (!x.bad && !v.known) x.err(e.name, "this is not a constant");
+        Sema x; x.start(D, i); const Ent& e = x.en((i32)which[i]); u32 p = e.init; Scope s{ -1, 0, 0, e.ns }; Note& n = out[i];
+        const Val v = x.constant(p, s, 1); if (!x.bad && !v.known) x.err(e.name, "this is not a constant");
         n.state = 0; n.on = x.on; if (x.waiting) return; if (x.full) { x.bad = 0; x.err(e.name, "nested too deeply"); }
         n.state = x.bad ? 3 : v.v ? 1 : 2; n.tok = x.bad ? x.bad : e.name; n.of = e.name; if (x.bad) for (int j = 0; j < 55 && x.msg[j]; j++) n.msg[j] = x.msg[j];
     }
 };
 
-struct InstJob { // one thread per constant or alias that another thread had no room for
+struct InstJob { // one thread per function to write, and per constant or alias that another thread had no room for
     Db* D; const u32* which;
     HD void operator()(u32 i) const {
-        Sema x; x.start(D); Inst& n = D->inst[which[i]]; const Ent& e = x.en(n.ent);
-        if (e.kind == E_TYPEDEF) x.typedef_type(n.ent, n.cls, n.args); else x.var_value(Name{ N_ENT, 0, n.ent, n.cls, n.args }, e.name);
-        n.on = x.on; if (x.waiting) return; if (x.full) { x.bad = 0; x.err(e.name, "nested too deeply"); } n.errtok = x.bad; n.msg = x.msg; a_store(&n.status, x.bad ? I_ERROR : I_DONE);
+        Sema x; x.start(D, i); Inst& n = D->inst[which[i]]; const Ent& e = x.en(n.ent & ~EMIT); const bool special = n.args >= Sema::SPECIAL;
+        if (n.ent & EMIT) x.run_var(n); else if (special || e.kind == E_FUNC) x.run_fn(n); else if (e.kind == E_TYPEDEF) x.typedef_type(n.ent, n.cls, n.args); else x.var_value(Name{ N_ENT, 0, n.ent, n.cls, n.args }, e.name);
+        n.on = x.on; if (x.waiting) return; if (x.full) { x.bad = 0; x.err(e.name, "nested too deeply"); } n.errtok = x.bad > 1 ? x.bad : e.name; n.msg = x.msg; a_store(&n.status, x.bad ? I_ERROR : I_DONE);
     }
 };
+struct ErrJob { Db* D; const u32* which; Note* out; HD void operator()(u32 i) const { const Inst& n = D->inst[which[i]]; Note& o = out[i]; o.state = 3; o.tok = n.errtok; o.of = D->ent[n.ent & ~EMIT].name; for (int j = 0; j < 55 && n.msg && n.msg[j]; j++) o.msg[j] = n.msg[j]; } };
+struct PrintJob { // one thread per piece of the output
+    Db* D; Out O; const u32 *kind, *which; u32* at; Note* err; // at: the length while counting, then the place
+    HD void operator()(u32 i) const {
+        Print x; x.start(D, i); x.O = O; x.pos = O.text ? at[i] : 0; x.piece(kind[i], which[i]); if (O.text) return; at[i] = x.pos; if (!x.bad) return;
+        Note& n = err[i]; n.state = 3; n.tok = n.of = x.bad; if (kind[i] == P_PROTO || kind[i] == P_BODY) n.of = x.en(D->inst[which[i]].ent & ~EMIT).name; if (n.tok <= 1) n.tok = n.of; for (int j = 0; j < 55 && x.msg[j]; j++) n.msg[j] = x.msg[j];
+    }
+};
+struct NeedJob { Db* D; Out O; const u32* which; HD void operator()(u32 i) const { Print x; x.start(D, i); x.O = O; x.pos = 0; x.expand(which[i]); } };
+struct DepthJob { Db* D; Out O; const u32* which; u32* changed; HD void operator()(u32 i) const { Print x; x.start(D, i); x.O = O; x.pos = 0; if (x.deeper(which[i])) a_store(changed, 1); } };
+struct Equal { const u32* p; u32 v; HD bool operator()(u32 i) const { return p[i] == v; } };
+struct NotZero { const u32* p; HD bool operator()(u32 i) const { return p[i] != 0; } };
 
 struct Front {
     u32 waves = 0, show = 12; // most messages to print
@@ -103,11 +124,19 @@ struct Front {
     bool open(const char* path) {
         FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", path); return false; }
         file = path; char b[65536]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) text.append(b, n); fclose(f);
+        text += "\ntemplate <class... T> struct __gpu2exe_caps {}; template <class H> struct __gpu2exe_caps<H> { H h; }; template <class H, class N, class... T> struct __gpu2exe_caps<H, N, T...> { H h; __gpu2exe_caps<N, T...> t; };\n"; // what lambdas capture
+        // Functions of Microsoft's C++ library that would throw an exception. Exceptions are not supported yet: these print the message and stop the program.
+        std::string stops; for (const char* f : { "_Xlength_error", "_Xout_of_range", "_Xinvalid_argument", "_Xruntime_error", "_Xoverflow_error" }) if (text.find(std::string(f) + "(") != std::string::npos) stops += std::string("[[noreturn]] void ") + f + "(const char* m) { ::__gpu2exe_stop(m); }\n";
+        if (text.find("_Xbad_alloc(") != std::string::npos) stops += "[[noreturn]] void _Xbad_alloc() { ::__gpu2exe_stop(\"bad allocation\"); }\n";
+        if (text.find(" _Raise_handler;") != std::string::npos) stops += "_Prhand _Raise_handler = nullptr;\n";
+        if (text.find("_Xbad_function_call(") != std::string::npos) stops += "[[noreturn]] void _Xbad_function_call() { ::__gpu2exe_stop(\"bad function call\"); }\n";
+        if (!stops.empty()) text += "extern \"C\" int _write(int, const void*, unsigned int); extern \"C\" void abort(); inline void __gpu2exe_stop(const char* m) { unsigned int n = 0; while (m[n]) n++; _write(2, m, n); _write(2, \"\\n\", 1); ::abort(); }\nnamespace std { " + stops + "}\n";
         h.nsrc = (u32)text.size(); text.append(16, '\0'); h.cap_tok = h.nsrc / 2 + 64; const u32 u = h.nsrc / 16 + 4096;
         h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u + 65536; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1 << 18; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1; h.stack = m.cpu ? 4 * STACK : STACK; h.cap_memo = s / 2 + 100000; // room for every thread to add one more after the table is half full
         char* src = m.alloc<char>(text.size()); m.put(src, text.data(), text.size()); h.src = src;
         h.tok = m.alloc<Tok>(h.cap_tok); h.ent = m.alloc<Ent>(h.cap_ent); h.tpar = m.alloc<TPar>(h.cap_tpar); h.par = m.alloc<Par>(h.cap_par); h.names = m.alloc<u32>(s);
-        h.type = m.alloc<Type>(h.cap_type); h.memo = m.alloc<Memo>(h.cap_memo); h.memos = m.alloc<u32>(s); h.sel = m.alloc<u32>(h.cap_type); h.selargs = m.alloc<u32>(h.cap_type); h.types = m.alloc<u32>(s); h.list = m.alloc<u32>(h.cap_list); h.lists = m.alloc<u32>(s); h.inst = m.alloc<Inst>(h.cap_inst); h.insts = m.alloc<u32>(s);
+        h.type = m.alloc<Type>(h.cap_type); h.memo = m.alloc<Memo>(h.cap_memo); h.memos = m.alloc<u32>(s); h.sel = m.alloc<u32>(h.cap_type); h.selargs = m.alloc<u32>(h.cap_type); h.types = m.alloc<u32>(s); h.list = m.alloc<u32>(h.cap_list); h.lists = m.alloc<u32>(s); h.inst = m.alloc<Inst>(h.cap_inst); h.cap_node = m.cpu ? 1u << 24 : 1u << 23; h.node = m.alloc<Node>(h.cap_node); h.insts = m.alloc<u32>(s);
+        h.rooms = m.cpu ? 1 : ROOMS; h.room_size = m.cpu ? 4 * ROOM : ROOM; h.room = m.alloc<char>((size_t)h.rooms * h.room_size);
         h.cnt = m.alloc<u32>(C_N); d = m.alloc<Db>(1); m.put(d, &h, 1); return true;
     }
     u32 count(u32 c) const { u32 v; m.get(&v, h.cnt + c, 1); return v; }
@@ -135,27 +164,91 @@ struct Front {
             j.dry = false; m.each(n, j); set(C_ENT, e0 + a); set(C_TPAR, j.t0 + b); set(C_PAR, j.p0 + c); if (!ok("this declaration is not supported")) return false;
             m.each((u32)todo.size(), [=] HDL (u32 i) { ro[r[i].body] = 0; });
             std::vector<Ent> e = m.read(h.ent + e0, a); std::vector<Range> next;
-            for (u32 i = 0; i < a; i++) if (e[i].kind == E_NS) next.push_back({ e[i].body, { e[i].sub, -1, (e[i].flags & F_ANON) ? e[i].ns : (i32)(e0 + i), e[i].flags & F_EXTC, 0, -1 } });
+            for (u32 i = 0; i < a; i++) if (e[i].kind == E_NS && e[i].body) next.push_back({ e[i].body, { e[i].sub, -1, (e[i].flags & F_ANON) ? e[i].ns : (i32)(e0 + i), e[i].flags & F_EXTC, 0, -1 } });
             todo.swap(next);
+        }
+        // Lambdas stand inside functions, which were skipped above.
+        const u32 n = m.pick(h.ntok, start, LambdaTest{ d }); if (!n) return true; u32* cnt = m.alloc<u32>(3 * (size_t)(n + 1)); LambdaJob j{ d, start, n, cnt, true, count(C_ENT), count(C_TPAR), count(C_PAR) };
+        m.each(n, j); if (!ok("this lambda is not supported")) return false; const u32 a = m.sum(cnt, n), b = m.sum(cnt + n + 1, n), c = m.sum(cnt + 2 * (n + 1), n);
+        j.dry = false; m.each(n, j); set(C_ENT, j.e0 + a); set(C_TPAR, j.t0 + b); set(C_PAR, j.p0 + c); if (!ok("this lambda is not supported")) return false;
+        return true;
+    }
+    void ready() { for (u32 k = 1; k < K_BUILTINS; k++) { Type t{}; t.k = k; Type* at = h.type + k; m.put(at, &t, 1); } set(C_TYPE, K_BUILTINS); set(C_LIST, 1); set(C_MEMO, 1); set(C_INST, 1); set(C_NODE, 1); } // the number of a basic type is its kind
+    // Works out everything in the table of instances and the static_asserts w. What has to wait for something else runs again in a later wave.
+    bool solve(const std::vector<u32>& w, std::vector<Note>& all, u32 most) {
+        u32* dw = m.alloc<u32>(w.size() + h.cap_inst); Note* dn = m.alloc<Note>(w.size()); all.assign(w.size(), Note{}); std::vector<u32> left(w.size()); for (u32 i = 0; i < left.size(); i++) left[i] = i;
+        for (waves = 0; waves < most; waves++) {
+            const u32 ni = count(C_INST); std::vector<u32> q, now_; std::vector<Inst> in(1); if (ni > 1) in = m.read(h.inst, ni); auto ready = [&](u32 on) { return !on || on >= ni || in[on].status != I_NEW; }; // is what it waits for there?
+            for (u32 i = 1; i < ni; i++) if (in[i].status == I_NEW && ready(in[i].on)) q.push_back(i);
+            if (!q.empty()) { m.put(dw, q.data(), q.size()); m.each((u32)q.size(), InstJob{ d, dw }, h.rooms); if (!ok("internal error")) return false; in = m.read(h.inst, ni); }
+            const bool none = q.empty(); q.clear(); std::vector<u32> next; for (u32 i : left) if (ready(all[i].on)) { now_.push_back(i); q.push_back(w[i]); } else next.push_back(i);
+            if (q.empty()) { if (none) break; continue; } // `none`: nothing left, or they all wait for each other
+            m.put(dw, q.data(), q.size()); m.each((u32)q.size(), AssertJob{ d, dw, dn }, h.rooms); if (!ok("internal error")) return false;
+            const std::vector<Note> r = m.read(dn, q.size()); for (u32 i = 0; i < q.size(); i++) { all[now_[i]] = r[i]; if (!r[i].state) next.push_back(now_[i]); } left = next;
         }
         return true;
     }
+    void tell(const Note& n, const char* msg) const { fprintf(stderr, "%s: %s\n", at(n.tok).c_str(), msg); if (n.tok != n.of && n.of) fprintf(stderr, "    needed by %s\n", at(n.of).c_str()); }
     // Checks every static_assert that is not inside a class or template.
-    bool asserts(u32& good, u32& wrong, u32& open_) {
-        for (u32 k = 1; k < K_BUILTINS; k++) { Type t{}; t.k = k; Type* at = h.type + k; m.put(at, &t, 1); } set(C_TYPE, K_BUILTINS); set(C_LIST, 1); set(C_MEMO, 1); set(C_INST, 1); // the number of a basic type is its kind
+    bool asserts(u32& good, u32& wrong, u32& open_, bool only_wrong = false) {
         const std::vector<Ent> e = m.read(h.ent, count(C_ENT)); std::vector<u32> w; for (u32 i = 0; i < e.size(); i++) if (e[i].kind == E_ASSERT && e[i].parent < 0) w.push_back(i);
-        u32* dw = m.alloc<u32>(w.size() + h.cap_inst); Note* dn = m.alloc<Note>(w.size()); good = wrong = open_ = 0; std::vector<Note> all(w.size()); std::vector<u32> left(w.size()); for (u32 i = 0; i < left.size(); i++) left[i] = i;
-        for (waves = 0; !left.empty() && waves < 100; waves++) {
-            const u32 ni = count(C_INST); std::vector<u32> q, now_; std::vector<Inst> in(1); if (ni > 1) in = m.read(h.inst, ni); auto ready = [&](u32 on) { return !on || in[on].status != I_NEW; }; // is what it waits for there?
-            for (u32 i = 1; i < ni; i++) if (in[i].status == I_NEW && ready(in[i].on)) q.push_back(i);
-            if (!q.empty()) { m.put(dw, q.data(), q.size()); m.each((u32)q.size(), InstJob{ d, dw }); if (!ok("internal error")) return false; }
-            if (!q.empty()) in = m.read(h.inst, ni); const bool none = q.empty(); q.clear(); std::vector<u32> next; for (u32 i : left) if (ready(all[i].on)) { now_.push_back(i); q.push_back(w[i]); } else next.push_back(i);
-            if (q.empty()) { if (none) break; continue; } // `none`: they all wait for each other
-            m.put(dw, q.data(), q.size()); m.each((u32)q.size(), AssertJob{ d, dw, dn }); if (!ok("internal error")) return false;
-            const std::vector<Note> r = m.read(dn, q.size()); for (u32 i = 0; i < q.size(); i++) { all[now_[i]] = r[i]; if (!r[i].state) next.push_back(now_[i]); } left = next;
+        good = wrong = open_ = 0; std::vector<Note> all; if (!solve(w, all, 1000)) return false;
+        for (u32 i = 0; i < w.size(); i++) if (!all[i].state) { all[i].state = 3; all[i].tok = all[i].of = e[w[i]].name; strcpy(all[i].msg, waves < 100 ? "this depends on itself" : "templates nested too deeply"); }
+        for (const Note& n : all) { if (n.state == 1) good++; else { (n.state == 2 ? wrong : open_)++; if (wrong + open_ <= show && (!only_wrong || n.state == 2)) tell(n, n.state == 2 ? "static_assert failed" : n.msg); } }
+        if (only_wrong && open_) for (const Note& n : all) if (n.state != 1 && n.state != 2) { fprintf(stderr, "warning: %u static_assert%s could not be checked, first:\n", open_, open_ > 1 ? "s" : ""); tell(n, n.msg); break; }
+        return ok("internal error") && !wrong && (only_wrong || !open_);
+    }
+    // Writes the program as C.
+    // C code for what Microsoft's compiler has built in. Only what the program uses is added.
+    static void helpers(std::string& out, const std::string& text) {
+        auto add = [&](const std::string& result, const std::string& name, const std::string& rest) { if (text.find(name + "(") != std::string::npos || text.find(name + ")") != std::string::npos) out += "static " + result + " " + name + rest + "\n"; };
+        const char* bits[4][2] = { { "8", "char" }, { "16", "short" }, { "", "long" }, { "64", "long long" } };
+        for (auto& b : bits) { const std::string n = b[0], t = b[1], p = "(volatile " + t + "* p";
+            add(t, "_InterlockedIncrement" + n, p + ") { return __sync_add_and_fetch(p, 1); }"); add(t, "_InterlockedDecrement" + n, p + ") { return __sync_add_and_fetch(p, -1); }"); add(t, "_InterlockedExchangeAdd" + n, p + ", " + t + " v) { return __sync_fetch_and_add(p, v); }");
+            add(t, "_InterlockedExchange" + n, p + ", " + t + " v) { return __sync_lock_test_and_set(p, v); }"); add(t, "_InterlockedCompareExchange" + n, p + ", " + t + " v, " + t + " old) { return __sync_val_compare_and_swap(p, old, v); }");
+            for (const char* o : { "And", "Or", "Xor" }) add(t, "_Interlocked" + std::string(o) + n, p + ", " + t + " v) { return __sync_fetch_and_" + (o[0] == 'A' ? "and" : o[0] == 'O' ? "or" : "xor") + "(p, v); }");
+            const std::string w = n.empty() ? "32" : n, u = n.empty() ? "int" : t; add(u, "__iso_volatile_load" + w, "(const volatile " + u + "* p) { return *p; }"); add("void", "__iso_volatile_store" + w, "(volatile " + u + "* p, " + u + " v) { *p = v; }");
         }
-        for (u32 i : left) { Note n{}; n.state = 3; n.tok = n.of = e[w[i]].name; strcpy(n.msg, waves < 100 ? "this depends on itself" : "templates nested too deeply"); all[i] = n; }
-        for (const Note& n : all) { if (n.state == 1) good++; else { (n.state == 2 ? wrong : open_)++; if (wrong + open_ <= show) { fprintf(stderr, "%s: %s\n", at(n.tok).c_str(), n.state == 2 ? "static_assert failed" : n.msg); if (n.tok != n.of) fprintf(stderr, "    needed by %s\n", at(n.of).c_str()); } } }
-        return ok("internal error") && !wrong && !open_;
+        add("void*", "_InterlockedExchangePointer", "(void* volatile* p, void* v) { return __sync_lock_test_and_set(p, v); }"); add("void*", "_InterlockedCompareExchangePointer", "(void* volatile* p, void* v, void* old) { return __sync_val_compare_and_swap(p, old, v); }"); add("void", "_ReadWriteBarrier", "(void) { __asm__ __volatile__(\"\" : : : \"memory\"); }");
+        for (const char* n : { "", "64" }) { const std::string t = *n ? "unsigned long long" : "unsigned long", top = *n ? "63" : "31"; add("unsigned char", std::string("_BitScanForward") + n, "(unsigned long* at, " + t + " m) { unsigned long i = 0; if (!m) return 0; while (!(m >> i & 1)) i++; *at = i; return 1; }"); add("unsigned char", std::string("_BitScanReverse") + n, "(unsigned long* at, " + t + " m) { unsigned long i = " + top + "; if (!m) return 0; while (!(m >> i & 1)) i--; *at = i; return 1; }"); }
+        add("unsigned short", "_byteswap_ushort", "(unsigned short v) { return (unsigned short)(v >> 8 | v << 8); }"); add("unsigned long", "_byteswap_ulong", "(unsigned long v) { return v >> 24 | (v >> 8 & 0xFF00) | (v << 8 & 0xFF0000) | v << 24; }"); add("unsigned long long", "_byteswap_uint64", "(unsigned long long v) { unsigned long long r = 0; int i; for (i = 0; i < 8; i++) { r = r << 8 | (v & 255); v >>= 8; } return r; }");
+        add("unsigned long long", "gx_wcslen", "(const unsigned short* s) { unsigned long long n = 0; while (s[n]) n++; return n; }"); add("const unsigned short*", "gx_wmemchr", "(const unsigned short* s, unsigned short c, unsigned long long n) { for (; n; n--, s++) if (*s == c) return s; return 0; }"); add("int", "gx_wmemcmp", "(const unsigned short* a, const unsigned short* b, unsigned long long n) { for (; n; n--, a++, b++) if (*a != *b) return *a < *b ? -1 : 1; return 0; }");
+        const char* fl[6][2] = { { "gx_inf", "0x7FF0000000000000" }, { "gx_nan", "0x7FF8000000000000" }, { "gx_nans", "0x7FF0000000000001" }, { "gx_inff", "0x7F800000" }, { "gx_nanf", "0x7FC00000" }, { "gx_nansf", "0x7F800001" } };
+        for (int i = 0; i < 6; i++) add(i < 3 ? "double" : "float", fl[i][0], std::string("(void) { union { ") + (i < 3 ? "unsigned long long u; double" : "unsigned int u; float") + " f; } x; x.u = " + fl[i][1] + (i < 3 ? "ULL" : "U") + "; return x.f; }");
+    }
+    bool compile(std::string& out) {
+        const std::vector<Ent> e = m.read(h.ent, count(C_ENT)); std::vector<Inst> seed(1); u32 mn = 0;
+        for (u32 i = 0; i < e.size(); i++) { // where to start: main, and whatever else must be right
+            const Ent& x = e[i]; if (x.parent >= 0 || (x.flags & (F_TEMPLATE | F_INLINE | F_CONSTEXPR | F_FULLSPEC))) continue; Inst n{};
+            if (x.flags & F_LAMBDA) continue; if (x.kind == E_FUNC && x.body && !(x.flags & F_STATIC)) n.ent = (i32)i; else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) n.ent = (i32)i | EMIT; else continue; if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size(); seed.push_back(n);
+        }
+        if (!mn) { fprintf(stderr, "%s: there is no main function\n", file.c_str()); return false; } const u32 ns = (u32)seed.size();
+        { Inst* p = m.alloc<Inst>(ns); m.put(p, seed.data(), ns); Db* D = d; m.each(ns - 1, [=] HDL (u32 i) { Core x; x.D = D; const Inst& n = p[i + 1]; x.mkinst(n.ent, 0, 0); }); }
+        u32 good, wrong, open_; if (!asserts(good, wrong, open_, true)) return false;
+        const u32 ni = count(C_INST); std::vector<Inst> in = m.read(h.inst, ni); u32* idx = m.alloc<u32>(h.cap_type + ni); u32* kinds = m.alloc<u32>(2 * ni + 16); u32* ats = m.alloc<u32>(2 * ni + 16); Out O{}; O.ref = m.alloc<u32>(h.cap_inst); O.used = m.alloc<u32>(h.cap_type); O.tag = m.alloc<u32>(h.cap_type); O.depth = m.alloc<u32>(h.cap_type);
+        std::vector<u32> todo, used(ni, 0); for (u32 i = 1; i < ni; i++) if (!in[i].cls && !in[i].args) for (u32 k = 1; k < ns; k++) if (seed[k].ent == in[i].ent) { const bool var = in[i].ent & EMIT; if (in[i].status != I_DONE || k == mn || (var && in[i].params == 3 && (in[i].root || in[i].fini))) todo.push_back(i); break; }
+        while (!todo.empty()) { // follow what is used, starting from these
+            std::vector<u32> broken; for (u32 i : todo) { used[i] = 1; if (in[i].status != I_DONE) broken.push_back(i); } if (!broken.empty()) return report(broken, in);
+            std::vector<u32> k, w; for (u32 i : todo) { k.push_back(P_PROTO); w.push_back(i); k.push_back(P_BODY); w.push_back(i); }
+            Note* err = m.alloc<Note>(w.size()); m.put(kinds, k.data(), k.size()); m.put(idx, w.data(), w.size()); m.each((u32)w.size(), PrintJob{ d, O, kinds, idx, ats, err }, h.rooms); if (!ok("internal error") || !notes(err, w.size())) return false;
+            const std::vector<u32> ref = m.read(O.ref, ni); todo.clear(); for (u32 i = 1; i < ni; i++) if (ref[i] && !used[i]) todo.push_back(i);
+        }
+        const u32 nt0 = count(C_TYPE); for (;;) { const u32 n = m.pick(count(C_TYPE), idx, Equal{ O.used, 1 }); if (!n) break; m.each(n, NeedJob{ d, O, idx }, h.rooms); if (!ok("internal error")) return false; } (void)nt0;
+        const u32 nt = count(C_TYPE); std::vector<u32> k, w; auto add = [&](u32 kind, const std::vector<u32>& v) { for (u32 x : v) { k.push_back(kind); w.push_back(x); } };
+        { const u32 n = m.pick(nt, idx, NotZero{ O.tag }); add(P_TAG, m.read(idx, n)); } const u32 n = m.pick(nt, idx, Equal{ O.used, 2 }); u32* ch = m.alloc<u32>(1);
+        for (u32 i = 0;; i++) { u32 z = 0; m.put(ch, &z, 1); m.each(n, DepthJob{ d, O, idx, ch }, h.rooms); m.get(&z, ch, 1); if (!z) break; if (i > 200) { fprintf(stderr, "%s: a class that contains itself\n", file.c_str()); return false; } }
+        { std::vector<u32> t = m.read(idx, n); const std::vector<u32> dep = m.read(O.depth, nt); std::stable_sort(t.begin(), t.end(), [&](u32 a, u32 b) { return dep[a] < dep[b]; }); add(P_TYPE, t); }
+        std::vector<u32> fn, vars; for (u32 i = 1; i < ni; i++) if (used[i]) { fn.push_back(i); if ((in[i].ent & EMIT) && in[i].args < Sema::SPECIAL) vars.push_back(i); } add(P_PROTO, fn); const u32 bodies = (u32)w.size(); add(P_BODY, fn); const u32 starts = (u32)w.size();
+        std::stable_sort(vars.begin(), vars.end(), [&](u32 a, u32 b) { return e[in[a].ent & ~EMIT].name < e[in[b].ent & ~EMIT].name; }); add(P_START, vars); const u32 np = (u32)w.size();
+        u32 *dk = m.alloc<u32>(np), *dw = m.alloc<u32>(np), *da = m.alloc<u32>(np + 1); Note* err = m.alloc<Note>(np); m.put(dk, k.data(), np); m.put(dw, w.data(), np); m.each(np, PrintJob{ d, O, dk, dw, da, err }, h.rooms); if (!ok("internal error") || !notes(err, np)) return false;
+        const u32 total = m.sum(da, np); O.text = m.alloc<char>(total); m.each(np, PrintJob{ d, O, dk, dw, da, err }, h.rooms); if (!ok("internal error")) return false; const std::vector<char> t = m.read(O.text, total); const std::vector<u32> a = m.read(da, np + 1);
+        out = "extern void* malloc(unsigned long long); extern void free(void*); extern void* memcpy(void*, const void*, unsigned long long); extern void* memset(void*, int, unsigned long long); extern unsigned long long strlen(const char*); extern int memcmp(const void*, const void*, unsigned long long); extern void* memchr(const void*, int, unsigned long long); extern int atexit(void (*)(void));\nstatic void start_(void);\n"; helpers(out, std::string(t.data(), t.size()));
+        out.append(t.data(), a[bodies]); out.append(t.data() + a[bodies], a[starts] - a[bodies]); out += "static void start_(void) {\n"; out.append(t.data() + a[starts], total - a[starts]); out += "}\n"; pieces = np; functions = (u32)fn.size(); return true;
+    }
+    u32 pieces = 0, functions = 0;
+    bool notes(const Note* err, size_t n) const { u32 bad = 0; for (const Note& x : m.read(err, n)) if (x.state && ++bad <= show) tell(x, x.msg); return !bad; }
+    bool report(const std::vector<u32>& broken, const std::vector<Inst>& in) const {
+        u32* w = m.alloc<u32>(broken.size()); Note* o = m.alloc<Note>(broken.size()); m.put(w, broken.data(), broken.size()); m.each((u32)broken.size(), ErrJob{ d, w, o }); std::vector<Note> r = m.read(o, broken.size());
+        for (u32 i = 0; i < r.size() && i < show; i++) { if (in[broken[i]].status == I_NEW) { r[i].tok = r[i].of; strcpy(r[i].msg, "this depends on itself, or templates nested too deeply"); } tell(r[i], r[i].msg); } return false;
     }
 };

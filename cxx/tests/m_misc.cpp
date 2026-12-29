@@ -1,0 +1,14 @@
+// Everything else a small program uses: unions, bit-fields, function pointers, statics, globals, loops, text.
+#include <stdio.h>
+struct Log { const char* n; Log(const char* a) : n(a) { printf("+%s\n", n); } ~Log() { printf("-%s\n", n); } }; Log first("first"); static Log second("second"); int ready = printf("ready\n");
+union Bits { unsigned u; unsigned char b[4]; }; struct Packed { unsigned a : 3; unsigned b : 5; int c : 4; bool d : 1; }; struct Value { int kind; union { int i; double d; const char* s; }; Value(int v) : kind(0), i(v) {} Value(double v) : kind(1), d(v) {} };
+int add(int a, int b) { return a + b; } int sub(int a, int b) { return a - b; } typedef int (*Op)(int, int); int apply(Op f, int a, int b) { return f(a, b); } template <class F> int run(F f) { return f(6, 2); } struct Mul { int operator()(int a, int b) const { return a * b; } };
+int counter() { static int n = 0; return ++n; } Log& single() { static Log l("single"); return l; } int sum(const int (&a)[4]) { int s = 0; for (int v : a) s += v; return s; } int& pick(int* p, int i) { return p[i]; }
+const char* day(int d) { switch (d) { case 0: case 6: return "weekend"; case 5: { const char* x = "friday"; return x; } default: break; } return "work"; }
+Log choose(bool b) { if (b) return Log("yes"); return Log("no"); } struct Grid { int c[3][4]; int* operator[](int i) { return c[i]; } }; int len(const char* s) { const char* p = s; while (*p) ++p; return (int)(p - s); }
+int main(int argc, char** argv) {
+    Bits b; b.u = 0x01020304; Packed p{5, 17, -3, true}; printf("%d %d %u %u %d %d %d\n", b.b[0], b.b[3], p.a, p.b, p.c, p.d, (int)sizeof(Packed)); Value v(3), w(1.5); printf("%d %.1f %d\n", v.i, w.d, w.kind); Op f = add; Op ops[] = {add, &sub}; printf("%d %d %d %d %d\n", f(1, 2), ops[1](5, 3), apply(sub, 9, 4), run(add), run(Mul()));
+    counter(); counter(); printf("%d %s %s\n", counter(), single().n, single().n); int a[4] = {1, 2, 3}; pick(a, 3) = 10; printf("%d\n", sum(a)); printf("%s %s %s\n", day(6), day(5), day(2)); { Log l = choose(true); printf("%s\n", l.n); } { const Log& r = Log("kept"); printf("%s\n", r.n); }
+    Grid g{}; g[1][2] = 8; int t = 0; for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) { if (j == 3) break; if (i == 0) continue; t += g[i][j] + 1; } printf("%d\n", t); int i = 0; do { i += 3; } while (i < 10); printf("%d %d %c %s\n", i, len("four"), "abc"[1], "ab" "cd\t\x41\102"); auto q = argc > 0 ? 1.5f : 2; printf("%.1f %d %d\n", q, 7 / 2 * 2 + 7 % 4, (1 << 4 | 3) ^ 1); if (int z = add(2, 3); z > 4) printf("z%d\n", z); if (Log* l = &first) printf("%s\n", l->n); (void)argv;
+    long long big = 1LL << 40; unsigned char c = 250; c += 10; short s = -1; printf("%lld %d %d %u\n", big, c, s, (unsigned)s); const char* raw = R"(a\n"b")"; printf("%s %d\n", raw, L'x' == 120); int m = 5; m <<= 2; m ^= 1; m >>= 1; printf("%d %d %d\n", m, !m, ~m); return 0;
+}
