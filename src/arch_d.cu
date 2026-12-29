@@ -496,13 +496,13 @@ __global__ void k_arch_d_layout_deferred_structs(
                 if (!def.done) still_pend = true;
             }
         }
-        if (d_pend_out && d_pend_cnt) {
+        if (d_pend_cnt) { // without d_pend_out they are only counted
             uint32_t pm = __ballot_sync(0xFFFFFFFFu, still_pend);
             if (pm != 0u) {
                 uint32_t wbase = 0u;
                 if (lane == 0u) wbase = atomicAdd(d_pend_cnt, (uint32_t)__popc(pm));
                 wbase = __shfl_sync(0xFFFFFFFFu, wbase, 0);
-                if (still_pend) {
+                if (still_pend && d_pend_out) {
                     uint32_t off = (uint32_t)__popc(pm & ((1u << lane) - 1u));
                     if (wbase + off < max_def_structs) d_pend_out[wbase + off] = i;
                 }
@@ -511,7 +511,7 @@ __global__ void k_arch_d_layout_deferred_structs(
     }
 }
 
-// Phase 3B-Struct Part 2 (Passes 1..9): Active-list-only layout pass (reads ONLY still-incomplete structs!)
+// Phase 3B-Struct Part 2 (all later passes): Active-list-only layout pass (reads ONLY still-incomplete structs!)
 __global__ void k_arch_d_layout_deferred_structs_list(
     DeferredStructDef* __restrict__ d_def_structs,
     const uint32_t* __restrict__ d_pend_in,
@@ -5274,9 +5274,18 @@ void gpu_build_multi_pch(
     k_arch_d_decl_deferred_structs<<<p_struct_w, 1>>>(
         out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, d_next + 16,
         (TuEnv*)out_pch.d_pch_envs, d_dscr);
-    for (uint32_t lp = 0; lp < 10u; lp++) {
+    // As many passes as the structs are nested deep; see the same loop for the files themselves.
+    uint32_t p_open = ~0u;
+    bool p_last = false;
+    for (uint32_t lp = 0; p_open > 0u; lp++) {
+        if (lp + 2u > 255u) compile_fatal("structs are nested too deeply");
+        CUDA_CHECK(cudaMemsetAsync(d_next + 19, 0, sizeof(uint32_t)));
         k_arch_d_layout_deferred_structs<<<sm_cnt_p * 2u, 128>>>(
-            d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs, lp + 2u, (lp == 9u) ? 1u : 0u);
+            d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs, lp + 2u, p_last ? 1u : 0u, nullptr, d_next + 19);
+        if (p_last) break;
+        const uint32_t before = p_open;
+        CUDA_CHECK(cudaMemcpy(&p_open, d_next + 19, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        p_last = p_open >= before;
     }
     if (tr_p) CUDA_CHECK(cudaEventRecord(pe2));
     k_arch_d_decl_deferred_funcs<<<sm_cnt_p * 16u, 32>>>(
@@ -5582,17 +5591,23 @@ void gpu_run_backend_arch_d(
         uint32_t* d_pin = d_pend_a;
         uint32_t* d_pout = d_pend_b;
         uint32_t* d_pcnt = d_bumps + 21;
-        for (uint32_t lp = 1u; lp < 10u && h_pend > 0u; lp++) {
+        // Each pass finishes the structs whose members were finished before, so nested structs need as many passes as
+        // they are deep. Structs that are still open when a pass finishes nothing have a member that is never defined.
+        bool last = false;
+        for (uint32_t lp = 1u; h_pend > 0u; lp++) {
+            if (lp + 2u > 255u) compile_fatal("structs are nested too deeply"); // DeferredStructDef::done holds one byte
             layout_passes++;
             CUDA_CHECK(cudaMemsetAsync(d_pcnt, 0, sizeof(uint32_t)));
             uint32_t lg = (h_pend + 127u) / 128u;
             if (lg > sm_cnt * 4u) lg = sm_cnt * 4u;
             k_arch_d_layout_deferred_structs_list<<<lg, 128>>>(
-                d_def_structs, d_pin, h_pend, max_def_structs, d_envs, lp + 2u, (lp == 9u) ? 1u : 0u,
-                (lp == 9u) ? nullptr : d_pout, (lp == 9u) ? nullptr : d_pcnt);
-            if (lp == 9u) break;
+                d_def_structs, d_pin, h_pend, max_def_structs, d_envs, lp + 2u, last ? 1u : 0u,
+                last ? nullptr : d_pout, last ? nullptr : d_pcnt);
+            if (last) break;
+            const uint32_t before = h_pend;
             CUDA_CHECK(cudaMemcpy(&h_pend, d_pcnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             if (h_pend > max_def_structs) h_pend = max_def_structs;
+            last = h_pend >= before;
             std::swap(d_pin, d_pout);
             d_pcnt = (d_pcnt == d_bumps + 21) ? (d_bumps + 20) : (d_bumps + 21);
         }

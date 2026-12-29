@@ -33,6 +33,31 @@ static const long long g_cond = 1 ? -1 : 0u;
 static jmp_buf jb;
 static void jump_out(int depth) { char pad[300]; pad[depth] = 1; if (depth == 0) longjmp(jb, 42); jump_out(depth - 1); pad[0]++; }
 
+/* Structs nested deeper than ten levels. */
+struct N0 { double d; };
+struct N1 { struct N0 b; char w; };
+struct N2 { struct N1 b; char w; };
+struct N3 { struct N2 b; char w; };
+struct N4 { struct N3 b; char w; };
+struct N5 { struct N4 b; char w; };
+struct N6 { struct N5 b; char w; };
+struct N7 { struct N6 b; char w; };
+struct N8 { struct N7 b; char w; };
+struct N9 { struct N8 b; char w; };
+struct N10 { struct N9 b; char w; };
+struct N11 { struct N10 b; char w; };
+struct N12 { struct N11 b; char w; };
+struct N13 { struct N12 b; char w; };
+struct N14 { struct N13 b; char w; };
+struct N15 { struct N14 b; char w; };
+struct N16 { struct N15 b; char w; };
+struct N17 { struct N16 b; char w; };
+struct N18 { struct N17 b; char w; };
+struct N19 { struct N18 b; char w; };
+struct N20 { struct N19 b; char w; };
+union NU { struct N20 n; char raw[8]; };
+struct NA { struct N12 two[2]; union NU u; };
+
 int main(void) {
     volatile double zero = 0.0; volatile float zerof = 0.0f; volatile double x = 2.5;
     CHECK(bits(-zero) == 0x8000000000000000ull);
@@ -79,6 +104,9 @@ int main(void) {
 #else
     CHECK(!"#if and C code disagree about signed char");
 #endif
+
+    CHECK(sizeof(struct N9) == 80 && sizeof(struct N10) == 88 && sizeof(struct N11) == 96 && sizeof(struct N20) == 168 && sizeof(struct NA) == 376);
+    { struct NA n, m; memset(&n, 0, sizeof n); n.u.n.w = 5; n.two[1].b.w = 6; m = n; CHECK(m.u.n.w == 5 && m.two[1].b.w == 6 && ((char *)&m)[208 + 160] == 5); }
 
     /* A switch over a constant whose labels stand in an inner { }. */
     { int r = 0; switch (2) { case 1: r = 1; break; { case 2: r = 20; case 3: r++; } } CHECK(r == 21); }
