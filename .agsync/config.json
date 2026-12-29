@@ -1,9 +1,0 @@
-{
-  "pointer_mode": "trailer",
-  "lookback_hours": 24,
-  "agents": [
-    "claude",
-    "codex",
-    "antigravity"
-  ]
-}

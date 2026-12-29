@@ -75,12 +75,11 @@ Write-Host "gpucc Windows build: $Arch, $nvcc"
 
 # Flags mirror the Makefile; -Xcompiler GCC flags become their MSVC equivalents.
 $common = @("-arch=$Arch", "-std=c++17",
-            "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX",
+            "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",
             "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
             "-diag-suppress=177,550")
 $units = @(
     @{ name = "frontend"; flags = @("-O3", "--ptxas-options=-O3") },
-    @{ name = "arch_abc"; flags = @("-O2", "--ptxas-options=-O1") },
     @{ name = "arch_d";   flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2") },
     @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") }
 )

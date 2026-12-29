@@ -163,9 +163,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
         else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
         else if (a == "--profile") { opt.profile = true; }
+#ifndef GPU2EXE_ARCH_D_ONLY
         else if (a == "--arch=A" || a == "--arch=a") { opt.arch = ARCH_A_TU_THREAD; }
         else if (a == "--arch=B" || a == "--arch=b") { opt.arch = ARCH_B_TU_WARP; }
         else if (a == "--arch=C" || a == "--arch=c") { opt.arch = ARCH_C_FUNC_DIRECT; }
+#endif
         else if (a == "--arch=D" || a == "--arch=d") { opt.arch = ARCH_D_IR_PIPELINE; }
         else if (a == "-I" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
         else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
@@ -319,6 +321,18 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
             ptrs[i] = j.base_ptr + j.tu_off[i];
             sizes[i] = j.tu_size[i];
         }
+#if GPU2EXE_WIN64
+        std::vector<std::vector<uint8_t>> coff(n);
+        for (size_t i = 0; i < n; i++) {
+            std::string cerr;
+            if (!host_coff::elf64_to_coff(ptrs[i], sizes[i], coff[i], cerr)) {
+                fprintf(stderr, "gpu2exe: %s: %s\n", j.sink.rel_names[i].c_str(), cerr.c_str());
+                err = true;
+                return;
+            }
+            ptrs[i] = coff[i].data(); sizes[i] = coff[i].size();
+        }
+#endif
         if (!write_gnu_ar_archive(j.sink.archive_path, j.sink.rel_names, ptrs, sizes, j.append_archive)) {
             err = true;
         }
@@ -339,6 +353,16 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
         if (fd < 0) { fprintf(stderr, "gpucc: failed to write %s\n", j.sink.paths[i].c_str()); return false; }
         const uint8_t* p = j.base_ptr + j.tu_off[i];
         size_t sz = j.tu_size[i], done = 0;
+#if GPU2EXE_WIN64
+        std::vector<uint8_t> coff;
+        std::string cerr;
+        if (!host_coff::elf64_to_coff(p, sz, coff, cerr)) {
+            fprintf(stderr, "gpu2exe: %s: %s\n", j.sink.paths[i].c_str(), cerr.c_str());
+            ::close(fd);
+            return false;
+        }
+        p = coff.data(); sz = coff.size();
+#endif
         while (done < sz) {
             ssize_t w = ::write(fd, p + done, sz - done);
             if (w <= 0) { ::close(fd); return false; }
@@ -818,9 +842,13 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         switch (opt.arch) {
+#ifndef GPU2EXE_ARCH_D_ONLY
             case ARCH_A_TU_THREAD:   gpu_run_backend_arch_a(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_B_TU_WARP:     gpu_run_backend_arch_b(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_C_FUNC_DIRECT: gpu_run_backend_arch_c(ts, d_tus, w_count, wp, obj_out); break;
+#else
+            default: // the older pipelines only know the Linux calling convention
+#endif
             case ARCH_D_IR_PIPELINE: gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
                                                             (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id); break;
         }

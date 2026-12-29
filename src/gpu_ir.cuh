@@ -970,7 +970,18 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
                 a.leave();
                 break;
             case IR_PROLOGUE_SUB_RSP:
-                if (o.imm != 0) {
+                if (WIN64_ABI && o.imm >= 4096) {
+                    // Windows grows the stack one guard page at a time, so touch every page in order.
+                    static const uint8_t LOOP[19] = {
+                        0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00, // L: sub rsp, 4096
+                        0x48, 0x85, 0x24, 0x24,                   //    test [rsp], rsp
+                        0x4C, 0x39, 0xDC,                         //    cmp rsp, r11
+                        0x77, 0xF0,                               //    ja L
+                        0x4C, 0x89, 0xDC};                        //    mov rsp, r11
+                    a.emit8(0x4C); a.emit8(0x8D); a.emit8(0x9C); a.emit8(0x24); // lea r11, [rsp - frame]
+                    a.emit32((uint32_t)(-(int32_t)o.imm));
+                    a.raw_bytes(LOOP, 19);
+                } else if (o.imm != 0) {
                     a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); a.emit32((uint32_t)o.imm);
                 }
                 // Save callee-saved registers right after allocating stack frame!

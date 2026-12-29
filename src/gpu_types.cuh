@@ -53,6 +53,23 @@ enum BuiltinTypeId : uint32_t {
     TID_FIRST_CUSTOM = 18
 };
 
+// gpu2exe targets Windows: Microsoft x64 calling convention and LLP64 type sizes.
+// Set to 0 to get upstream gpucc's Linux behaviour (SysV ABI, LP64) back.
+#ifndef GPU2EXE_WIN64
+#define GPU2EXE_WIN64 1
+#endif
+static constexpr bool WIN64_ABI = (GPU2EXE_WIN64 != 0);
+static constexpr uint32_t TID_LONG  = WIN64_ABI ? TID_I32 : TID_I64;
+static constexpr uint32_t TID_ULONG = WIN64_ABI ? TID_U32 : TID_U64;
+// Literal suffixes that make an integer constant at least 64 bits wide.
+static constexpr uint16_t TF_LIT64  = WIN64_ABI ? (uint16_t)TF_LLONG : (uint16_t)(TF_LONG | TF_LLONG);
+
+// Type of a declaration with `n` (>= 1) `long` keywords.
+__device__ __forceinline__ uint32_t tid_of_long(int n, bool is_unsigned) {
+    if (n >= 2) return is_unsigned ? TID_U64 : TID_I64;
+    return is_unsigned ? TID_ULONG : TID_LONG;
+}
+
 struct TypeRec {
     uint8_t  kind;
     uint8_t  is_unsigned;
@@ -282,7 +299,8 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     set(TID_F80,     TY_F80,   0, 16, 16);
     set(TID_VOIDPTR, TY_PTR,   1, 8,  8, TID_VOID);
     set(TID_CHARPTR, TY_PTR,   1, 8,  8, TID_I8);
-    set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8); // SysV __va_list_tag[1] = 24 bytes!
+    if (WIN64_ABI) set(TID_VA_LIST, TY_PTR, 1, 8, 8, TID_I8); // Win64 va_list is a plain char*
+    else set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8); // SysV __va_list_tag[1] = 24 bytes!
     set(TID_I128,    TY_I128,    0, 16, 16);
     set(TID_U128,    TY_U128,    1, 16, 16);
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
@@ -442,6 +460,11 @@ __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t
 __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
     const TypeRec& t = env.types[tid];
     if (t.size == 0) return {SYSV_NO_CLASS, SYSV_NO_CLASS, 0};
+    if constexpr (WIN64_ABI) {
+        // Win64: 1/2/4/8-byte aggregates travel in one integer register, everything else by address.
+        if (t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8) return {SYSV_INT, SYSV_NO_CLASS, 1};
+        return {SYSV_MEM, SYSV_MEM, 0};
+    }
     if (t.size > 16) return {SYSV_MEM, SYSV_MEM, 0};
     uint8_t cls[2] = {SYSV_NO_CLASS, SYSV_NO_CLASS};
     sysv_merge_field(env, tid, 0, cls);

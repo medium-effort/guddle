@@ -405,7 +405,7 @@ struct LeanCompiler {
                 bool uc = has_u || (!has_s && (env->compile_flags & CF_UNSIGNED_CHAR));
                 ty = {uc ? TID_U8 : TID_I8, 0};
             } else if (has_sh) ty = {has_u ? TID_U16 : TID_I16, 0};
-            else if (nlong >= 1) ty = {has_u ? TID_U64 : TID_I64, 0};
+            else if (nlong >= 1) ty = {tid_of_long(nlong, has_u), 0};
             else if (has_u || has_s || has_i) ty = {has_u ? TID_U32 : TID_I32, 0};
             else { fail(6u); return ty; }
         }
@@ -438,7 +438,7 @@ struct LeanCompiler {
 
     __device__ __forceinline__ uint32_t lit_tid(uint64_t val, uint16_t fl) const {
         bool is_u = (fl & 1u) != 0;
-        bool is_l = (fl & 6u) != 0;
+        bool is_l = (fl & TF_LIT64) != 0;
         if (is_l) return is_u ? TID_U64 : TID_I64;
         if (is_u) return (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
         if (val <= 0x7FFFFFFFULL) return TID_I32;
@@ -504,9 +504,12 @@ struct LeanCompiler {
             return {rty, false, 0};
         }
 
-        static const uint8_t GP_REGS[6] = {RDI, RSI, RDX, RCX, R8, R9};
-        int nstk = (nargs > 6) ? (nargs - 6) : 0;
-        int stk_bytes = ((nstk * 8) + 15) & ~15;
+        static const uint8_t GP_REGS[6] = {WIN64_ABI ? RCX : RDI, WIN64_ABI ? RDX : RSI, WIN64_ABI ? R8 : RDX,
+                                           WIN64_ABI ? R9 : RCX, R8, R9};
+        constexpr int NREG = WIN64_ABI ? 4 : 6;
+        constexpr int HOME = WIN64_ABI ? 32 : 0; // Win64 callers reserve 32 bytes below the stack arguments
+        int nstk = (nargs > NREG) ? (nargs - NREG) : 0;
+        int stk_bytes = ((nstk * 8) + HOME + 15) & ~15;
         a.mov_rr64(R11, RSP);
         a.sub_ri64(RSP, 16);
         a.and_ri64(RSP, -16);
@@ -514,13 +517,13 @@ struct LeanCompiler {
         if (stk_bytes > 0) {
             a.sub_ri64(RSP, stk_bytes);
             for (int i = 0; i < nstk; i++) {
-                a.mov_rm64(RAX, RBP, arg_slots[6 + i]);
-                a.mov_mr64(RSP, i * 8, RAX);
+                a.mov_rm64(RAX, RBP, arg_slots[NREG + i]);
+                a.mov_mr64(RSP, HOME + i * 8, RAX);
             }
         }
-        int ngp = (nargs < 6) ? nargs : 6;
+        int ngp = (nargs < NREG) ? nargs : NREG;
         for (int i = 0; i < ngp; i++) a.mov_rm64(GP_REGS[i], RBP, arg_slots[i]);
-        if (ft.is_variadic) a.xor_rr32(RAX, RAX);
+        if (ft.is_variadic && !WIN64_ABI) a.xor_rr32(RAX, RAX);
         if (direct_sid != UINT32_MAX) {
             a.call_sym(direct_sid);
         } else {
@@ -1575,16 +1578,18 @@ struct LeanCompiler {
         uint32_t sub_idx = a.pos;
         a.sub_ri64(RSP, 0);
 
-        static const uint8_t GP_REGS[6] = {RDI, RSI, RDX, RCX, R8, R9};
+        static const uint8_t GP_REGS[6] = {WIN64_ABI ? RCX : RDI, WIN64_ABI ? RDX : RSI, WIN64_ABI ? R8 : RDX,
+                                           WIN64_ABI ? R9 : RCX, R8, R9};
+        constexpr uint32_t NREG = WIN64_ABI ? 4u : 6u;
         for (uint32_t i = 0; i < ft.members_count; i++) {
             const FuncParamRec& pr = env->params[ft.members_start + i];
             LeanType pty = norm_tid(pr.type_id);
             if (bail || !is_scalar(pty)) { fail(1u); return false; }
             int32_t slot = alloc_stack(8u, 8u);
-            if (i < 6u) {
+            if (i < NREG) {
                 a.mov_mr64(RBP, slot, GP_REGS[i]);
             } else {
-                a.mov_rm64(RAX, RBP, 16 + (int32_t)(i - 6u) * 8);
+                a.mov_rm64(RAX, RBP, WIN64_ABI ? 16 + (int32_t)i * 8 : 16 + (int32_t)(i - 6u) * 8);
                 a.mov_mr64(RBP, slot, RAX);
             }
             if (pr.name_len > 0u) {

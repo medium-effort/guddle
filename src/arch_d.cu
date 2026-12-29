@@ -6529,6 +6529,15 @@ void gpu_run_backend_arch_d(
             }
 
             auto emit_tu_bytes = [&](uint32_t t, const uint8_t* data, size_t sz, std::vector<uint8_t>* owned_move = nullptr) -> bool {
+#if GPU2EXE_WIN64
+                std::vector<uint8_t> coff;
+                std::string cerr;
+                if (!host_coff::elf64_to_coff(data, sz, coff, cerr)) {
+                    fprintf(stderr, "gpu2exe: %s\n", cerr.c_str());
+                    return false;
+                }
+                data = coff.data(); sz = coff.size(); owned_move = &coff;
+#endif
                 if (to_archive) {
                     if (owned_move) {
                         arch_owned[t] = std::move(*owned_move);

@@ -14,6 +14,13 @@ struct OutputSink {
     std::string archive_path;           // non-empty when --emit-archive <file.a> is used
 };
 
+#include "host_coff.hpp"
+
+// gpu2exe writes Windows COFF objects; 0 restores upstream's ELF output (see gpu_types.cuh).
+#ifndef GPU2EXE_WIN64
+#define GPU2EXE_WIN64 1
+#endif
+
 // Fast Zero-Copy GNU `ar` archive writer via writev() (1 sequential pass, ZERO 100MB buffer copy!)
 inline bool write_gnu_ar_archive(
     const std::string& path,
