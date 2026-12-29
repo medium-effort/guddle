@@ -5,6 +5,9 @@
 > **C++ preview:** As far as I know, the first compiler to translate C++ into machine code on a GPU. Early prototype:
 > it supports a small part of C++, goes through C on the GPU, and links on the CPU. Built on
 > [gpucc](https://github.com/kklemon/gpucc) by kklemon.
+>
+> This preview is the start, not the end: the goal is complete C++ on the GPU, and work on it continues now.
+> See the [roadmap](#roadmap).
 
 **Compiles C, and a small part of C++, on an NVIDIA GPU into native Windows x64 programs.**
 
@@ -91,6 +94,27 @@ templates, `auto`, range-based `for`, `new` and `delete`.
 
 **Does not work yet:** `<vector>`, `<iostream>` and the rest of the C++ standard library, namespaces, lambdas,
 exceptions, and most larger programs.
+
+### Roadmap
+
+**The goal is complete C++, compiled on the GPU:** ordinary programs that use Microsoft's real `<vector>` and
+`<iostream>`, not only small examples.
+
+The preview was built to find out if this is possible. A new front end, made for the whole language, is being built
+now in `cxx/front`:
+
+| Step | State |
+|---|---|
+| Read every declaration of Microsoft's `<vector>` in parallel on the GPU | done, 11,568 declarations |
+| Namespaces, templates and constants | done for types and constants: 10,220 questions about `<type_traits>` get the same answers as from Microsoft's compiler |
+| Choosing functions, constructors, `constexpr` functions, and writing programs with the new front end | **being worked on now** |
+| Microsoft's `<vector>` | next milestone |
+| Straight to machine code on the GPU, without C in between | after `<vector>` |
+| Exceptions, lambdas, and Microsoft's class layout and function names | planned |
+| Microsoft's `<iostream>` | planned |
+| Larger, existing C++ projects | planned |
+
+This is hard, and the order can change. A step only counts as done when its results match Microsoft's compiler.
 
 ### Tests
 

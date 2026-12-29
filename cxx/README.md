@@ -2,7 +2,7 @@
 
 **Goal: compile full C++ on the GPU, up to programs that use Microsoft's real `<vector>` and `<iostream>`.**
 
-Status: experimental, and far from that goal. This folder is not part of `gpu2exe.exe` yet; `cpp2exe.ps1` runs both.
+Status: experimental, far from that goal, and being worked on now. This folder is not part of `gpu2exe.exe` yet; `cpp2exe.ps1` runs both.
 
 ## Try it
 
@@ -40,10 +40,11 @@ Two ideas make C++ fit on a GPU:
 | Reading all declarations of Microsoft's `<vector>` | done in `front.cu` |
 | Namespaces, nested types, partial specialization, SFINAE, parameter packs, constants | done in `front.cu`, for types and constants |
 | Microsoft's `<type_traits>` | about 50 of its checks and conversions, on up to 53 types, answer the same as Microsoft's compiler |
-| Choosing between functions: argument deduction, overloads, constructors, `constexpr` functions | next |
-| Writing C from the new front end | |
-| Microsoft's `<vector>`, first with exceptions turned off | |
-| Exceptions, Microsoft's class layout and function names | |
+| Choosing between functions: argument deduction, overloads, constructors, `constexpr` functions | being worked on now |
+| Writing C from the new front end | next |
+| Microsoft's `<vector>`, first with exceptions turned off | next milestone |
+| Straight to machine code on the GPU, without C in between | after `<vector>` |
+| Exceptions, lambdas, Microsoft's class layout and function names | |
 | Microsoft's `<iostream>` | |
 
 ## Build and test
