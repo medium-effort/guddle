@@ -7595,8 +7595,22 @@ struct FuncCompilerT {
                 uint32_t match_pos = UINT32_MAX, def_pos = UINT32_MAX;
                 uint32_t p = body_lbrace + 1;
                 int bdep = 0;
+                bool deep_label = false; // a label inside an inner block: this shortcut cannot jump there
                 while (p < body_rbrace) {
                     uint8_t tk = cur.kinds[p];
+                    if (tk == TK_SWITCH || tk == TK_GENERIC) { // the labels in here are not ours
+                        int par = 0;
+                        for (p++; p < body_rbrace; p++) {
+                            if (cur.kinds[p] == TK_LPAREN) par++;
+                            else if (cur.kinds[p] == TK_RPAREN && --par <= 0) { p++; break; }
+                        }
+                        if (tk == TK_SWITCH && p < body_rbrace && cur.kinds[p] == TK_LBRACE) {
+                            uint32_t m = cur.ts->d_match[p];
+                            p = (m != UINT32_MAX && m < body_rbrace) ? m + 1 : body_rbrace;
+                        }
+                        continue;
+                    }
+                    if (bdep > 0 && (tk == TK_CASE || tk == TK_DEFAULT)) { deep_label = true; break; }
                     if (tk == TK_LBRACE) { bdep++; p++; continue; }
                     if (tk == TK_RBRACE) { if (bdep > 0) bdep--; p++; continue; }
                     if (bdep == 0 && tk == TK_CASE) {
@@ -7617,6 +7631,7 @@ struct FuncCompilerT {
                     }
                     p++;
                 }
+                if (!deep_label) {
                 uint32_t pick = (match_pos != UINT32_MAX) ? match_pos : def_pos;
                 uint32_t b_start = num_breaks;
                 if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
@@ -7658,6 +7673,7 @@ struct FuncCompilerT {
                 cur.pos = (body_rbrace < cur.end) ? (body_rbrace + 1) : cur.end;
                 stmt_terminated = false;
                 return;
+                }
             }
             cur.pos = save_lp;
         }

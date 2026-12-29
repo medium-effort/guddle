@@ -40,13 +40,18 @@ def reference(src, env):
     return rest if head == "ok" else None
 
 
-def ours(src, front, flags):
+def ours(src, front, flags, env):
     c, exe = WORK / f"{src.stem}.c", WORK / f"{src.stem}.exe"
     c.unlink(missing_ok=True), exe.unlink(missing_ok=True)
+    if front.stem.startswith("front"):  # the new front end reads Microsoft's headers, after cl has preprocessed them
+        pre = WORK / f"{src.stem}.i"
+        p = subprocess.run(["cl", "/nologo", "/std:c++17", "/D_HAS_EXCEPTIONS=0", "/EP", str(src)], cwd=WORK, env=env, capture_output=True, timeout=60)
+        pre.write_bytes(p.stdout)
+        src = pre
     code, info = run([front, *flags, src, c])
     if code or not c.exists():
         return None, info.strip()
-    code, log = run([BUILD / "gpu2exe.exe", c, "-o", exe])
+    code, log = run([BUILD / "gpu2exe.exe", c, "-o", exe, *(["-llibcpmt"] if front.stem.startswith("front") else [])])
     if not exe.exists():
         return None, "gpu2exe: " + log.strip()
     return "%d\n%s" % run([exe]), info.strip()
@@ -62,13 +67,14 @@ def main():
     front = BUILD / f"{a.front}.exe"
     if a.cpu and (BUILD / f"{a.front}.cpu.exe").exists():
         front = BUILD / f"{a.front}.cpu.exe"
+    print(f"testing {front.name}{' --cpu' if a.cpu and not front.stem.endswith('.cpu') else ''}")
     tests = [t for t in sorted((HERE / "tests").glob("*.cpp")) if not a.names or any(n in t.stem for n in a.names)]
     env = msvc_env()
     os.environ["PATH"] = env.get("Path", env.get("PATH", ""))
     # Two at a time on the GPU: each run reserves over a gigabyte of its memory.
     with cf.ThreadPoolExecutor(5) as cpu, cf.ThreadPoolExecutor(2) as gpu:
         refs = {t: cpu.submit(reference, t, env) for t in tests}
-        mine = {t: gpu.submit(ours, t, front, ["--cpu"] if a.cpu else []) for t in tests}
+        mine = {t: gpu.submit(ours, t, front, ["--cpu"] if a.cpu else [], env) for t in tests}
     bad = 0
     for t in tests:
         want, (got, info) = refs[t].result(), mine[t].result()

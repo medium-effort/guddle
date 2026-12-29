@@ -31,7 +31,7 @@ KW(virtual) KW(void) KW(volatile) KW(wchar_t) KW(while) KW(main) KW(__int64) KW(
 KW(__forceinline) KW(__inline) KW(_Pragma) KW(__cdecl) KW(__stdcall) KW(__fastcall) KW(__vectorcall) KW(__thiscall) KW(__clrcall) KW(__ptr64)
 KW(__ptr32) KW(__unaligned) KW(__restrict) KW(__w64) KW(__extension__) KW(R) KW(LR) KW(u8R) KW(uR) KW(UR) KW(L) KW(u8) KW(u) KW(U) KW(typeid) KW(throw) KW(__underlying_type)
 #undef KW
-static constexpr u64 h_dtor = H("~"), h_ctor = H("(ctor)"), h_conv = H("(conversion)"), h_op = H("operator");
+static constexpr u64 h_dtor = H("~"), h_ctor = H("(ctor)"), h_inherit = H("(using ctor)"), h_lambda = H("(lambda)"), h_conv = H("(conversion)"), h_op = H("operator");
 HD u64 h_oper(u64 punct) { return mix(h_op, punct); }
 
 enum TokKind : u8 { T_EOF, T_ID, T_NUM, T_STR, T_CHR, T_P };
@@ -52,7 +52,7 @@ enum EntFlags : u32 {
     F_STATIC = 1, F_VIRTUAL = 2, F_EXPLICIT = 4, F_CONSTEXPR = 8, F_CONST = 16, F_PURE = 32, F_DELETED = 64, F_DEFAULTED = 128, F_CTOR = 256,
     F_DTOR = 512, F_CONV = 1024, F_ELLIPSIS = 2048, F_ALIAS = 4096, F_EXTERN = 8192, F_EXTC = 16384, F_FRIEND = 32768, F_ANON = 65536,
     F_UNION = 1 << 17, F_FULLSPEC = 1 << 18, F_SCOPED = 1 << 19, F_BRACE = 1 << 20, F_LREF = 1 << 21, F_RREF = 1 << 22, F_INLINE = 1 << 23,
-    F_TEMPLATE = 1 << 24, F_MUTABLE = 1 << 25, F_VOLATILE = 1 << 26, F_NOEXCEPT = 1 << 27, F_TRAILING = 1 << 28, F_FINAL = 1 << 29, F_ALIGNED = 1 << 30
+    F_TEMPLATE = 1 << 24, F_MUTABLE = 1 << 25, F_VOLATILE = 1 << 26, F_NOEXCEPT = 1 << 27, F_TRAILING = 1 << 28, F_FINAL = 1 << 29, F_ALIGNED = 1 << 30, F_LAMBDA = 1u << 31
 };
 struct Ent {
     u64 h, scope;       // name, and the scope it was declared in
@@ -94,18 +94,32 @@ enum TypeKind : u32 {
 };
 enum FuncFlags : u32 { FF_ELLIPSIS = 1, FF_NOEXCEPT = 2, FF_CONST = 4, FF_VOLATILE = 8, FF_LREF = 16, FF_RREF = 32 };
 struct Type { u32 k, a, n, own, list, dep; i64 val; };
-struct Inst { i32 ent; u32 cls, args, ret, status, errtok, on, body_n, proto_n; const char* msg; }; // one function to write
-enum InstStatus : u32 { I_NEW, I_DONE, I_RETRY, I_ERROR };
+static constexpr i32 EMIT = 0x20000000; // added to the number of a variable: the variable itself, not only its value
+struct Inst { i32 ent; u32 cls, args, ret, status, errtok, on, root, vars, params, sig, fini; const char* msg; }; // one function or variable to write
+enum InstStatus : u32 { I_NEW, I_DONE, I_ERROR, I_DEEP /* no thread has enough room for it */ };
 
 struct Memo { i32 ent; u32 cls, args, t, cat, known; i64 v; }; // a constant or alias that has been worked out
 
-enum Counter { C_ENT, C_TPAR, C_PAR, C_TYPE, C_LIST, C_INST, C_MEMO, C_ERR, C_FULL, C_N };
+// ---------------------------------------------------------------- the tree of a function
+// Printed as C for now. `next` links the statements of a block and the arguments of a call.
+enum Op : u32 {
+    X_NONE, X_INT /* a, b: value */, X_TOK /* a: number */, X_STR /* a: first token, b: how many */, X_LOCAL /* a: L_VAR */, X_GLOBAL /* a: instance */, X_FN /* a: instance */,
+    X_SELF, X_UN /* a, c: operator */, X_POST, X_BIN /* a, b, c: operator */, X_ASSIGN, X_COND /* a, b, c */, X_COMMA /* a, b */, X_CALL /* a: function, b: arguments */,
+    X_FIELD /* a: object, b: member */, X_BASE /* a: object, b: number of the base, c: 1 if it takes no room */, X_DEREF, X_ADDR, X_CAST, X_ZERO /* a: object */, X_TYPEID /* a: type */, X_ICE /* 1 in constants, 0 when the program runs */, X_HOLE /* a: the object, filled in later */,
+    X_INIT /* a class value that has no place yet. a: expression that builds it, b: its X_HOLE */, X_VPTR /* a: object */, X_SLOT /* a: object, b: number, c: parameter types; t: result */, X_VTABLE /* a: instance */, X_COPYSTR /* a: array, b: string */,
+    S_EXPR, S_IF, S_WHILE, S_DO, S_FOR, S_RET, S_BREAK, S_CONT, S_BLOCK, S_SWITCH, S_CASE, S_DEFAULT, S_LABEL, S_GOTO, S_ONCE /* a: L_VAR, b: statement run the first time */,
+    L_VAR /* a: name, b: previous local, c: LocalFlags, d: number, e: next of all locals */, L_TYPE, L_NS /* using namespace. c: namespace */, L_USE /* using X::name. c: entity, d: class */, L_PACK /* c: how many, d: first element, linked by next */
+};
+enum LocalFlags : u32 { LF_BYPTR = 1 /* the variable holds the address */, LF_DTOR = 2, LF_KNOWN = 4 /* next: X_INT */, LF_STATIC = 8, LF_PARAM = 16, LF_MAYBE = 32 /* a flag says if it was built */ };
+struct Node { u32 op, t, a, b, c, d, next, e; };
+
+enum Counter { C_ENT, C_TPAR, C_PAR, C_TYPE, C_LIST, C_INST, C_MEMO, C_NODE, C_ERR, C_FULL, C_N };
 struct Db {
     const char* src; Tok* tok; Ent* ent; TPar* tpar; Par* par; u32* names;  // names: hash table of entities
     Type* type; u32* types; u32* list; u32* lists; Inst* inst; u32* insts;
     u32 *sel, *selargs; // per class type: the entity that defines it (plus 1), and the arguments of that entity
-    Memo* memo; u32* memos;
-    u32* cnt;
+    Memo* memo; u32* memos; Node* node; u32 cap_node;
+    u32* cnt; char* room; u32 rooms, room_size; // room: what each thread may use besides its stack, see Sema::Room
     u32 nsrc, ntok, cap_tok, cap_ent, cap_tpar, cap_par, cap_type, cap_list, cap_inst, cap_memo, mask, stack;
 };
 

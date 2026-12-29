@@ -90,7 +90,7 @@ struct Index : Core {
             if (tk(q).kind != T_P) continue;
             const u64 c = tk(q).h;
             if (c == '<') { if (q == p || isid(q - 1)) d++; }
-            else if (c == '>') { if (!--d) return q + 1; }
+            else if (c == '>') { if (!--d) { const u8 k = tk(q + 1).kind; return k == T_NUM || k == T_STR || k == T_CHR ? 0 : q + 1; } } // `a < b, c > 0` compares
             else if (c == '(' || c == '[' || c == '{') q = tk(q).match;
             else if (c == ';' || c == ')' || c == '}') return 0;
         }
@@ -105,7 +105,7 @@ struct Index : Core {
         for (p++; p + 1 < end;) {
             TPar t{}; u32 q = p;
             if (isk(q, h_template)) { t.kind = 2; q = angles(q + 1); if (!q) { fail(p); return end; } q++; }
-            else if ((isk(q, h_class) || isk(q, h_typename)) && !(isid(q + 1) && isp(q + 2, COLONS))) { t.kind = 0; q++; }
+            else if ((isk(q, h_class) || isk(q, h_typename)) && !isp(q + 1, COLONS) && !(isid(q + 1) && (isp(q + 2, COLONS) || isp(q + 2, '<')))) { t.kind = 0; q++; }
             else { t.kind = 1; t.type = q; }
             // up to the comma; the name is the last word before it or before '='
             u32 last = 0, stop = q;
@@ -136,8 +136,16 @@ struct Index : Core {
         }
         return end + 1;
     }
+    // T x(1): do these parentheses hold values, so that x is a variable? A name alone could be a type; then it is a function.
+    NI bool holds_values(u32 p) const {
+        const u32 r = p + 1; const Tok& t = tk(r); if (t.kind == T_NUM || t.kind == T_STR || t.kind == T_CHR) return true;
+        if (t.kind == T_P) return isp(r, '&') || isp(r, '-') || isp(r, '!') || isp(r, '~') || isp(r, '+') || isp(r, '*') || isp(r, '(');
+        if (!isid(r) || isk(r, h_decltype)) return false; const u64 h = t.h; if (h == h_true || h == h_false || h == h_nullptr || h == h_new || h == h_sizeof || h == h_static_cast || h == h_reinterpret_cast || h == h_const_cast) return true; if (is_builtin_type(r)) return false;
+        u32 q = r + 1; while (isp(q, COLONS) && isid(q + 1)) q += 2; if (isp(q, '(')) return !isp(q + 1, '*') && !isp(q + 1, '&') && !isp(q + 1, ANDAND) && holds_values(q);
+        return isp(q, '.') || isp(q, ARROW) || isp(q, '+') || isp(q, '-') || isp(q, '/') || isp(q, '%') || isp(q, '[') || isp(q, '?') || isp(q, '|') || isp(q, P2('=', '='));
+    }
     NI u32 function(u32 p, Ent& f, Where& w) { // p at the '(' of the parameters
-        f.kind = E_FUNC; p = params(p, f);
+        if (f.kind != E_OUTDEF) f.kind = E_FUNC; p = params(p, f);
         for (;; p++) {
             if (isk(p, h_const)) f.flags |= F_CONST; else if (isk(p, h_volatile)) f.flags |= F_VOLATILE; else if (isp(p, '&')) f.flags |= F_LREF; else if (isp(p, ANDAND)) f.flags |= F_RREF;
             else if (isk(p, h_override)) f.flags |= F_VIRTUAL; else if (isk(p, h_final)) f.flags |= F_VIRTUAL;
@@ -203,10 +211,10 @@ struct Index : Core {
             e.kind = E_NS; p++;
             if (isid(p) && isp(p + 1, '=')) { e.kind = E_NSALIAS; e.name = p; e.h = tk(p).h; e.type = p + 2; ent(e, w); return past(p, ';') + 1; }
             e.scope = w.scope; e.sub = w.scope;
-            while (isid(p)) { e.name = p; e.h = tk(p).h; e.scope = e.sub; e.sub = mix(e.sub, e.h); p++; if (isp(p, COLONS)) p++; }
+            Where in = w; while (isid(p)) { e.name = p; e.h = tk(p).h; e.scope = e.sub; e.sub = mix(e.sub, e.h); p++; if (isp(p, COLONS)) { p++; in.ns = (i32)ent(e, in); } } // A::B::C { }: also A and B
             if (!isp(p, '{')) { fail(p); return p + 1; }
             e.body = p; if (!e.name) { e.flags |= F_ANON; e.h = mix(0xA0A0, p); }
-            ent(e, w);
+            ent(e, in);
             if (e.flags & F_INLINE) { Ent u{}; u.kind = E_USINGDIR; u.h = H("using namespace"); u.sub = e.sub; u.scope = e.scope; ent(u, w); }
             return tk(p).match + 1;
         }
@@ -226,7 +234,8 @@ struct Index : Core {
                 if (isk(p, h_typename)) p++;
                 Ent u = e; u.kind = E_USING; u.type = p; u32 last = p;
                 while (tk(p).kind != T_EOF && !isp(p, ',') && !isp(p, ';')) { if (isid(p)) last = p; if (isk(p, h_operator)) { last = p; p++; if (isp(p, '(') || isp(p, '[')) p++; } const u32 a = isp(p, '<') ? angles(p) : 0; p = a ? a : p + 1; }
-                u.name = last; u.h = isk(last, h_operator) ? h_oper(tk(last + 1).h) : tk(last).h; ent(u, w); if (!isp(p, ',')) break; p++;
+                u.name = last; u.h = isk(last, h_operator) ? h_oper(tk(last + 1).h) : tk(last).h; if (w.parent >= 0 && isp(last - 1, COLONS)) { u32 q = last - 2; if (isp(q, '>')) { int k = 0; for (;; q--) { if (isp(q, '>')) k++; else if (isp(q, '<') && !--k) { q--; break; } } } if (isid(q) && tk(q).h == u.h) u.h = h_inherit; } // using Base::Base;
+                ent(u, w); if (!isp(p, ',')) break; p++;
             }
             return p + 1;
         }
@@ -298,13 +307,15 @@ struct Index : Core {
                     if (isid(r)) { name = r; inner = true; q = skip(q); while (isp(q, '(') || isp(q, '[')) q = skip(q); break; }
                     fail(q); return past(q, ';') + 1;
                 }
+                if (isp(q, '~') && isp(q - 1, COLONS) && isid(q + 1)) { e.flags |= F_DTOR; name = ++q; continue; } // A::~A()
                 if (isp(q, COLONS) || isp(q, '*') || isp(q, '&') || isp(q, ANDAND) || isp(q, DOTS)) continue;
                 break;
             }
             Ent v = e; v.name = name; v.h = name ? tk(name).h : 0; if (more) v.decl = p;
-            if (isp(q, '(') && !inner && !td) {
+            const bool vals = isp(q, '(') && !inner && !td && name && w.parent < 0 && (isp(tk(q).match + 1, ';') || isp(tk(q).match + 1, ',')) && holds_values(q);
+            if (isp(q, '(') && !inner && !td && !vals) {
                 const u32 r = tk(q).match + 1; // T x(1) is a variable when it stands in a function; here it is a function
-                (void)r; if (name && isp(name - 1, COLONS)) { v.kind = E_OUTDEF; }
+                (void)r; if (name && (isp(name - 1, COLONS) || (isp(name - 1, '~') && isp(name - 2, COLONS)))) { v.kind = E_OUTDEF; }
                 if (v.kind == E_OUTDEF) { Where o = w; const u32 save = np; Ent x = v; u32 z = function(q, x, o); (void)save; return z; }
                 if (!w.scope || (isp(r, ARROW) && name == e.type)) { return past(q, ';') + 1; } // deduction guide
                 if (e.flags & F_FRIEND) v.scope = w.ns >= 0 ? en(w.ns).sub : GLOBAL;
@@ -312,6 +323,7 @@ struct Index : Core {
             }
             if (!name && !isp(q, ':')) { fail(q); return past(q, ';') + 1; }
             v.kind = td ? E_TYPEDEF : name && isp(name - 1, COLONS) ? E_OUTDEF : e.aux ? E_VARSPEC : E_VAR;
+            if (vals) { v.init = q; q = skip(q); }
             while (isp(q, '[') || (td && isp(q, '('))) q = skip(q);
             if (isp(q, ':')) { v.bits = q + 1; while (tk(q).kind != T_EOF && !isp(q, ',') && !isp(q, ';') && !isp(q, '=')) q = skip(q); }
             if (isp(q, '=') || isp(q, '{')) {
@@ -324,6 +336,23 @@ struct Index : Core {
             if (!isp(q, ';')) { fail(q); return q + 1; }
             return q + 1;
         }
+    }
+    // Is token i the '[' of a lambda?
+    NI bool lambda_at(u32 i) const {
+        if (!isp(i, '[') || isp(i + 1, '[')) return false; const u32 q = i - 1, e = tk(i).match + 1; if (!isp(e, '(') && !isp(e, '{')) return false;
+        if (tk(q).kind == T_STR || tk(q).kind == T_NUM || isp(q, ')') || isp(q, ']')) return false; return !isid(q) || isk(q, h_return) || isk(q, h_else) || isk(q, h_do);
+    }
+    NI void lambda(u32 i) { // records a class with one field, for what is captured, and operator()
+        const u64 u = mix(h_lambda, i); Ent c{}; c.kind = E_CLASS; c.flags = F_LAMBDA; c.h = u; c.sub = mix(u, 1); c.name = c.body = i; Where w{ u, -1, -1, 0, 0, -1 }; const i32 id = (i32)ent(c, w);
+        Where in{ c.sub, id, -1, 0, 0, -1 }; Ent v{}; v.kind = E_VAR; v.flags = F_LAMBDA; v.h = mix(u, 2); v.name = i; ent(v, in);
+        Ent f{}; f.kind = E_FUNC; f.flags = F_LAMBDA | F_CONST; f.h = h_oper('('); f.name = i; u32 p = tk(i).match + 1; f.tp0 = nt;
+        if (isp(p, '(')) {
+            const u32 e = tk(p).match; for (u32 q = p + 1; q < e; q++) if (isk(q, h_auto)) { TPar t{}; t.h = mix(H("(auto)"), q); u32 r = q + 1; while (isp(r, '&') || isp(r, ANDAND) || isk(r, h_const)) r++; if (isp(r, DOTS)) t.pack = 1; if (!dry) { if (nt < D->cap_tpar) D->tpar[nt] = t; else full(C_TPAR); } nt++; f.ntp++; }
+            if (f.ntp) f.flags |= F_TEMPLATE; p = params(p, f);
+        }
+        for (;; p++) { if (isk(p, H("mutable"))) f.flags &= ~(u32)F_CONST; else if (isk(p, h_noexcept)) { if (isp(p + 1, '(')) { f.bits = p + 2; p = tk(p + 1).match; } else f.flags |= F_NOEXCEPT; } else if (!isk(p, h_constexpr)) break; }
+        if (isp(p, ARROW)) { f.flags |= F_TRAILING; f.type = ++p; while (tk(p).kind != T_EOF && !isp(p, '{')) { const u32 a = isp(p, '<') ? angles(p) : 0; p = a ? a : skip(p); } }
+        if (!isp(p, '{')) { fail(i); return; } f.body = p; ent(f, in);
     }
     // Can token i be the start of a declaration? Decided from the tokens around it, so all tokens can be tested at once.
     NI bool starts(u32 i) const {
