@@ -3,6 +3,7 @@
 // data (.pdata/.xdata) is added for every function with the standard frame-pointer prologue.
 #include "host_coff.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -108,11 +109,11 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         const uint32_t shndx = get<uint16_t>(s + 6);
         const uint64_t value = get<uint64_t>(s + 8), sz = get<uint64_t>(s + 16);
         std::string nm = str(sh[symtab].link, get<uint32_t>(s));
-        if (k == 0) { add_sym("", 0, -1, 0, 3); continue; }
+        if (k == 0) { add_sym(".null", 0, -1, 0, 3); continue; } // link.exe crashes on empty names
         if (type == 4) { sym_no[k] = add_sym(".file", 0, -2, 0, 3); continue; }
         if (type == 3) { // section symbol
             const int no = shndx < shnum ? map[shndx] : 0;
-            sym_no[k] = no ? add_sym(secs[no - 1].name, 0, (int16_t)no, 0, 3) : add_sym("", 0, -1, 0, 3);
+            sym_no[k] = no ? add_sym(secs[no - 1].name, 0, (int16_t)no, 0, 3) : add_sym(".null", 0, -1, 0, 3);
             continue;
         }
         if (shndx == 0xFFF2) { sym_no[k] = add_sym(nm, (uint32_t)sz, 0, 0, 2); continue; }      // common
@@ -128,7 +129,7 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         const int no = shndx < shnum ? map[shndx] : 0;
         if (!no) { sym_no[k] = add_sym(nm, 0, -1, 0, 3); continue; }
         sym_no[k] = add_sym(nm, (uint32_t)value, (int16_t)no, type == 2 ? 0x20 : 0, bind ? 2 : 3);
-        if (type == 2 && sz >= 4) funcs.push_back({no, (uint32_t)value, (uint32_t)(value + sz)});
+        if (type == 2) funcs.push_back({no, (uint32_t)value, 0});
     }
 
     for (uint32_t i = 1; i < shnum; i++) {
@@ -176,11 +177,22 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
     // Unwind data: `push rbp; mov rbp, rsp` makes RBP the frame register, so one UNWIND_INFO fits all.
     static const uint8_t PROLOGUE[4] = {0x55, 0x48, 0x89, 0xE5};
     static const uint8_t UNWIND[8] = {0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50};
+    // The GPU does not record function sizes: a function ends where the next one starts.
+    std::sort(funcs.begin(), funcs.end(), [](const Func& a, const Func& b) {
+        return a.sec != b.sec ? a.sec < b.sec : a.start < b.start;
+    });
+    funcs.erase(std::unique(funcs.begin(), funcs.end(), [](const Func& a, const Func& b) {
+        return a.sec == b.sec && a.start == b.start; // aliases
+    }), funcs.end());
+    for (size_t i = 0; i < funcs.size(); i++) {
+        const bool last = i + 1 == funcs.size() || funcs[i + 1].sec != funcs[i].sec;
+        funcs[i].end = last ? (uint32_t)secs[funcs[i].sec - 1].data.size() : funcs[i + 1].start;
+    }
     Section pdata;
     std::vector<uint32_t> sec_sym(secs.size() + 1, 0);
     for (const Func& f : funcs) {
         const Section& s = secs[f.sec - 1];
-        if (f.end > s.data.size() || memcmp(s.data.data() + f.start, PROLOGUE, 4) != 0) continue;
+        if (f.end > s.data.size() || f.end - f.start < 4 || memcmp(s.data.data() + f.start, PROLOGUE, 4) != 0) continue;
         if (!sec_sym[f.sec]) sec_sym[f.sec] = add_sym(s.name, 0, (int16_t)f.sec, 0, 3);
         const uint32_t at = (uint32_t)pdata.data.size();
         put(pdata.data, f.start); put(pdata.data, f.end); put(pdata.data, (uint32_t)0);
