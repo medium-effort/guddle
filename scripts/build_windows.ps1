@@ -1,14 +1,11 @@
 <#
 .SYNOPSIS
-  Builds gpucc natively on Windows with nvcc + MSVC (the Windows counterpart of `make`).
+  Builds gpu2exe with nvcc + MSVC.
 
 .DESCRIPTION
   Requires the CUDA Toolkit (nvcc) and Visual Studio 2022 or its Build Tools with the
   "Desktop development with C++" workload. The script finds both itself, so it runs from
-  a plain PowerShell prompt. Output: build\gpucc.exe
-
-  The compiled gpucc.exe still produces x86-64 Linux ELF64 objects (SysV ABI). To link or
-  run them on Windows you need an ELF toolchain, see docs/windows.md.
+  a plain PowerShell prompt. Output: build\gpu2exe.exe
 
 .PARAMETER Arch
   GPU architecture, e.g. sm_86. Default: detected via nvidia-smi (fallback sm_75).
@@ -84,7 +81,7 @@ if (-not $Arch) {
 }
 
 New-Item -ItemType Directory -Force $build | Out-Null
-Write-Host "gpucc Windows build: $Arch, $nvcc"
+Write-Host "gpu2exe build: $Arch, $nvcc"
 
 # Flags mirror the Makefile; -Xcompiler GCC flags become their MSVC equivalents.
 $common = @("-arch=$Arch", "-std=c++17",

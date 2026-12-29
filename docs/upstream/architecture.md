@@ -1,3 +1,6 @@
+> This is a document of the original project, [gpucc](https://github.com/kklemon/gpucc) by kklemon. It describes
+> gpucc, not gpu2exe: the commands and measurements here do not apply to gpu2exe.
+
 # Architecture
 
 `gpucc` splits compilation into a **shared GPU-resident frontend** (`src/frontend.cu`) and a **GPU backend** (default: Architecture D in `src/arch_d.cu`).

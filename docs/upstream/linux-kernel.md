@@ -1,3 +1,6 @@
+> This is a document of the original project, [gpucc](https://github.com/kklemon/gpucc) by kklemon. It describes
+> gpucc, not gpu2exe: the commands and measurements here do not apply to gpu2exe.
+
 # Booting Linux 6.12.6 Compiled on GPU
 
 `gpucc` compiles **100% of the C translation units** in both a minimal uniprocessor (695 C files) and an expanded SMP (1,648 C files, 1.46M LOC) Linux 6.12.6 `x86_64` kernel, links `vmlinux`, and boots cleanly in QEMU.
@@ -77,4 +80,4 @@ GPUCC_VM_BOOT_OK
   @linux_cfiles.txt
 ```
 
-See [demo/README.md](../demo/README.md) for the side-by-side `gcc` vs. `gpucc` + QEMU race scripts.
+See [demo/README.md](../../demo/README.md) for the side-by-side `gcc` vs. `gpucc` + QEMU race scripts.

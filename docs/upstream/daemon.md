@@ -1,3 +1,6 @@
+> This is a document of the original project, [gpucc](https://github.com/kklemon/gpucc) by kklemon. It describes
+> gpucc, not gpu2exe: the commands and measurements here do not apply to gpu2exe.
+
 # Resident Daemon Mode & `gpucc-client`
 
 Cold-starting a CUDA process incurs ~150–300 ms of driver/context initialization and VRAM pool allocation. For fast edit-compile-test loops, `gpucc` includes a persistent daemon mode and a zero-CUDA pure-C thin client (`build/gpucc-client`, ~18 KB) with `< 0.5 ms` Unix-socket IPC overhead.

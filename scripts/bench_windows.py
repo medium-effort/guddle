@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Measures how long it takes to turn C source files into a Windows program, linking included.
+
+    python scripts/bench_windows.py --lua lua-5.4.7 --sqlite sqlite-amalgamation-3470200 \
+                                    --mbedtls mbedtls-2.28.9 [--tcc tcc.exe]
+
+Compares gpu2exe with Microsoft's compiler (cl), which uses all processor cores (/MP), and with
+TinyCC if --tcc is given. Every compiler gets the same source files and settings. Compilers take
+turns, so background activity affects all of them. The tables show the median of all runs.
+"""
+import argparse
+import glob
+import os
+import pathlib
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+GPU2EXE = ROOT / "build" / "gpu2exe.exe"
+HELLO = '#include <stdio.h>\nint main(void) { printf("Hello, world!\\n"); return 0; }\n'
+MBED_CONFIG = "#undef MBEDTLS_HAVE_ASM\n#undef MBEDTLS_AESNI_C\n#undef MBEDTLS_PADLOCK_C\n"
+MBED_MAIN = """#include <stdio.h>
+#include "mbedtls/ecp.h"
+#include "mbedtls/rsa.h"
+#include "mbedtls/sha256.h"
+int main(void) { int i, r = 0; for (i = 0; i < 5; i++) r |= mbedtls_ecp_self_test(0) | mbedtls_rsa_self_test(0) | mbedtls_sha256_self_test(0); printf("%d\\n", r); return r; }
+"""
+LUA_PROGRAM = """local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
+local t = {} for i = 1, 300000 do t[i] = (i * 7919) % 300007 end table.sort(t)
+print(fib(30), t[1], t[#t])"""
+SQL_PROGRAM = """create table t(a integer primary key, b int, c text);
+with recursive n(i) as (select 1 union all select i + 1 from n where i < 150000) insert into t select i, i * 7919 % 100003, 'row ' || i from n;
+create index x on t(b);
+select count(*), sum(b), max(c) from t where b between 1000 and 90000;
+select b % 10, count(*), avg(length(c)) from t group by 1 order by 1;"""
+
+
+def msvc_environment():
+    vswhere = pathlib.Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    vs = subprocess.run([str(vswhere), "-latest", "-products", "*", "-property", "installationPath"],
+                        capture_output=True, text=True, check=True).stdout.strip()
+    out = subprocess.run(f'cmd /c ""{vs}\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>&1 && set"', capture_output=True, text=True).stdout
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def timed(cmd, cwd, env=None, **kw):
+    t = time.perf_counter()
+    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, **kw)
+    return time.perf_counter() - t, r
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--lua"), ap.add_argument("--sqlite"), ap.add_argument("--mbedtls"), ap.add_argument("--tcc")
+    ap.add_argument("--runs", type=int, default=9)
+    ap.add_argument("--slow-runs", type=int, default=3, help="runs of cl /O2")
+    ap.add_argument("--only", help="comma-separated names to measure, such as hello,lua")
+    args = ap.parse_args()
+    env = msvc_environment()
+    cl = shutil.which("cl", path=env["Path"] if "Path" in env else env["PATH"])
+
+    with tempfile.TemporaryDirectory(prefix="gpu2exe_bench_") as t:
+        tmp = pathlib.Path(t)
+        (tmp / "hello.c").write_text(HELLO)
+        projects = [("Hello world", [str(tmp / "hello.c")], [], [], [], [], None)]
+        if args.lua:
+            src = [f for f in sorted(glob.glob(os.path.join(os.path.abspath(args.lua), "src", "*.c"))) if not f.endswith("luac.c")]
+            (tmp / "p.lua").write_text(LUA_PROGRAM)
+            projects.append(("Lua 5.4.7", src, ["LUA_USE_JUMPTABLE=0"], [], [], ["p.lua"], None))
+        if args.mbedtls:
+            root = os.path.abspath(args.mbedtls)
+            (tmp / "mbed_config.h").write_text(MBED_CONFIG)
+            (tmp / "mbed_main.c").write_text(MBED_MAIN)
+            projects.append(("mbedTLS 2.28.9", sorted(glob.glob(os.path.join(root, "library", "*.c"))) + [str(tmp / "mbed_main.c")],
+                             ['MBEDTLS_USER_CONFIG_FILE="mbed_config.h"', "MBEDTLS_NO_UDBL_DIVISION"],
+                             [os.path.join(root, "include"), str(tmp)], ["ws2_32", "advapi32", "bcrypt"], [], None))
+        if args.sqlite:
+            root = os.path.abspath(args.sqlite)
+            projects.append(("SQLite 3.47.2", [os.path.join(root, f) for f in ("sqlite3.c", "shell.c")],
+                             ["SQLITE_THREADSAFE=0", "SQLITE_OMIT_LOAD_EXTENSION"], [root], [], [":memory:"], SQL_PROGRAM))
+
+        if args.only:
+            wanted = args.only.lower().split(",")
+            projects = [p for p in projects if p[0].split()[0].lower() in wanted]
+
+        def command(compiler, name, src, defs, incs, libs):
+            exe = str(tmp / f"{name.split()[0]}_{compiler.replace(' ', '').replace('/', '')}.exe")
+            if compiler.startswith("cl"):
+                obj = tmp / "obj"
+                obj.mkdir(exist_ok=True)
+                return exe, [cl, "/nologo", "/w", compiler.split()[1], *(["/MP"] if len(src) > 1 else []), *(f"/D{d}" for d in defs),
+                             *(f"/I{i}" for i in incs), *src, f"/Fe{exe}", f"/Fo{obj}\\", "/link", *(f"{l}.lib" for l in libs)], env
+            cc = str(GPU2EXE) if compiler == "gpu2exe" else os.path.abspath(args.tcc)
+            return exe, [cc, *(f"-D{d}" for d in defs), *(f"-I{i}" for i in incs), *src, *(f"-l{l}" for l in libs), "-o", exe], None
+
+        compilers = ["gpu2exe", "cl /Od", "cl /O2"] + (["TinyCC"] if args.tcc else [])
+        print("| Project | Files | Lines | " + " | ".join(compilers) + " |\n|---|---:|---:|" + "---:|" * len(compilers), flush=True)
+        speed, details = [], []
+        for name, src, defs, incs, libs, run_args, stdin in projects:
+            times, exes, failed = {c: [] for c in compilers}, {}, {}
+            for i in range(args.runs + 1):
+                for c in compilers:
+                    if c in failed or (c == "cl /O2" and not 0 < i <= args.slow_runs):
+                        continue
+                    exe, cmd, e = command(c, name, src, defs, incs, libs)
+                    sec, r = timed(cmd, tmp, e)
+                    if r.returncode != 0:
+                        failed[c] = (r.stdout + r.stderr).strip().splitlines()[:3]
+                    elif i > 0:  # the first run only fills the disk cache
+                        times[c].append(sec)
+                        exes[c] = exe
+            lines = sum(open(f, "rb").read().count(b"\n") for f in src)
+            cell = lambda c: "does not build" if c in failed else f"{statistics.median(times[c]):.2f} s"
+            print(f"| {name} | {len(src)} | {lines:,} | " + " | ".join(map(cell, compilers)) + " |", flush=True)
+            for c, why in failed.items():
+                details.append(f"{name}, {c} failed: {why}")
+            exe, cmd, e = command("gpu2exe", name, src, defs, incs, libs)
+            prof = [timed(cmd + ["--profile"], tmp, e)[1].stdout for _ in range(args.runs)]
+            num = lambda pat: statistics.median(float(re.search(pat, p).group(1)) for p in prof)
+            details.append(f"{name}: GPU {num(r'GPU_Total=([0-9.]+)'):.0f} ms, link.exe {num(r'link.exe.: ([0-9.]+)'):.0f} ms; "
+                           "fastest to slowest run: " + ", ".join(f"{c} {min(v):.2f}-{max(v):.2f} s" for c, v in times.items() if v))
+            if len(src) > 1:
+                outputs, row = set(), {}
+                for c, x in exes.items():
+                    runs = [timed([x, *run_args], tmp, input=stdin) for _ in range(5)]
+                    row[c] = statistics.median(s for s, _ in runs)
+                    outputs |= {(r.returncode, r.stdout) for _, r in runs}
+                speed.append(f"| {name} | " + " | ".join(f"{row[c]:.2f} s" if c in row else "-" for c in compilers) + f" | {'yes' if len(outputs) == 1 else 'NO'} |")
+        print("\nHow fast the resulting programs run:\n\n| Program | " + " | ".join(compilers) + " | Same output |\n|---|" + "---:|" * len(compilers) + "---|")
+        print("\n".join(speed) + "\n\n" + "\n".join(f"- {d}" for d in details))
+
+
+if __name__ == "__main__":
+    main()

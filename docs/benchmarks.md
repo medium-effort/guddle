@@ -1,75 +1,69 @@
-# Benchmarks
+# Speed measurements
 
-All measurements below were collected on the same machine:
-- **GPU**: NVIDIA GeForce RTX 3090 (`sm_86`, 82 SMs, 24 GiB GDDR6X, CUDA 13.2)
-- **CPU**: AMD EPYC 7H12 (31.125 vCPUs via cgroup quota), Ubuntu 24.04
-- **Baselines**: `gcc 13.3.0`, `clang 18.1.3` (`-j32`)
+Measured on 2026-12-29 on one computer: Ryzen 5 5500 (6 cores, 12 threads), RTX 3060 Ti (8 GB),
+Windows 11, CUDA 12.8, Visual Studio 2022 (MSVC 14.44), TinyCC 0.9.28rc.
 
-Warm-daemon timings use the zero-CUDA thin client (`build/gpucc-client`) communicating over a local Unix socket (`proc_wall` includes client startup and IPC).
+## From source files to an .exe
 
----
+Total time of one command, including starting the compiler and linking. Lower is better.
 
-## 1. End-to-End Compilation Time
+| Project | Files | Lines | gpu2exe | cl /Od | cl /O2 | TinyCC |
+|---|---:|---:|---:|---:|---:|---:|
+| Hello world | 1 | 2 | 0.50 s | 0.13 s | 0.13 s | **0.01 s** |
+| Lua 5.4.7 | 33 | 23,940 | 0.91 s | 0.61 s | 1.69 s | **0.19 s** |
+| mbedTLS 2.28.9 | 97 | 100,220 | **1.09 s** | 1.31 s | 3.12 s | does not build |
+| SQLite 3.47.2 | 2 | 293,855 | **0.85 s** | 0.96 s | 12.61 s | does not build |
 
-| Codebase | Files | LOC | `gpucc` Cold Wall | **`gpucc` Daemon Wall** *(GPU)* | `gcc -O0 -j32` | `clang -O0 -j32` | `gcc -O2 -j32` | `clang -O2 -j32` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Single file (`c99_torture.c`) | 1 | 231 | 150 ms | **15.9 ms** *(12.0 ms)* | 76.7 ms | 83.4 ms | 128.7 ms | 101.9 ms |
-| zlib 1.3.1 | 15 | 9.5K | 159 ms | **21.0 ms** *(15.0 ms)* | 132 ms | 106 ms | 441 ms | 432 ms |
-| Lua 5.4.7 | 33 | 23.9K | 171 ms | **29.5 ms** *(24.5 ms)* | 250 ms | 204 ms | 1,091 ms | 650 ms |
-| zstd 1.5.6 | 32 | 32.4K | 198 ms | **34.4 ms** *(29.1 ms)* | 1,610 ms | 1,202 ms | 6,564 ms | 3,397 ms |
-| mbedTLS 2.28.9 | 96 | 100.2K | 319 ms | **48.7 ms** *(42.5 ms)* | 368 ms | 321 ms | 953 ms | 784 ms |
-| SQLite 3.47 (amalgamation) | 2 | 293.9K | 212 ms | **62.8 ms** *(57.8 ms)* | 3,839 ms | 1,905 ms | 23,158 ms | 21,429 ms |
-| **5 Mid-Scale Combined** | **178** | **460.0K** | **1.06 s** | **196 ms** *(169 ms)* | **6.20 s** | **3.74 s** | **32.21 s** | **26.69 s** |
-| FFmpeg 7.1 (pure C99, 1 wave) | 1,891 | 905.1K | 426 ms | **215 ms** *(177 ms)* | 7.49 s | 7.09 s | 17.37 s | 17.18 s |
-| Linux 6.12.6 UP (QEMU, 1 wave) | 695 | 613.6K | 544 ms | **246 ms** *(197 ms)* | N/A\* | N/A\* | 11.55 s | 15.21 s |
-| Linux 6.12.6 SMP (QEMU, 3 waves) | 1,648 | 1.46M | 1.10 s | **567 ms** *(515 ms)* | N/A\* | N/A\* | 27.60 s | 38.03 s |
+`cl` is Microsoft's compiler: `/Od` is without optimization, `/O2` with. gpu2exe has no real optimizer,
+so `/Od` is the fair comparison.
 
-*\*Linux 6.12.6 does not compile under GCC/Clang `-O0` because kernel `BUILD_BUG_ON` and constant-inlining checks require `-O2`. Full Kbuild `make -j32` takes 27.1 s (UP) and 54.5 s (SMP).*
+TinyCC stopped at missing Windows headers (`wincrypt.h` in mbedTLS, `dirent.h` functions in SQLite's
+shell), not because of its speed or the C code itself. It does compile SQLite's main file:
 
----
+| `sqlite3.c` to an object file, no linking | Time |
+|---|---:|
+| TinyCC, on one CPU core | **0.11 s** |
+| gpu2exe | 0.73 s |
 
-## 2. Per-Stage GPU Pipeline Breakdown (Warm Daemon)
+So gpu2exe is **not** the fastest C compiler on this computer.
 
-| Codebase | Waves | PP Size | Tokens | Live Funcs | VFS+H2D | PP | DFA+Tok+Idx | Decl+Sort | ParseIR | OptRA+Lower | ELF | D2H+Disk | GPU Total | Wall Total |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **SQLite 3.47** | 1 | 3.4 MB | 0.83M | 3,017 | 0.4 ms | 13.9 ms | 0.5 ms | 20.1 ms | 16.7 ms | 6.3 ms | 0.3 ms | 1.1 ms | **57.8 ms** | **59.6 ms** |
-| **FFmpeg 7.1** | 1 | 93.0 MB | 21.5M | 32,126 | 5.2 ms | 29.3 ms | 5.5 ms | 35.4 ms | 95.8 ms | 14.0 ms | 1.1 ms | 21.7 ms | **180.9 ms** | **209.8 ms** |
-| **Linux 6.12 UP** | 1 | 232.3 MB | 54.9M | 53,564 | 4.0 ms | 44.9 ms | 13.1 ms | 68.4 ms | 63.1 ms | 5.1 ms | 2.3 ms | 33.8 ms | **196.8 ms** | **241.8 ms** |
-| **Linux 6.12 SMP** | 3 | 495.5 MB | 113.8M | 134,353 | 5.3 ms | 119.7 ms | 28.2 ms | 174.8 ms | 169.1 ms | 14.6 ms | 8.5 ms | 24.3 ms | **514.8 ms** | **561.7 ms** |
+### Where gpu2exe's time goes
 
-*On cold runs, building the Multi-PCH (`K=20`) cache adds ~131 ms (FFmpeg), ~195 ms (Linux UP), and ~222 ms (Linux SMP).*
+| Project | Compiling on the GPU | Microsoft's linker | Everything else |
+|---|---:|---:|---:|
+| Hello world | 0.03 s | 0.09 s | 0.38 s |
+| Lua | 0.27 s | 0.09 s | 0.55 s |
+| mbedTLS | 0.34 s | 0.10 s | 0.65 s |
+| SQLite | 0.32 s | 0.10 s | 0.43 s |
 
-**Peak RTX 3090 Frontend Throughput**:
-- **9-State DFA Monoid Scan**: 122–141 GB/s
-- **SMEM-Staged Lexer + Classifier**: 5.76 billion tokens/s
-- **Vectorized Brace Indexer**: 37.35 billion tokens/s
-- **Parallel GPU ELF64 Emitter**: 45–88 GB/s
+"Everything else" is the total minus the other two: starting CUDA, reading files, writing object files
+and closing down. gpu2exe pays for starting CUDA on every run.
 
----
+## How fast the resulting programs run
 
-## 3. Generated x86-64 Code Size & Runtime
+| Program | gpu2exe | cl /Od | cl /O2 | TinyCC |
+|---|---:|---:|---:|---:|
+| Lua: recursion, tables and sorting | 0.88 s | 0.36 s | **0.20 s** | 0.52 s |
+| mbedTLS: ECP, RSA and SHA-256 self tests, 5 times | 0.53 s | 0.36 s | **0.12 s** | - |
+| SQLite: 150,000 rows, an index and two queries | 0.72 s | 0.39 s | **0.23 s** | - |
 
-All 5 binaries below were compiled from unmodified C99 sources, linked into native x86-64 executables, and verified to produce **bit-identical output** compared to `gcc -O2`:
+All versions of a program gave the same output. Programs made by gpu2exe are the slowest here: they take
+1.5 to 2.4 times as long as with `cl /Od`, and 3 to 4.5 times as long as with `cl /O2`.
 
-| Workload | `gpucc` `.text` | `gcc -O0` `.text` | `gcc -O2` `.text` | `gpucc` Time | `gcc -O0` Time | `clang -O0` Time | `gcc -O2` Time |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **zlib** (4 MB compress) | 140 KB | 123 KB | 80 KB | **0.093 s** | 0.112 s | 0.104 s | 0.036 s |
-| **Lua 5.4** (`fib(32)`) | 497 KB | 310 KB | 230 KB | **0.908 s** | 0.497 s | 0.463 s | 0.198 s |
-| **zstd** (4 MB compress) | **792 KB** | 1,601 KB | 641 KB | **0.059 s** | 0.033 s | 0.033 s | 0.019 s |
-| **mbedTLS** (16 MB SHA-256) | 1,336 KB | 807 KB | 622 KB | **0.674 s** | 0.176 s | 0.221 s | 0.093 s |
-| **SQLite** (10K SQL rows) | 2,411 KB | 1,406 KB | 1,216 KB | **0.095 s** | 0.061 s | 0.066 s | 0.038 s |
+## How it was measured
 
----
+- [`scripts/bench_windows.py`](../scripts/bench_windows.py) ran all of it except the `sqlite3.c` table,
+  which was timed the same way.
+- Compilers took turns, one at a time. The tables show the median of 9 runs (3 for `cl /O2`, 5 for the
+  resulting programs). An extra first run was not counted, so files were already in the disk cache.
+- The slowest and fastest compile of gpu2exe were at most 7% apart.
+- `cl` used all processor cores (`/MP`) for projects with more than one file.
+- Every compiler got the same files and settings. Some settings avoid things that gpu2exe does not
+  support: `LUA_USE_JUMPTABLE=0`, and for mbedTLS no inline assembly and no 128-bit division.
+- gpu2exe uses the headers in `mingw`, and `cl` uses Microsoft's, so the amount of header code differs.
 
-## 4. Reproducing Benchmarks
+To repeat it, download the projects and run:
 
-```bash
-# Fetch the 5 mid-scale C99 codebases (pass --all for FFmpeg 7.1 + Linux 6.12.6)
-bash scripts/fetch_benchmarks.sh
-
-# Run generated-code size & execution runtime benchmarks
-python3 scripts/bench_runtime.py
-
-# Run full compile-time benchmarks
-python3 scripts/bench.py
+```
+python scripts/bench_windows.py --lua lua-5.4.7 --mbedtls mbedtls-2.28.9 --sqlite sqlite-amalgamation-3470200 --tcc tcc.exe
 ```

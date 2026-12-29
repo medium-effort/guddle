@@ -1,3 +1,6 @@
+> This is a document of the original project, [gpucc](https://github.com/kklemon/gpucc) by kklemon. It describes
+> gpucc, not gpu2exe: the commands and measurements here do not apply to gpu2exe.
+
 # Windows
 
 `gpucc` builds and runs natively on Windows with nvcc + MSVC. Only the host driver is ported: the GPU pipeline is unchanged, and `gpucc.exe` still produces **x86-64 Linux ELF64 objects (SysV ABI)**, exactly as on Linux. Windows PE/COFF output and the Microsoft x64 ABI are not supported.

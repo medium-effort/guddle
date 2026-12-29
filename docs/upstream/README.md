@@ -1,3 +1,6 @@
+> This is a document of the original project, [gpucc](https://github.com/kklemon/gpucc) by kklemon. It describes
+> gpucc, not gpu2exe: the commands and measurements here do not apply to gpu2exe.
+
 <p align="center">
   <img src="banner.png" alt="gpucc — compiling C at shader speed" width="100%">
 </p>
@@ -34,7 +37,7 @@ Measured on an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCP
 | **Linux 6.12.6 UP** (`x86_64`) | 695 | 614K | **~0.24 s** | ~11.6 s (`-O2`) | **~47×** | Boots live in QEMU |
 | **Linux 6.12.6 SMP** (`x86_64`) | 1,648 | 1.46M | **~0.56 s** | ~27.6 s (`-O2`) | **~49×** | Boots live in QEMU (`-smp 2`) |
 
-Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](../benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
+Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
 
 > [!WARNING]
 > **`gpucc` is an experimental, very early-stage implementation.** It was built as a proof of concept to explore compiling real-world C codebases on a GPU. Expect rough edges, incomplete language coverage, and breaking changes. Do not use it for production builds (unless you're in a hurry and need to compile a bootable Linux kernel within a second for whatever reason; who am I to judge).
@@ -45,7 +48,7 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 **Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
 
-On **Windows**, build natively with nvcc + MSVC via `scripts\build_windows.ps1`; see [docs/windows.md](../windows.md).
+On **Windows**, build natively with nvcc + MSVC via `scripts\build_windows.ps1`; see [docs/windows.md](windows.md).
 
 ```bash
 # Build gpucc (auto-detects your GPU architecture via nvidia-smi)
@@ -61,7 +64,7 @@ make test
 ./build/gpucc --profile --outdir /tmp/objs -Iinclude src/*.c
 ```
 
-For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](../daemon.md).
+For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](daemon.md).
 
 ---
 
@@ -82,7 +85,7 @@ flowchart LR
 - **Automatic Multi-PCH in VRAM**: Common header closures (like Linux kernel headers) are preprocessed and declaration-parsed once and cloned across translation units on GPU.
 - **Function- & Intra-Function Parallelism**: Live functions are work-stolen across SMs, and giant functions (such as SQLite's `sqlite3VdbeExec`) split `switch` arms across parallel GPU workers.
 
-For the full pipeline breakdown and the four explored GPU architectures (`--arch=A|B|C|D`), see [docs/architecture.md](../architecture.md).
+For the full pipeline breakdown and the four explored GPU architectures (`--arch=A|B|C|D`), see [docs/architecture.md](architecture.md).
 
 ---
 
@@ -100,7 +103,7 @@ cgroups: cpu cpuacct blkio devices freezer pids
 GPUCC_VM_BOOT_OK
 ```
 
-Full kernel ABI details, inline-assembly handling, and object accounting are in [docs/linux-kernel.md](../linux-kernel.md).
+Full kernel ABI details, inline-assembly handling, and object accounting are in [docs/linux-kernel.md](linux-kernel.md).
 
 ---
 
@@ -130,11 +133,11 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 
 ## Documentation
 
-- [docs/architecture.md](../architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
-- [docs/benchmarks.md](../benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
-- [docs/linux-kernel.md](../linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
-- [docs/daemon.md](../daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
-- [docs/windows.md](../windows.md) — Native Windows build (nvcc + MSVC)
+- [docs/architecture.md](architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
+- [docs/benchmarks.md](benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
+- [docs/linux-kernel.md](linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
+- [docs/daemon.md](daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
+- [docs/windows.md](windows.md) — Native Windows build (nvcc + MSVC)
 
 ## License
 
