@@ -9,13 +9,13 @@ Total time of one command, including starting the compiler and linking. Lower is
 
 | Project | Files | Lines | gpu2exe | cl /Od | cl /O2 | TinyCC |
 |---|---:|---:|---:|---:|---:|---:|
-| Hello world | 1 | 2 | 0.50 s | 0.13 s | 0.13 s | **0.01 s** |
-| Lua 5.4.7 | 33 | 23,940 | 0.91 s | 0.61 s | 1.69 s | **0.19 s** |
-| mbedTLS 2.28.9 | 97 | 100,220 | **1.09 s** | 1.31 s | 3.12 s | does not build |
-| SQLite 3.47.2 | 2 | 293,855 | **0.85 s** | 0.96 s | 12.61 s | does not build |
+| Hello world | 1 | 2 | 0.51 s | 0.13 s | 0.13 s | **0.01 s** |
+| Lua 5.4.7 | 33 | 23,940 | 0.87 s | 0.59 s | 1.57 s | **0.19 s** |
+| mbedTLS 2.28.9 | 97 | 100,220 | **1.11 s** | 1.24 s | 2.96 s | does not build |
+| SQLite 3.47.2 | 2 | 293,855 | 0.85 s | 0.85 s | 11.89 s | does not build |
 
-`cl` is Microsoft's compiler: `/Od` is without optimization, `/O2` with. gpu2exe has no real optimizer,
-so `/Od` is the fair comparison.
+`cl` is Microsoft's compiler: `/Od` is without optimization, `/O2` with. gpu2exe's optimizer always runs. The programs it
+makes are about as fast as with `/Od`, so that is the fair comparison.
 
 TinyCC stopped at missing Windows headers (`wincrypt.h` in mbedTLS, `dirent.h` functions in SQLite's
 shell), not because of its speed or the C code itself. It does compile SQLite's main file:
@@ -23,7 +23,7 @@ shell), not because of its speed or the C code itself. It does compile SQLite's 
 | `sqlite3.c` to an object file, no linking | Time |
 |---|---:|
 | TinyCC, on one CPU core | **0.11 s** |
-| gpu2exe | 0.73 s |
+| gpu2exe | 0.72 s |
 
 So gpu2exe is **not** the fastest C compiler on this computer.
 
@@ -31,24 +31,38 @@ So gpu2exe is **not** the fastest C compiler on this computer.
 
 | Project | Compiling on the GPU | Microsoft's linker | Everything else |
 |---|---:|---:|---:|
-| Hello world | 0.03 s | 0.09 s | 0.38 s |
-| Lua | 0.27 s | 0.09 s | 0.55 s |
-| mbedTLS | 0.34 s | 0.10 s | 0.65 s |
+| Hello world | 0.03 s | 0.09 s | 0.39 s |
+| Lua | 0.23 s | 0.09 s | 0.55 s |
+| mbedTLS | 0.38 s | 0.10 s | 0.63 s |
 | SQLite | 0.32 s | 0.10 s | 0.43 s |
 
 "Everything else" is the total minus the other two: starting CUDA, reading files, writing object files
-and closing down. gpu2exe pays for starting CUDA on every run.
+and closing down. The background process avoids most of it.
+
+### With the background process
+
+After `gpu2exe --server-start`:
+
+| Project | Normal | Background, nothing changed | Background, one file changed |
+|---|---:|---:|---:|
+| Hello world | 0.51 s | 0.09 s | 0.11 s |
+| Lua | 0.87 s | 0.33 s | 0.36 s |
+| mbedTLS | 1.11 s | 0.40 s | 0.51 s |
+| SQLite | 0.85 s | 0.39 s | 0.45 s |
+
+"One file changed" means that a line was added to the last source file before every run. This is not a comparison with
+other compilers: `cl` was not measured with a build tool that skips unchanged files.
 
 ## How fast the resulting programs run
 
 | Program | gpu2exe | cl /Od | cl /O2 | TinyCC |
 |---|---:|---:|---:|---:|
-| Lua: recursion, tables and sorting | 0.88 s | 0.36 s | **0.20 s** | 0.52 s |
-| mbedTLS: ECP, RSA and SHA-256 self tests, 5 times | 0.53 s | 0.36 s | **0.12 s** | - |
-| SQLite: 150,000 rows, an index and two queries | 0.72 s | 0.39 s | **0.23 s** | - |
+| Lua: recursion, tables and sorting | 0.34 s | 0.36 s | **0.20 s** | 0.53 s |
+| mbedTLS: ECP, RSA and SHA-256 self tests, 5 times | 0.25 s | 0.38 s | **0.12 s** | - |
+| SQLite: 150,000 rows, an index and two queries | 0.40 s | 0.40 s | **0.23 s** | - |
 
-All versions of a program gave the same output. Programs made by gpu2exe are the slowest here: they take
-1.5 to 2.4 times as long as with `cl /Od`, and 3 to 4.5 times as long as with `cl /O2`.
+All versions of a program gave the same output. Programs made by gpu2exe are as fast as with `cl /Od` or faster, and take
+1.7 to 2.1 times as long as with `cl /O2`. Before gpu2exe had an optimizer, they took 0.88, 0.53 and 0.72 s.
 
 ## How it was measured
 
@@ -56,7 +70,7 @@ All versions of a program gave the same output. Programs made by gpu2exe are the
   which was timed the same way.
 - Compilers took turns, one at a time. The tables show the median of 9 runs (3 for `cl /O2`, 5 for the
   resulting programs). An extra first run was not counted, so files were already in the disk cache.
-- The slowest and fastest compile of gpu2exe were at most 8% apart.
+- The slowest and fastest compile of gpu2exe were at most 8% apart, and up to 40% with the background process.
 - `cl` used all processor cores (`/MP`) for projects with more than one file.
 - Every compiler got the same files and settings. Some settings avoid things that gpu2exe does not
   support: `LUA_USE_JUMPTABLE=0`, and for mbedTLS no inline assembly and no 128-bit division.
@@ -66,4 +80,5 @@ To repeat it, download the projects and run:
 
 ```
 python scripts/bench_windows.py --lua lua-5.4.7 --mbedtls mbedtls-2.28.9 --sqlite sqlite-amalgamation-3470200 --tcc tcc.exe
+python scripts/bench_windows.py --background --lua lua-5.4.7 --mbedtls mbedtls-2.28.9 --sqlite sqlite-amalgamation-3470200
 ```

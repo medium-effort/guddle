@@ -23,9 +23,10 @@
 | From gpucc | Added by gpu2exe |
 |---|---|
 | GPU preprocessor, lexer and parser | Native Windows build (nvcc + MSVC, no WSL) |
-| GPU register allocation and x86-64 code generation | Windows object files (COFF) with unwind data |
+| x86-64 code generation on the GPU | Windows object files (COFF) with unwind data |
 | Parallel compilation of many files | Microsoft x64 calling convention, Windows type sizes, stack probes |
 | | Linking to `.exe` and `.dll`, Windows headers, error messages with file and line |
+| | An optimizer on the GPU, and a background process for Windows |
 
 **Status: experimental.** It is a proof of concept. Do not use it for production builds.
 
@@ -41,11 +42,13 @@
 | mbedTLS 2.28.9 | Passes 12 of its self tests, with the same output as a Microsoft build |
 
 `tests/win64` has the project's own tests: calling convention against Microsoft's compiler, language
-features, 128-bit arithmetic, command line, and error messages.
+features, 128-bit arithmetic, command line, and error messages. Random programs and `#if` conditions are compared with
+Microsoft's compiler: the last 146 programs, with 30 functions each, all gave the same results.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\test_win64.ps1
 python tests\win64\test_cli.py
+python tests\win64\test_optimizer.py
 ```
 
 ### Speed
@@ -55,26 +58,45 @@ Ryzen 5 5500:
 
 | Project | Files | Lines | gpu2exe | Microsoft `cl /Od` | Microsoft `cl /O2` | TinyCC |
 |---|---:|---:|---:|---:|---:|---:|
-| Hello world | 1 | 2 | 0.50 s | 0.13 s | 0.13 s | **0.01 s** |
-| Lua 5.4.7 | 33 | 23,940 | 0.91 s | 0.61 s | 1.69 s | **0.19 s** |
-| mbedTLS 2.28.9 | 97 | 100,220 | **1.09 s** | 1.31 s | 3.12 s | does not build |
-| SQLite 3.47.2 | 2 | 293,855 | **0.85 s** | 0.96 s | 12.61 s | does not build |
+| Hello world | 1 | 2 | 0.51 s | 0.13 s | 0.13 s | **0.01 s** |
+| Lua 5.4.7 | 33 | 23,940 | 0.87 s | 0.59 s | 1.57 s | **0.19 s** |
+| mbedTLS 2.28.9 | 97 | 100,220 | **1.11 s** | 1.24 s | 2.96 s | does not build |
+| SQLite 3.47.2 | 2 | 293,855 | 0.85 s | 0.85 s | 11.89 s | does not build |
 
-- **The fair comparison is `cl /Od`** (optimization off), because gpu2exe has no real optimizer. There it
-  is slightly faster on the larger projects and slower on the small ones.
+- **Compiling takes about as long as with `cl /Od`** on the larger projects, and longer on the small ones. Small
+  programs are a bad fit: of the 0.51 s for "Hello world", the GPU compiles for 0.03 s. Most of the rest is starting up.
 - **It is not the fastest C compiler.** TinyCC, on one CPU core, compiles SQLite's main file in 0.11 s;
-  gpu2exe needs 0.73 s. (TinyCC could not build two of the projects because it lacks some Windows headers.)
-- **Small programs are a bad fit.** Of the 0.50 s for "Hello world", the GPU compiles for 0.03 s. Most of
-  the rest is starting up.
-- **The programs it makes are slower:** they take 1.5 to 2.4 times as long as with `cl /Od`, and 3 to 4.5
-  times as long as with `cl /O2`.
+  gpu2exe needs 0.72 s. (TinyCC could not build two of the projects because it lacks some Windows headers.)
 
-How this was measured, and the speed of the resulting programs: [docs/benchmarks.md](docs/benchmarks.md).
+**Staying ready in the background.** `gpu2exe --server-start` keeps CUDA started for the commands that follow:
+
+| Project | Normal | Background, nothing changed | Background, one file changed |
+|---|---:|---:|---:|
+| Hello world | 0.51 s | 0.09 s | 0.11 s |
+| Lua | 0.87 s | 0.33 s | 0.36 s |
+| mbedTLS | 1.11 s | 0.40 s | 0.51 s |
+| SQLite | 0.85 s | 0.39 s | 0.45 s |
+
+The background process uses up to about 4.5 GB of graphics memory. It stops with `--server-stop`, or after 15 minutes without
+a compile.
+
+**How fast the resulting programs run:**
+
+| Program | gpu2exe | `cl /Od` | `cl /O2` | TinyCC |
+|---|---:|---:|---:|---:|
+| Lua | 0.34 s | 0.36 s | **0.20 s** | 0.53 s |
+| mbedTLS | 0.25 s | 0.38 s | **0.12 s** | - |
+| SQLite | 0.40 s | 0.40 s | **0.23 s** | - |
+
+gpu2exe has an optimizer that runs on the GPU. Its programs are as fast as with `cl /Od` or faster, but still take 1.7 to
+2.1 times as long as with `cl /O2`.
+
+How this was measured: [docs/benchmarks.md](docs/benchmarks.md).
 
 ### Known limits
 
 - C99, C11 and common GNU extensions only.
-- No optimizer. `-O2` is accepted but does nothing.
+- The optimizer always runs and is much simpler than that of `cl /O2`. Options such as `-O0` and `-O2` change nothing.
 - It does not reject all invalid C. Test your code with another compiler too.
 - Not supported: SSE/AVX intrinsics, computed `goto`, 128-bit division, weak symbols, `u""` and `U""`
   strings, importing variables with `__declspec(dllimport)`, `#pragma comment(lib, ...)`.
@@ -82,20 +104,17 @@ How this was measured, and the speed of the resulting programs: [docs/benchmarks
 - `long` and `int` count as the same type in `_Generic`, and bit-fields are laid out like GCC does,
   which can differ from Microsoft's compiler.
 - Unwind data does not restore all registers, so do not rely on exceptions passing through its functions.
-- There is no resident mode: every run starts CUDA again.
 
 ### Progress and next steps
 
-This work is on a development branch and **not in this version yet**:
-
 | Step | State |
 |---|---|
-| Stay ready in the background: SQLite in about 0.3 s instead of 0.8 s | done, will be merged |
-| Faster preprocessor, with several mistakes corrected that this version still has | done, will be merged |
-| An optimizer on the GPU, so that programs run about as fast as with `cl /Od` | **being worked on now**: first results are good, but one of the last 20 random test programs gave a wrong result |
-| New measurements for all of this | after the optimizer |
+| Stay ready in the background | done |
+| Faster and more correct preprocessor | done |
+| An optimizer on the GPU | done, first version |
+| Faster programs, and errors for more invalid C | next |
 
-Details, first measurements and the plan for the coming days: [docs/c-progress.md](docs/c-progress.md).
+Details: [docs/c-progress.md](docs/c-progress.md). To work on the compiler yourself: [docs/development.md](docs/development.md).
 
 ## C++ (preview)
 
@@ -186,6 +205,7 @@ build\gpu2exe src\*.c -Iinclude -DNDEBUG -o app.exe      # many files
 build\gpu2exe window.c -mwindows -luser32 -lgdi32        # Windows program without a console
 build\gpu2exe -shared plugin.c -o plugin.dll             # DLL
 build\gpu2exe -c a.c b.c                                 # only object files, for Microsoft's linker
+build\gpu2exe --server-start                              # stay ready: later commands are faster
 
 powershell -ExecutionPolicy Bypass -File cxx\cpp2exe.ps1 hello.cpp -o hello.exe    # C++ preview, one file
 ```

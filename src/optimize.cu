@@ -1,7 +1,7 @@
 // Optimizer and machine code generation for the intermediate code (IrOp).
 //
 // The parser writes simple code: every value goes through RAX, and the stack holds what is needed later.
-// This file turns that into better code, in place and without changing the number of operations:
+// This file turns that into better code, in place:
 //
 //   0. make_tables         a switch jumps through a table
 //   1. stack_to_registers  push/pop pairs and call arguments use free registers
@@ -11,7 +11,7 @@
 //   5. promote_locals      the most used local variables live in registers
 //   6. simplify_calls      calls no longer align the stack one by one
 //
-// 2-4 run several times, before and after 5. One warp of 32 lanes handles one function; lanes take
+// 2-4 run several times, before and after 5; compact() closes the gaps in between. One warp of 32 lanes handles one function; lanes take
 // consecutive pieces of long functions. Registers are only tracked within a piece without jump targets,
 // except for liveness, which is exact for the whole function.
 #include "compiler_api.hpp"

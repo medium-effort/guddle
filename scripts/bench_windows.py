@@ -16,6 +16,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -53,12 +54,41 @@ def timed(cmd, cwd, env=None, **kw):
     return time.perf_counter() - t, r
 
 
+def background(tmp, projects, command, runs):
+    """Compiles with the background process: everything as before, and after a change to the last source file."""
+    subprocess.run([GPU2EXE, "--server-start"], stdout=subprocess.DEVNULL, check=True)
+    try:
+        print("| Project | Nothing changed | One file changed |\n|---|---:|---:|", flush=True)
+        for k, (name, src, defs, incs, libs, _, _) in enumerate(projects):
+            changed = tmp / f"changed{k}{os.path.basename(src[-1])}"  # a copy: the original stays as it is
+            text = pathlib.Path(src[-1]).read_bytes()
+            changed.write_bytes(text)
+            _, cmd, _ = command("gpu2exe", name, [*src[:-1], str(changed)], defs, [*incs, os.path.dirname(src[-1])], libs)
+            row = []
+            for change in (False, True):
+                times = []
+                for i in range(runs + 1):
+                    if change:
+                        changed.write_bytes(text + b"\nstatic int bench_%d;\n" % i)
+                    sec, r = timed(cmd, tmp)
+                    if r.returncode != 0:
+                        sys.exit(f"{name} failed: {r.stdout}{r.stderr}")
+                    if i > 0:
+                        times.append(sec)
+                row.append(times)
+            print(f"| {name} | " + " | ".join(f"{statistics.median(t):.2f} s" for t in row) + " |", flush=True)
+            print("  fastest to slowest: " + ", ".join(f"{min(t):.2f}-{max(t):.2f} s" for t in row), file=sys.stderr)
+    finally:
+        subprocess.run([GPU2EXE, "--server-stop"], stdout=subprocess.DEVNULL)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lua"), ap.add_argument("--sqlite"), ap.add_argument("--mbedtls"), ap.add_argument("--tcc")
     ap.add_argument("--runs", type=int, default=9)
     ap.add_argument("--slow-runs", type=int, default=3, help="runs of cl /O2")
     ap.add_argument("--only", help="comma-separated names to measure, such as hello,lua")
+    ap.add_argument("--background", action="store_true", help="only measure gpu2exe with its background process")
     args = ap.parse_args()
     env = msvc_environment()
     cl = shutil.which("cl", path=env["Path"] if "Path" in env else env["PATH"])
@@ -96,6 +126,10 @@ def main():
                              *(f"/I{i}" for i in incs), *src, f"/Fe{exe}", f"/Fo{obj}\\", "/link", *(f"{l}.lib" for l in libs)], env
             cc = str(GPU2EXE) if compiler == "gpu2exe" else os.path.abspath(args.tcc)
             return exe, [cc, *(f"-D{d}" for d in defs), *(f"-I{i}" for i in incs), *src, *(f"-l{l}" for l in libs), "-o", exe], None
+
+        if args.background:
+            background(tmp, projects, command, args.runs)
+            return
 
         compilers = ["gpu2exe", "cl /Od", "cl /O2"] + (["TinyCC"] if args.tcc else [])
         print("| Project | Files | Lines | " + " | ".join(compilers) + " |\n|---|---:|---:|" + "---:|" * len(compilers), flush=True)
