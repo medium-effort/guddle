@@ -56,7 +56,7 @@ All versions of a program gave the same output. Programs made by gpu2exe are the
   which was timed the same way.
 - Compilers took turns, one at a time. The tables show the median of 9 runs (3 for `cl /O2`, 5 for the
   resulting programs). An extra first run was not counted, so files were already in the disk cache.
-- The slowest and fastest compile of gpu2exe were at most 7% apart.
+- The slowest and fastest compile of gpu2exe were at most 8% apart.
 - `cl` used all processor cores (`/MP`) for projects with more than one file.
 - Every compiler got the same files and settings. Some settings avoid things that gpu2exe does not
   support: `LUA_USE_JUMPTABLE=0`, and for mbedTLS no inline assembly and no 128-bit division.

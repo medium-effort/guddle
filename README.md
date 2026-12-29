@@ -46,7 +46,7 @@ How this was measured, and the speed of the resulting programs: [docs/benchmarks
 
 ## What you need
 
-- Windows 10 or 11, 64-bit
+- Windows 11, 64-bit (Windows 10 has not been tested)
 - An NVIDIA GPU with a current driver
 - [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads), to build gpu2exe
 - Visual Studio 2022 or its free [Build Tools](https://visualstudio.microsoft.com/downloads/) with
