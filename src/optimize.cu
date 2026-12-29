@@ -65,6 +65,7 @@ struct OpTable {
         d[IR_ADD_RI64] = d[IR_SUB_RI64] = d[IR_AND_RI64] = d[IR_OR_RI64] = d[IR_XOR_RI64] = d[IR_NEG64] = d[IR_SHL_I64] = ONE64;
         d[IR_ADD_RI32] = d[IR_SUB_RI32] = d[IR_AND_RI32] = d[IR_OR_RI32] = d[IR_XOR_RI32] = d[IR_NEG32] =
             d[IR_SHL_I32] = d[IR_SHR_I32] = d[IR_SAR_I32] = ONE32;
+        d[IR_ROR_I32] = ONE32; d[IR_ROR_I64] = ONE64 | D_HI1;
         d[IR_NOT64] = ONE64 & ~D_FW; d[IR_NOT32] = ONE32 & ~D_FW;
         d[IR_SHR_I64] = d[IR_SAR_I64] = ONE32 | D_HI1;
         d[IR_CMP_RI64] = D_R1G | D_R1R | D_HI1 | D_FW; d[IR_CMP_RI32] = D_R1G | D_R1R | D_FW;
@@ -694,6 +695,20 @@ struct Optimizer {
                 used |= (u.rd | u.wr) & ~bit(RSP);
             }
             if (!ok || !found || lowest < k) continue;
+            if (pop) { // the address of a local variable or a constant: make it again where it is needed
+                uint32_t q = k;
+                while (q > cs && !is_target(q) && ops[q - 1u].op == IR_NOP) q--;
+                const IrOp v = (q > cs && !is_target(q)) ? ops[q - 1u] : IrOp{IR_NOP, 0, 0, 0, 0, 0};
+                const bool local = v.op == IR_LEA && v.r2 == RBP && !(v.aux & MEM_INDEX) && !(v.flags & SEGMENT);
+                const bool number = v.op == IR_MOV_RI64 && v.imm != 0;
+                if ((local || number) && v.r1 == ops[k].r1) {
+                    auto again = [&](uint32_t at, uint8_t r) { put(at, {v.op, r, v.r2, ops[at].flags, v.aux, v.imm}); };
+                    erase(k);
+                    again(i, o.r1);
+                    for (uint32_t e = 0; e < npeek; e++) again(peek[e], ops[peek[e]].r1);
+                    continue;
+                }
+            }
             const uint32_t from = popx ? k + 1u : k;
             if (arg && xmm != ((OPS.d[ops[k].op] & D_R2X) != 0)) continue;
             const uint8_t r = free_register(from, i, used, o.r1, xmm);
@@ -911,6 +926,60 @@ struct Optimizer {
         __syncwarp();
     }
 
+    // (x >> r) | (x << (bits - r)), computed in o.r1 and o.r2 just before operation i: one rotation instead
+    __device__ __noinline__ bool rotation(Known& w, uint32_t i, IrOp& o) {
+        const uint8_t a = o.r1, b = o.r2;
+        const bool wide = o.op == IR_OR_RR64;
+        if (a == b || a == RSP || a == RBP || !is_tracked(b) || (live[i] & (FLAGS | live_lo(bit(b)) | live_hi(bit(b))))) return false;
+        constexpr uint32_t NOT_YET = UINT32_MAX;
+        uint32_t shift[2] = {NOT_YET, NOT_YET}, move[2] = {NOT_YET, NOT_YET}, first = NOT_YET;
+        bool in_place = false;
+        for (uint32_t k = i; k > cs && !is_target(k);) {
+            const IrOp q = ops[--k];
+            if (q.op == IR_NOP) continue;
+            if (q.r1 != a && q.r1 != b) return false;
+            const int t = q.r1 == b;
+            if (move[t] != NOT_YET) return false;
+            if (shift[t] == NOT_YET) {
+                const bool right = q.op == (wide ? IR_SHR_I64 : IR_SHR_I32), left = q.op == IR_SHL_I64 || (!wide && q.op == IR_SHL_I32);
+                if (!right && !left) return false;
+                shift[t] = k;
+                continue;
+            }
+            const bool copy = q.op == IR_MOV_RR64 || (!wide && q.op == IR_MOV_RR32);
+            const bool load = q.op == (wide ? IR_MOV_RM64 : IR_MOV_RM32) && q.r2 == RBP && !(q.aux & MEM_INDEX) && !(q.flags & SEGMENT);
+            if (!copy && !load) return false;
+            move[t] = k;
+            if (copy && q.r2 == (t ? a : b)) { // the other one is the value itself
+                if (shift[!t] == NOT_YET || move[!t] != NOT_YET) return false;
+                in_place = true; first = k;
+                break;
+            }
+            if (move[!t] == NOT_YET) continue;
+            const IrOp p = ops[move[!t]];
+            if (load ? (p.op != q.op || p.r2 != q.r2 || p.imm != q.imm || p.aux != q.aux || (p.flags & SEGMENT))
+                     : ((OPS.d[p.op] & D_MEM) || p.r2 != q.r2)) return false;
+            first = k;
+            break;
+        }
+        if (first == NOT_YET) return false;
+        const IrOp x = ops[shift[0]], y = ops[shift[1]];
+        const bool xr = x.op == IR_SHR_I64 || x.op == IR_SHR_I32, yr = y.op == IR_SHR_I64 || y.op == IR_SHR_I32;
+        if (xr == yr || (uint32_t)x.r2 + y.r2 != (wide ? 64u : 32u) || x.r2 == 0 || y.r2 == 0) return false;
+        erase(shift[0]); erase(shift[1]);
+        if (in_place && move[1] != NOT_YET) erase(first); // mov b, a
+        else {
+            const uint32_t other = move[0] == first ? move[1] : move[0];
+            if (other != NOT_YET) erase(other);
+            ops[first].r1 = a;
+        }
+        for (uint32_t k = first; k < i; k++) live[k] |= live_lo(bit(a)) | live_hi(bit(a));
+        o = IrOp{wide ? IR_ROR_I64 : IR_ROR_I32, a, xr ? x.r2 : y.r2, o.flags, 0, 0};
+        w.ver[b]++; w.cp[b] = NONE; w.e[b].kind = 0; w.ext[b] = 0; w.pend[b] = 0; w.cc[b] = 0;
+        w.pend[a] = 0;
+        return true;
+    }
+
     __device__ __forceinline__ void forward_op(Known& w, uint32_t i) {
         IrOp o = ops[i];
         if (o.flags & 1u) forget(w);
@@ -992,6 +1061,19 @@ struct Optimizer {
                     }
                     const bool wide = op == IR_MOV_RR32 || op == IR_MOVSXD_RR;
                     if ((w.ext[o.r2] & has) && o.r1 != RSP) { o.op = IR_MOV_RR64; changed = repeat = true; break; }
+                    if (op == IR_MOV_RR32 && o.r1 == o.r2 && flags_free && !(o.flags & 1u)) {
+                        uint32_t k = i;
+                        while (k > cs && !is_target(k) && ops[k - 1u].op == IR_NOP) k--;
+                        if (k > cs && !is_target(k) && upper_live(out, o.r1)) {
+                            const IrOp q = ops[k - 1u];
+                            if (q.op == IR_LEA && q.r1 == o.r1 && q.r2 == o.r1 && !(q.aux & MEM_INDEX)) {
+                                erase(k - 1u);
+                                w.pend[o.r1] = 0; w.e[o.r1].kind = 0;
+                                o.op = IR_ADD_RI32; o.r2 = 0; o.imm = q.imm; o.aux = 0; changed = true; next = X_Z32;
+                                break;
+                            }
+                        }
+                    }
                     if (wide && !upper_live(out, o.r1)) {
                         if (o.r1 == o.r2 || same(w, o.r1, false) == o.r2) { erase(i); return; }
                         if (op == IR_MOVSXD_RR) { o.op = IR_MOV_RR32; changed = true; }
@@ -1039,6 +1121,7 @@ struct Optimizer {
                     const int64_t c = op == IR_ADD_RI32 ? (int64_t)o.imm : -(int64_t)o.imm;
                     next = X_Z32;
                     if (is_const(o.r1) && flags_free && set_const(o.r1, (int64_t)(uint32_t)(w.e[o.r1].c + c))) break;
+                    if (c == 0 && flags_free) { o.op = IR_MOV_RR32; o.r2 = o.r1; o.imm = 0; changed = repeat = true; break; }
                     if (!flags_free || upper_live(out, o.r1)) break;
                     const uint8_t s = same(w, o.r1, false);
                     if (s == o.r1 || s == RBP || s == RSP) break;
@@ -1117,7 +1200,7 @@ struct Optimizer {
                         o.op = op == IR_SUB_RR64 ? IR_SUB_RI64 : op == IR_AND_RR64 ? IR_AND_RI64 : op == IR_OR_RR64 ? IR_OR_RI64 :
                                op == IR_XOR_RR64 ? IR_XOR_RI64 : IR_CMP_RI64;
                         o.imm = (uint64_t)w.e[o.r2].c; o.r2 = 0; changed = repeat = true;
-                    }
+                    } else if (op == IR_OR_RR64 && rotation(w, i, o)) changed = true;
                     break;
                 case IR_SUB_RR32: case IR_AND_RR32: case IR_OR_RR32: case IR_XOR_RR32: case IR_CMP_RR32:
                     next = X_Z32;
@@ -1126,7 +1209,7 @@ struct Optimizer {
                         o.op = op == IR_SUB_RR32 ? IR_SUB_RI32 : op == IR_AND_RR32 ? IR_AND_RI32 : op == IR_OR_RR32 ? IR_OR_RI32 :
                                op == IR_XOR_RR32 ? IR_XOR_RI32 : IR_CMP_RI32;
                         o.imm = (uint64_t)(int64_t)(int32_t)w.e[o.r2].c; o.r2 = 0; changed = repeat = true;
-                    }
+                    } else if (op == IR_OR_RR32 && rotation(w, i, o)) changed = true;
                     break;
                 case IR_AND_RI64: case IR_AND_RI32: {
                     const int64_t m = (int64_t)o.imm;
@@ -1144,8 +1227,23 @@ struct Optimizer {
                     break;
                 }
                 case IR_OR_RI32: case IR_XOR_RI32: case IR_NEG32: case IR_NOT32: case IR_SHL_I32: case IR_SHR_I32:
-                case IR_SAR_I32: case IR_IMUL_RR32: case IR_BSWAP32:
+                case IR_SAR_I32: case IR_BSWAP32: case IR_ROR_I32:
                     next = X_Z32;
+                    break;
+                case IR_IMUL_RR32: {
+                    next = X_Z32;
+                    if (!is_const(o.r2) || !flags_free) break;
+                    const uint32_t c = (uint32_t)w.e[o.r2].c;
+                    if (c != 0u && !(c & (c - 1u))) {
+                        const uint8_t k = (uint8_t)(__ffs(c) - 1);
+                        o.op = k ? IR_SHL_I32 : IR_MOV_RR32; o.r2 = k ? k : o.r1; changed = repeat = true;
+                    } else if (!upper_live(out, o.r1)) {
+                        o.op = IR_IMUL_RRI64; o.r2 = o.r1; o.imm = (uint64_t)(int64_t)(int32_t)c; changed = repeat = true;
+                    }
+                    break;
+                }
+                case IR_SHR_I64:
+                    if ((w.ext[o.r1] & X_Z32) && o.r2 < 32 && flags_free) { o.op = IR_SHR_I32; changed = true; next = X_Z32; }
                     break;
                 case IR_CMP_RI64: case IR_CMP_RI32: case IR_TEST_RR64: case IR_TEST_RR32: {
                     if (is_const(o.r1) && (op == IR_CMP_RI64 || op == IR_CMP_RI32 || o.r1 == o.r2)) {
@@ -1816,6 +1914,11 @@ __device__ __noinline__ void optimize_function(const FuncJob& fj, const TuEnv* e
     if (passes & 64u) z.make_tables();
     if (passes & 1u) { z.find_live(); z.stack_to_registers(); }
     if (passes & 6u) { round(); z.tidy(fm); }
+    if ((passes & 3u) == 3u) { // again for what is still on the stack: addresses are simpler now
+        uint32_t left = 0u;
+        for (uint32_t i = z.cs; i < z.ce; i++) if (ops[i].op == IR_POP && ops[i].r1 != RBP) left = 1u;
+        if (__any_sync(0xFFFFFFFFu, left != 0u)) { z.find_live(); z.stack_to_registers(); }
+    }
     if ((passes & 2u) && !any_setjmp) z.promote_locals(fm, true);
     if (passes & 6u) { round(); z.find_live(); z.remove_dead(); z.tidy(fm); }
     if ((passes & 8u) && !any_setjmp) {

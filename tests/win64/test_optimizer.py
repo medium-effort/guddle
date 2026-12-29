@@ -96,7 +96,33 @@ class Func:
             lambda: f"((int)({self.floating(depth - 1)} > 1e9 ? 5 : {self.pick('3', 'gi')}))",
             lambda: f"seven((int)({e()}), (int)({e()}), (int)({e()}), (int)({e()}), (int)({e()}), (int)({e()}), (long long)({e()}))",
             lambda: f"mkp((int)({e()}), (int)({e()})).{self.pick('x', 'y')}",
+            self.rotation, self.rotation,
+            lambda: f"((unsigned)({e()}) * {self.pick('1u', '2u', '4u', '12u', '64u', '0x80000000u', '2654435761u')})",
+            lambda: f"((int)((unsigned)({e()}) * {self.pick('1u', '3u', '8u', '24u')} + {self.pick('0u', '1u')}))" if depth < 2 else self.rotation(),
         ])()
+
+    def rotation(self):
+        """A rotation, or something that only looks like one."""
+        r = self.r
+        bits = r.choice([32, 32, 64])
+        t = "unsigned" if bits == 32 else "u64"
+        x = y = f"({t}){self.place(0)}"
+        k = r.randint(1, bits - 1)
+        m = bits - k
+        odd = r.random()
+        if odd < 0.15:
+            m = r.randint(1, bits - 1)
+        elif odd < 0.25:
+            y = f"({t}){self.place(0)}"
+        elif odd < 0.35:
+            x = y = x.replace("(unsigned)", "(int)").replace("(u64)", "(long long)")
+        left, right = f"(({x}) << {k})", f"(({y}) >> {m})"
+        if "(int)" in x or "(long long)" in x:
+            left = f"(({t})({x}) << {k})"
+        if r.random() < 0.5:
+            left, right = right, left
+        both = f"({left} {self.pick('|', '|', '|', '^', '+')} {right})"
+        return both if r.random() < 0.6 else f"({both} ^ ({t}){self.place(0)} ^ {both})"
 
     def call(self, depth):
         if not self.earlier:
@@ -143,6 +169,9 @@ class Func:
                 lambda: f"gd[{self.index(8, 1)}] = {self.tame(self.floating(2))};", lambda: f"s.f = (float){self.tame(self.floating(2))};",
                 lambda: f"u{r.randint(0, 1)}{self.pick('++', '--')};", lambda: f"u0 {self.pick('+', '-', '*')}= {self.integer(2)};",
                 lambda: f"ga[{self.index(16, 1)}] {self.pick('+', '-', '*')}= (unsigned)({self.integer(2)});",
+                lambda: f"u0 = {self.rotation()} + {self.rotation()} + ({self.integer(1)});",
+                lambda: f"u1 {self.pick('+', '^')}= {self.rotation()} ^ {self.rotation()} ^ {self.rotation()};",
+                lambda: f"la[{r.randint(0, 7)}] = (int)({self.rotation()} + (unsigned)({self.integer(2)}));",
             ])()
         if kind < 0.45:
             return pad + r.choice([
