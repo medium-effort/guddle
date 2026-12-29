@@ -31,7 +31,7 @@ KW(virtual) KW(void) KW(volatile) KW(wchar_t) KW(while) KW(main) KW(__int64) KW(
 KW(__forceinline) KW(__inline) KW(_Pragma) KW(__cdecl) KW(__stdcall) KW(__fastcall) KW(__vectorcall) KW(__thiscall) KW(__clrcall) KW(__ptr64)
 KW(__ptr32) KW(__unaligned) KW(__restrict) KW(__w64) KW(__extension__) KW(R) KW(LR) KW(u8R) KW(uR) KW(UR) KW(L) KW(u8) KW(u) KW(U) KW(typeid) KW(throw) KW(__underlying_type)
 #undef KW
-static constexpr u64 h_dtor = H("~"), h_ctor = H("(ctor)"), h_inherit = H("(using ctor)"), h_lambda = H("(lambda)"), h_local = H("(local)"), h_conv = H("(conversion)"), h_op = H("operator");
+static constexpr u64 h_dtor = H("~"), h_ctor = H("(ctor)"), h_inherit = H("(using ctor)"), h_lambda = H("(lambda)"), h_local = H("(local)"), h_guide = H("(guide)"), h_conv = H("(conversion)"), h_op = H("operator");
 HD u64 h_oper(u64 punct) { return mix(h_op, punct); }
 
 enum TokKind : u8 { T_EOF, T_ID, T_NUM, T_STR, T_CHR, T_P };

@@ -25,10 +25,14 @@
     NI u32 temp(u32 t) { const u32 v = hidden(t); if (emit && !trivial(t, F_DTOR)) { if (ntemp >= 16) { err(1, "too many temporaries"); return v; } if (branch) nd(v).c |= LF_MAYBE; temps[ntemp++] = v; } return v; } // lives until the end of the full expression
     NI u32 place(u32 n, u32 to) { if (!emit) return 0; if (nd(n).op != X_INIT) return assign(to, n); nd(nd(n).b).a = to; return nd(n).a; } // builds a class value in its final place
     NI u32 built(u32 v, u32 code) { return nd(v).c & LF_MAYBE ? comma(code, node(X_ASSIGN, K_BOOL, node(X_LOCAL, K_BOOL, v, 1), num(K_BOOL, 1), '=')) : code; }
+    NI bool pure_(u32 n) { // may this expression be written twice?
+        if (!n) return true; if (low()) return false; const Node x = nd(n); switch (x.op) { case X_LOCAL: case X_SELF: case X_GLOBAL: case X_FN: case X_INT: case X_STR: case X_HOLE: return true; case X_DEREF: case X_ADDR: case X_CAST: case X_FIELD: case X_BASE: return pure_(x.a); case X_BIN: return pure_(x.a) && pure_(x.b); default: return false; }
+    }
+    NI u32 once(u32& n, u32 t) { if (!n || pure_(n)) return 0; const u32 p = mk(K_PTR, t), w = hidden(p), c = assign(use(w), addr(n, t)); n = node(X_DEREF, t, use(w)); return c; } // object n is used twice: its address is kept
     NI u32 as_lvalue(const Val& v) { // the tree of something whose address can be taken
         if (!emit) return 0; u32 n = v.n; if (!n && v.cat == 1 && v.known) return node(X_GLOBAL, v.t, mkinst(v.e | EMIT, v.cls, v.args)); if (!n) return err(1, "no address"); const Node x = nd(n);
         if (x.op == X_INIT) { const u32 w = temp(v.t); const u32 code = built(w, place(n, use(w))); return then(code, use(w), v.t); }
-        if ((x.op == X_ASSIGN || (x.op == X_UN && x.c != '*')) && v.cat == 1) { const u32 l = x.a; return node(X_DEREF, v.t, comma(n, node(X_ADDR, mk(K_PTR, v.t), l))); }
+        if ((x.op == X_ASSIGN || (x.op == X_UN && x.c != '*')) && v.cat == 1) { u32 l = x.a; const u32 pre = once(l, v.t); if (pre) { Node y = x; y.a = l; n = node(y.op, y.t, y.a, y.b, y.c); } return node(X_DEREF, v.t, comma(comma(pre, n), node(X_ADDR, mk(K_PTR, v.t), l))); }
         if (v.cat == 0) { const u32 w = temp(v.t); return then(assign(use(w), n), use(w), v.t); } return n;
     }
     NI u32 value(const Val& v) { if (!emit) return 0; if (v.known && !is_class(v.t)) return num(nocv(v.t), v.v); if (!v.n) return err(1, "this value is not supported here yet"); return v.n; }
@@ -52,6 +56,7 @@
     // ------------------------------------------------------------ conversions
     NI Val cvt(const Val& v, u32 to, u32 at, bool expl = false) { // to a type that is not a reference
         if (bad) return none(); if (ty(to).dep || (v.t && ty(v.t).dep)) return unknown(); const u32 b = nocv(to); const u32 kb = ty(b).k;
+        if (v.cat == 4 && kb == K_MEMPTR) { Pick k; if (!by_type(v, ty(b).a, k)) { err(at, "no function of this name fits the type"); return none(); } return cvt(member_ptr(k, at), b, at); }
         if (v.cat == 4) { Pick k; u32 f = ty(b).k == K_PTR ? nocv(ty(b).a) : 0; if (!f || ty(f).k != K_FUNC || !by_type(v, f, k)) { err(at, "no function of this name fits the type"); return none(); } return made(b, 0, fn_node(k)); }
         if (is_class(v.t) && kb == K_PTR) if (const u32 f = as_pointer(v.t, b)) return made(b, 0, comma(v.n && nd(v.n).op != X_INIT ? v.n : 0, node(X_FN, b, f)));
         if (v.cat == 5) { if (!is_class(b) && kb != K_ARR) { Args a(*this); int n = 0; const int pk = packi; packi = v.pk; list((u32)v.e + 1, tk((u32)v.e).match, v.s, a, n); packi = pk; if (bad || n > 1) { err(at, "too many values"); return none(); } return n ? cvt(a[0], b, at) : val(b, 0); } const u32 h = node(X_HOLE, b); const u32 c = build(h, b, &v, 1, 2, at); return made(b, 0, node(X_INIT, b, c, h)); }
@@ -62,6 +67,11 @@
         if (is_class(v.t)) { Pick k; if (conv_fn(v, to, &k, expl) < 0) { err(at, "this class cannot be converted to that type"); return none(); } return cvt(call_fn(k, &v, nullptr, 0, at, false), to, at); }
         if (kb == K_VOID) return made(K_VOID, 0, node(X_CAST, K_VOID, value(v)));
         if (!expl && rank(v, b, false) < 0) { err(at, "this value cannot be converted to that type"); return none(); }
+        if (kb == K_MEMPTR) { // null, or a pointer to a member of a base class
+            const u32 m = nocv(v.t); if (rank(v, b, false) < 0) { err(at, "this value cannot be converted to that type"); return none(); } if (ty(m).k != K_MEMPTR) return val(b, 0); if (m == b) return v.known ? val(b, v.v) : made(b, 0, value(v));
+            const i64 o = ty(m).own == ty(b).own ? 0 : base_off(ty(b).own, ty(m).own, at); if (bad) return none(); if (v.known) return val(b, v.v ? v.v + o : 0); if (o) { err(at, "this conversion of a pointer to a member is not supported yet"); return none(); } return made(b, 0, node(X_CAST, b, value(v)));
+        }
+        if (ty(nocv(v.t)).k == K_MEMPTR && kb == K_BOOL) { Val r = val(K_BOOL, v.v != 0, v.known); if (!v.known) r.n = node(X_BIN, K_BOOL, value(v), num(K_INT, 0), P2('!', '=')); return r; }
         const u32 a = decay(v.t); Val r = val(b, 0, false); if (v.known && (is_int(b) || kb == K_ENUM || kb == K_PTR || kb == K_NULLPTR) && !is_float(a)) { r.known = true; r.v = kb == K_ENUM ? fit(v.v, underlying(b)) : fit(v.v, b); return r; }
         if (!emit) return r; const u32 ka = ty(a).k;
         if (kb == K_PTR && ka == K_PTR && a != b) { const u32 x = ty(a).a, y = ty(b).a; if (derives(x, y) && !base_at_start(x, y)) { const u32 w = hidden(a); r.n = comma(assign(use(w), value(v)), node(X_COND, b, use(w), node(X_ADDR, b, to_base(node(X_DEREF, x, use(w)), x, y)), num(b, 0))); return r; } if (expl && derives(y, x) && !base_at_start(y, x)) { r.n = to_derived(value(v), x, y, true); return r; } }
@@ -90,7 +100,7 @@
         const Ent& x = en(k.e); if (bad) return none(); if (x.flags & F_DELETED) { err(at, "this function is deleted"); return none(); }
         const u32 r = result(k.e, k.cls, k.args); if (!r) return none(); if (ty(r).dep) return unknown(); const u32 P = sig(k.e, k.cls, k.args); if (bad) return none(); const u32 np_ = ln(P);
         if (throws_ && !nothrow(k.e, k.cls, k.args)) throws_ = 2; if (bad) return none();
-        Val z{ noref(r), (u8)(ty(r).k == K_LREF ? 1 : ty(r).k == K_RREF ? 2 : 0), false, 0 }; i64 known[MAXA]; bool all = true; u32 first = 0, last = 0; const bool mem = !(x.flags & F_STATIC) && k.cls && !(x.flags & F_FRIEND), virt = mem && obj && !direct && emit && virtual_(k); u32 pre = 0, who = 0;
+        Val z{ noref(r), (u8)(ty(r).k == K_LREF ? 1 : ty(r).k == K_RREF ? 2 : 0), false, 0 }; Room<i64, MAXA> known(*this); bool all = true; u32 first = 0, last = 0; const bool mem = !(x.flags & F_STATIC) && k.cls && !(x.flags & F_FRIEND), virt = mem && obj && !direct && emit && virtual_(k); u32 pre = 0, who = 0;
         if (mem && obj && emit) { u32 o = self_arg(*obj, k.cls); if (bad) return none(); if (virt) { const u32 pt = mk(K_PTR, k.cls), w = hidden(pt); pre = assign(use(w), o); o = arg(use(w)); who = node(X_DEREF, k.cls, use(w)); } first = last = o; } if (into && emit) { first = last = arg(addr(into, k.cls)); }
         for (u32 i = 0; i < np_ || (int)i < n; i++) {
             Val v; u32 code; const u32 t = i < np_ ? li(P, i) : 0;
@@ -118,7 +128,7 @@
         const int pk = packi; const u32 ps = stop; stop = 0; n = 0;
         while (p < e && !bad) {
             const u32 q = arg_end(p, e); const bool x = isp(q - 1, DOTS); const int c = x ? pack_len(p, q - 1, *s) : 1; if (c < 0) { if (c == -2) { if (n < MAXA) a[n++] = unknown(); } else err(p, "no parameter pack here"); }
-            for (int i = 0; i < c && !bad; i++) { if (x) packi = i; if (n >= MAXA) { err(p, "too many values"); break; } u32 r = p; stop = x ? q - 1 : q; a[n] = isp(r, '{') ? listval(r, s) : expr(r, *s, 1); if (!bad && r != (x ? q - 1 : q)) err(r, "',' expected"); n++; }
+            for (int i = 0; i < c && !bad; i++) { if (x) packi = i; if (n >= MAXA) { err(p, "more than 32 arguments or values"); break; } u32 r = p; stop = x ? q - 1 : q; a[n] = isp(r, '{') ? listval(r, s) : expr(r, *s, 1); if (!bad && r != (x ? q - 1 : q)) err(r, "',' expected"); n++; }
             packi = pk; p = q + (isp(q, ',') ? 1 : 0);
         }
         stop = ps; packi = pk;
@@ -150,29 +160,49 @@
     }
     HD bool is_arr(u32 t) const { const u32 k = ty(nocv(t)).k; return k == K_ARR || k == K_UARR; }
     HD u32 item_at(u32 to, u32 t, u32 i) { return emit ? node(X_DEREF, t, node(X_BIN, mk(K_PTR, t), to, num(K_INT, i), '+')) : 0; }
+    struct Items { u32 p, e, q; int j, c, pk; bool x; const Scope* s; }; // a walk through the items of { ... }, those of packs included
+    NI bool item(Items& w) { // is there another one? The packs are set for it
+        for (;;) {
+            if (w.c < 0) { if (w.p >= w.e || bad) return false; w.q = arg_end(w.p, w.e); w.x = isp(w.q - 1, DOTS); packi = w.pk; w.c = w.x ? pack_len(w.p, w.q - 1, *w.s) : 1; w.j = 0; if (w.c < 0) w.c = 0; }
+            if (w.j < w.c) { packi = w.x ? w.j : w.pk; return true; } w.p = w.q + (isp(w.q, ',') ? 1 : 0); w.c = -1;
+        }
+    }
+    NI Val item_val(const Items& w) { u32 r = w.p; const u32 end = w.x ? w.q - 1 : w.q; stop = end; const Val v = isp(r, '{') ? listval(r, w.s) : expr(r, *w.s, 1); stop = 0; if (!bad && r != end) err(r, "',' expected"); return v; }
+    NI bool in_parts(u32 t) { return is_arr(t) || (is_class(t) && def_of(t) >= 0 && !own_ctors(t) && aggregate(t)); }
+    NI bool gives(const Items& w, u32 t) { // does this item give all of a t, or only its first part?
+        const bool em = emit; emit = false; const Val v = item_val(w); emit = em; if (bad || !v.t || ty(v.t).dep) return true; if (is_arr(t)) return tk(w.p).kind == T_STR && is_arr(v.t) && ty(nocv(ty(nocv(t)).a)).k <= K_CHAR32;
+        if (nocv(v.t) == nocv(t)) return true; const u32 sb = bad; const char* sm = msg; const int r = rank(v, t); bad = sb; msg = sm; return r >= 0;
+    }
+    NI u32 put_item(u32 to, u32 t, Items& w, u32 at) { // one part, from the next item, or from several when its own { } are left out
+        if (!isp(w.p, '{') && in_parts(t) && !gives(w, t)) return bad ? 0 : fill(to, t, w, false, at); const Val v = item_val(w); w.j++; return bad ? 0 : build(to, t, &v, 1, 3, at);
+    }
+    NI u32 count_items(u32 p, u32 el, const Scope& s) { // how many el the list at p makes
+        if (isp(p + 1, '{') || !in_parts(el)) return count_list(p, s); const bool em = emit; const int pk = packi; const u32 ps = stop; emit = false; stop = 0; Items w{ p + 1, tk(p).match, 0, 0, -1, packi, false, &s }; u32 n = 0;
+        while (item(w)) { const u32 q = w.p; const int j = w.j; put_item(0, el, w, p); if (bad || (w.p == q && w.j == j)) break; n++; } emit = em; packi = pk; stop = ps; return n;
+    }
     NI u32 build_list(u32 to, u32 t, const Val& l, u32 at) { // from { ... }
         if (is_class(t)) { if (const u32 el = list_elem(t)) return build_values(to, t, el, l, at); if (takes_ctors(t)) { Pick k; if (list_ctor(t, l, k)) return construct(k, nocv(t), to, &l, 1, at); if (stopped()) return err(at, "stopped"); } }
         const u32 p0 = (u32)l.e + 1, e = tk((u32)l.e).match; const Type T = ty(nocv(t)); const int pk0 = packi; packi = l.pk; u32 code = 0;
         if (T.k == K_CLASS && (own_ctors(t) || !aggregate(t))) { Args a(*this); int n = 0; list(p0, e, l.s, a, n); code = bad ? 0 : build(to, t, a, n, n ? 2 : 1, at); packi = pk0; return code; }
         if (T.k == K_CLASS) { u32 q = p0; if (q < e && arg_end(q, e) >= e - (isp(e - 1, ',') ? 1 : 0) && !isp(q, '{') && !isp(e - 1, DOTS)) { const bool em = emit; emit = false; const Val v = expr(q, *l.s, 1); emit = em; if (!bad && nocv(v.t) == nocv(t)) { q = p0; const Val w = expr(q, *l.s, 1); code = build(to, t, &w, 1, 1, at); packi = pk0; return code; } if (bad) return 0; } }
-        const i32 d = T.k == K_CLASS ? def_of(t) : -1; i32 m = d >= 0 ? en(d).child : -1; u32 b[8], nb = 0, ib = 0; if (d >= 0) nb = bases(nocv(t), b); u32 i = 0; const u32 ps = stop; stop = 0;
-        if (T.k == K_ARR && p0 + 1 == e && tk(p0).kind == T_STR) { u32 q = p0; const Val v = expr(q, *l.s, 1); stop = ps; packi = pk0; return node(X_COPYSTR, t, to, v.n); }
+        const u32 ps = stop; stop = 0; if (T.k == K_ARR && p0 + 1 == e && tk(p0).kind == T_STR && ty(nocv(T.a)).k <= K_CHAR32) { u32 q = p0; const Val v = expr(q, *l.s, 1); stop = ps; packi = pk0; return node(X_COPYSTR, t, to, v.n); }
+        Items w{ p0, e, 0, 0, -1, l.pk, false, l.s }; code = fill(to, t, w, true, at); stop = ps; packi = pk0; return code;
+    }
+    NI u32 fill(u32 to, u32 t, Items& w, bool all, u32 at) { // the parts of an array or a simple class; all: from every item there is
+        const Type T = ty(nocv(t)); u32 code = 0; const i32 d = T.k == K_CLASS ? def_of(t) : -1; i32 m = d >= 0 ? en(d).child : -1; u32 b[8], nb = 0, ib = 0; if (d >= 0) nb = bases(nocv(t), b); u32 i = 0; if (low()) return err(at, "nested too deeply");
         i32 cur = -1; // the field it was, for its default value
         auto slot_ = [&](u32& st) -> u32 { // the next part that gets a value
             if (T.k == K_ARR) { if (i >= T.n) { err(at, "too many values"); return 0; } st = T.a; return item_at(to, T.a, i++); }
             if (ib < nb) { st = b[ib]; return node(X_BASE, b[ib], to, ib, is_empty(b[ib++])); }
             for (; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) break; if (m < 0) { err(at, "too many values"); return 0; } st = var_type(field_name(m, nocv(t))); const u32 f = node(X_FIELD, st, to, (u32)m); cur = m; m = en(d).flags & F_UNION ? -1 : en(m).sib; return f;
         };
-        for (u32 p = p0; p < e && !bad;) {
-            const u32 q = arg_end(p, e); const bool x = isp(q - 1, DOTS); const int c = x ? pack_len(p, q - 1, *l.s) : 1; const int pk = packi;
-            for (int j = 0; j < c && !bad; j++) { if (x) packi = j; u32 st = 0; const u32 o = slot_(st); if (bad) break; u32 r = p; stop = x ? q - 1 : q; const Val v = isp(r, '{') ? listval(r, l.s) : expr(r, *l.s, 1); stop = 0; if (!bad && r != (x ? q - 1 : q)) err(r, "',' expected"); if (!bad) code = comma(code, build(o, st, &v, 1, 3, at)); }
-            packi = pk; p = q + (isp(q, ',') ? 1 : 0);
-        }
-        while (!bad && (T.k == K_ARR ? i < T.n : ib < nb || (m = next_field(m)) >= 0)) { // the rest: its default, or zero
+        auto more = [&]() -> bool { return T.k == K_ARR ? i < T.n : ib < nb || (m = next_field(m)) >= 0; };
+        while (!bad && (all || more()) && item(w)) { u32 st = 0; const u32 o = slot_(st); if (bad) break; const u32 c = put_item(o, st, w, at); if (!bad) code = comma(code, c); } packi = w.pk;
+        while (!bad && more()) { // the rest: its default, or zero
             if (T.k == K_ARR && trivial(T.a, F_CTOR) && T.n - i > 8 && i == 0) { code = comma(code, node(X_ZERO, t, to)); break; } if (T.k == K_ARR && T.n - i > 256) { err(at, "large array with some values: not supported yet"); break; }
             u32 st = 0; cur = -1; const u32 o = slot_(st); if (bad) break; if (cur >= 0 && en(cur).init) { code = comma(code, field_default(o, st, cur, nocv(t), at)); continue; } code = comma(code, build(o, st, nullptr, 0, 1, at));
         }
-        stop = ps; packi = pk0; return code;
+        return code;
     }
     HD i32 next_field(i32 m) const { for (; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) break; return m; }
     HD Name field_name(i32 m, u32 cls) const { return Name{ N_ENT, 0, m, cls, 0 }; }
@@ -201,10 +231,10 @@
     // An operator on classes or enums: finds the operator function. Returns false if the built-in one must be used.
     NI bool overloaded(u64 op, const Val* a, int n, const Scope& s, u32 at, Val& out, bool post = false) {
         bool any = false; for (int i = 0; i < n; i++) any |= a[i].t && (is_class(a[i].t) || is_enum(a[i].t)); if (!any || bad) return false; for (int i = 0; i < n; i++) if (a[i].t && ty(a[i].t).dep) { out = unknown(); return true; }
-        const u64 h = h_oper(op); Pick m, f; bool im = false, jf = false; Val b[3]; for (int i = 0; i < n; i++) b[i] = a[i]; int nb = n; if (post) b[nb++] = val(K_INT, 0);
-        if (is_class(a[0].t) && def_of(a[0].t) >= 0) { Set S{}; const Name q = member(a[0].t, h, false); if (q.kind == N_ENT || q.kind == N_TMPL) all_of(S, q, h); im = choose_fn(S, 0, b + 1, nb - 1, &a[0], m); }
+        const u64 h = h_oper(op); Pick m, f; bool im = false, jf = false; Room<Val, 3> b(*this); for (int i = 0; i < n; i++) b[i] = a[i]; int nb = n; if (post) b[nb++] = val(K_INT, 0);
+        if (is_class(a[0].t) && def_of(a[0].t) >= 0) { Room<Set, 1> S_(*this, true); Set& S = S_[0]; const Name q = member(a[0].t, h, false); if (q.kind == N_ENT || q.kind == N_TMPL) all_of(S, q, h); im = choose_fn(S, 0, b + 1, nb - 1, &a[0], m); }
         if (stopped()) { err(at, "stopped"); return true; }
-        if (op != '=' && op != '[' && op != '(' && op != ARROW) { Set S{}; for (i32 ns = s.ns;; ns = en(ns).ns) { const int k = S.n; in_scope(S, ns_scope(ns), h, 0); if (S.n > k || ns < 0) break; } for (int i = 0; i < n; i++) if (a[i].t) near_(S, a[i].t, h); jf = choose_fn(S, 0, b, nb, nullptr, f); if (stopped()) { err(at, "stopped"); return true; } }
+        if (op != '=' && op != '[' && op != '(' && op != ARROW) { Room<Set, 1> S_(*this, true); Set& S = S_[0]; for (i32 ns = s.ns;; ns = en(ns).ns) { const int k = S.n; in_scope(S, ns_scope(ns), h, 0); if (S.n > k || ns < 0) break; } for (int i = 0; i < n; i++) if (a[i].t) near_(S, a[i].t, h); jf = choose_fn(S, 0, b, nb, nullptr, f); if (stopped()) { err(at, "stopped"); return true; } }
         if (im && jf) { bool x = false, y = false; const int c0 = m.cost[nb - 1]; if (c0 < f.cost[0]) x = true; if (c0 > f.cost[0]) y = true; for (int i = 1; i < nb; i++) { if (m.cost[i - 1] < f.cost[i]) x = true; if (m.cost[i - 1] > f.cost[i]) y = true; } if (x == y) { const bool tm = en(m.e).flags & F_TEMPLATE, tf = en(f.e).flags & F_TEMPLATE; if (tm != tf) { x = !tm; y = tm; } else { x = true; y = false; } } if (x) jf = false; else im = false; }
         if (im) { if (m.amb) { err(at, "ambiguous operator"); return true; } out = call_fn(m, &a[0], b + 1, nb - 1, at, false); return true; }
         if (jf) { if (f.amb) { err(at, "ambiguous operator"); return true; } out = call_fn(f, nullptr, b, nb, at, false); return true; }
@@ -213,21 +243,22 @@
     NI Val scalar(const Val& v, u32 at) { // a class used where only a number or pointer fits: its one conversion function
         if (!is_class(v.t)) return v; const i32 d = def_of(v.t); if (d >= 0) { i32 f = -1; u32 c = nocv(v.t); u32 guard = 0; while (guard++ < 8) { f = find(en(def_of(c)).sub, h_conv); if (f >= 0) break; u32 b[8]; if (!bases(c, b)) break; c = b[0]; if (def_of(c) < 0) break; } if (f >= 0 && !(en(f).flags & (F_TEMPLATE | F_EXPLICIT))) { Pick k; k.e = f; k.cls = c; k.args = 0; k.n = 0; k.pt = 0; const Val z = call_fn(k, &v, nullptr, 0, at, false); if (!bad) return z; } } err(at, "no operator for this class"); return none();
     }
+    NI Val choice(Val l, u32& p, const Scope& s, u32 at) { const Val q = truth(l, at); const bool cs = cst; if (cst && q.known && !q.v) cst = false; branch++; Val a = expr(p, s, 1); cst = cs; if (bad) return none(); if (!isp(p, ':')) { err(p, "':' expected"); return none(); } p++; if (cst && q.known && q.v) cst = false; Val b = expr(p, s, 1); cst = cs; branch--; if (bad) return none();
+                l = conditional(q, a, b, at); return l; }
+    NI Val and_or(Val l, u32& p, const Scope& s, u32 at, int pr, u64 op) { const Val x = truth(l, at); const bool cs = cst; if (x.known && (pr == 3) == (x.v != 0)) cst = false; branch++; const Val r = expr(p, s, pr + 1); branch--; cst = cs; if (bad) return none(); if (ty(r.t).dep || ty(x.t).dep) { l = unknown(); return l; } const Val y = truth(r, at); if (bad) return none(); l = val(K_BOOL, pr == 3 ? (x.v || y.v) : (x.v && y.v), (x.known && y.known) || (x.known && (pr == 3 ? x.v != 0 : x.v == 0))); if (emit && !l.known) l.n = node(X_BIN, K_BOOL, value(x), value(y), (u32)op); return l; }
+    NI Val after(Val l, const Val& r) { Val o = r; if (emit && l.n) { if (nd(l.n).op == X_INIT) l.n = as_lvalue(l); if (r.cat) { const u32 n = as_lvalue(r); o.n = node(X_DEREF, r.t, node(X_COMMA, mk(K_PTR, r.t), l.n, addr(n, r.t))); } else if (r.n && nd(r.n).op == X_INIT) nd(r.n).a = comma(l.n, nd(r.n).a); else o.n = node(X_COMMA, r.t, l.n, value(r)); o.known = false; } return o; } // l, r
     NI Val expr(u32& p, const Scope& s, int min) {
         if (low()) { err(p, "nested too deeply"); return none(); }
         Val l = unary(p, s);
         while (!bad) {
             u64 op = 0; u32 len = 0; int pr = binary(p, op, len); if (!pr || (pr == -1 ? min > 0 : pr < min)) break; const u32 at = p; p += len;
-            if (pr == 2) {
-                const Val q = truth(l, at); const bool cs = cst; if (cst && q.known && !q.v) cst = false; branch++; Val a = expr(p, s, 1); cst = cs; if (bad) break; if (!isp(p, ':')) { err(p, "':' expected"); break; } p++; if (cst && q.known && q.v) cst = false; Val b = expr(p, s, 1); cst = cs; branch--; if (bad) break;
-                l = conditional(q, a, b, at); continue;
-            }
-            if (pr == 3 || pr == 4) { const Val x = truth(l, at); const bool cs = cst; if (x.known && (pr == 3) == (x.v != 0)) cst = false; branch++; const Val r = expr(p, s, pr + 1); branch--; cst = cs; if (bad) break; if (ty(r.t).dep || ty(x.t).dep) { l = unknown(); continue; } const Val y = truth(r, at); if (bad) break; l = val(K_BOOL, pr == 3 ? (x.v || y.v) : (x.v && y.v), (x.known && y.known) || (x.known && (pr == 3 ? x.v != 0 : x.v == 0))); if (emit && !l.known) l.n = node(X_BIN, K_BOOL, value(x), value(y), (u32)op); continue; }
+            if (pr == 2) { l = choice(l, p, s, at); continue; }
+            if (pr == 3 || pr == 4) { l = and_or(l, p, s, at, pr, op); continue; }
             Val r = pr == 1 && isp(p, '{') ? listval(p, &s) : expr(p, s, pr == 1 || pr == -1 ? 1 : pr + 1); if (bad) break;
-            if (pr == -1) { Val o = r; if (emit && l.n) { if (nd(l.n).op == X_INIT) l.n = as_lvalue(l); if (r.cat) { const u32 n = as_lvalue(r); o.n = node(X_DEREF, r.t, node(X_COMMA, mk(K_PTR, r.t), l.n, addr(n, r.t))); } else if (r.n && nd(r.n).op == X_INIT) nd(r.n).a = comma(l.n, nd(r.n).a); else o.n = node(X_COMMA, r.t, l.n, value(r)); o.known = false; } l = o; continue; }
+            if (pr == -1) { l = after(l, r); continue; }
             if ((l.t && ty(l.t).dep) || (r.t && ty(r.t).dep)) { l = unknown(); continue; }
             { const Val ab[2] = { l, r }; Val o; if (overloaded(op, ab, 2, s, at, o)) { l = o; continue; } if (bad) break; }
-            if (pr == 14) { err(at, "pointers to members are not supported yet"); break; }
+            if (pr == 14) { l = to_member(l, r, op, at); continue; }
             l = pr == 1 ? assignment(l, r, op, at) : arith(l, r, op, pr, at);
         }
         return bad ? none() : l;
@@ -248,7 +279,7 @@
         const u32 t = l.t; Val z{ t, 1, false, 0 };
         if (is_class(t)) { // no operator= of its own
             if (op != '=') { err(at, "no operator for this class"); return none(); } const Val v = r.cat && r.cat < 3 && base_depth(r.t, t) >= 0 ? r : cvt(r, nocv(t), at); if (bad) return none(); if ((cvof(t) & 1) || !can_assign(t, v.cat != 1)) { err(at, "this class cannot be assigned"); return none(); } if (!emit) return z;
-            const u32 to = as_lvalue(l), from = to_base(as_lvalue(v), v.t, t); z.n = to; if (trivial(t, 0)) { if (!is_empty(t)) z.n = node(X_ASSIGN, t, to, from, '='); return z; } z.n = node(X_DEREF, t, comma(special(nocv(t), v.cat != 1 && !(cvof(v.t) & 1) ? 4 : 3, to, from), addr(to, t))); return z;
+            u32 to = as_lvalue(l), from = to_base(as_lvalue(v), v.t, t); z.n = to; if (trivial(t, 0)) { if (!is_empty(t)) z.n = node(X_ASSIGN, t, to, from, '='); return z; } u32 pre = 0; if (!pure_(to)) { pre = once(from, noref(v.t)); pre = comma(pre, once(to, t)); } z.n = node(X_DEREF, t, comma(comma(pre, special(nocv(t), v.cat != 1 && !(cvof(v.t) & 1) ? 4 : 3, to, from)), addr(to, t))); return z;
         }
         if (l.cat != 1) { err(at, "this cannot be assigned to"); return none(); } if (cvof(t) & 1) { err(at, "this is const"); return none(); } if (!is_scalar(t)) { err(at, "this cannot be assigned to"); return none(); }
         const bool shift = op == P3('<', '<', '=') || op == P3('>', '>', '='); Val v;
@@ -258,6 +289,7 @@
     NI Val arith(Val l, Val r, u64 op, int pr, u32 at) {
         l = scalar(l, at); if (bad) return none(); r = scalar(r, at); if (bad) return none();
         const u32 a = nocv(l.t), b = nocv(r.t); const bool pa = is_ptr(a), pb = is_ptr(b), cmp = pr == 8 || pr == 9; Val z;
+        if (ty(a).k == K_MEMPTR || ty(b).k == K_MEMPTR) { const u32 t = ty(a).k == K_MEMPTR && rank(r, a, false) >= 0 ? a : b; if (pr != 8 || ty(t).k != K_MEMPTR) { err(at, "operator on this type"); return none(); } const Val x = cvt(l, t, at), y = cvt(r, t, at); if (bad) return none(); z = val(K_BOOL, (x.v == y.v) == (op == P2('=', '=')), x.known && y.known); if (!z.known) z.n = node(X_BIN, K_BOOL, value(x), value(y), (u32)op); return z; }
         if (l.cat == 4 || r.cat == 4) { err(at, "comparing functions is not supported yet"); return none(); }
         if (pa || pb || a == K_NULLPTR || b == K_NULLPTR) {
             if (pr == 12 && pa && pb && op == '-') { z = val(K_LLONG, 0, false); z.n = node(X_BIN, K_LLONG, value(l), value(r), '-'); return z; }
@@ -316,7 +348,7 @@
         }
         if (!isp(p, '(') || p == stop) { Val v{ 0, 4, false, 0 }; v.t = 0; v.e = n.e; v.cls = n.cls; v.args = n.args; Pick k; if (only_one(n, k)) { const u32 ft = fn_type(k); if (bad) return none(); v.t = ft; if (!(k.cls && !(en(k.e).flags & F_STATIC))) { v.cat = 1; v.n = emit ? node(X_DEREF, ft, fn_node(k)) : 0; v.e = 0; } } return v; }
         Args a(*this); int na = 0; const u32 e = tk(p).match; list(p + 1, e, &s, a, na); p = e + 1; if (bad) return none(); for (int i = 0; i < na; i++) if (a[i].t && ty(a[i].t).dep) return unknown();
-        Set S{}; all_of(S, n, en(n.e).h); if (!n.cls) { for (u32 l = locals; l; l = nd(l).b) if (nd(l).op == L_NS) in_scope(S, ns_scope((i32)nd(l).c), en(n.e).h, 0); if (adl && !obj) for (int i = 0; i < na; i++) if (a[i].t) near_(S, a[i].t, en(n.e).h); }
+        Room<Set, 1> S_(*this, true); Set& S = S_[0]; all_of(S, n, en(n.e).h); if (!n.cls) { for (u32 l = locals; l; l = nd(l).b) if (nd(l).op == L_NS) in_scope(S, ns_scope((i32)nd(l).c), en(n.e).h, 0); if (adl && !obj) for (int i = 0; i < na; i++) if (a[i].t) near_(S, a[i].t, en(n.e).h); }
         return call_set(S, n.args, obj, n.cls, a, na, at, direct);
     }
     NI Val call_set(const Set& S, u32 given, const Val* obj, u32 cls, const Val* a, int na, u32 at, bool direct) {
@@ -325,7 +357,7 @@
         const bool st = en(k.e).flags & F_STATIC; if (k.cls && !st && !obj && !(en(k.e).flags & F_FRIEND) && (emit || cst)) { err(at, "no object for this member function"); return none(); } return call_fn(k, st || !k.cls || (en(k.e).flags & F_FRIEND) ? nullptr : obj, a, na, at, direct);
     }
     NI bool only_one(const Name& n, Pick& k) { // a function name that can only mean one function
-        Set S{}; all_of(S, n, en(n.e).h); i32 f = -1; u32 cls = 0, l0 = 0; for (int h = 0; h < S.n; h++) for (i32 i = S.head[h]; i >= 0; i = en(i).next) if (en(i).kind == E_FUNC) { if ((en(i).flags & F_TEMPLATE) && !n.args) return false; const u32 sb = bad; const char* sm = msg; bad = 0; u32 ar = 0; if (en(i).flags & F_TEMPLATE) ar = infer(i, S.cls[h], n.args, nullptr, 0); const u32 l = (en(i).flags & F_TEMPLATE) && !ar ? 0 : sig(i, S.cls[h], ar); const bool ok = !bad && l; bad = sb; msg = sm; if (!ok) continue; if (f >= 0 && l != l0) return false; if (f < 0 || en(i).body) { f = i; k.args = ar; } cls = S.cls[h]; l0 = l; }
+        Room<Set, 1> S_(*this, true); Set& S = S_[0]; all_of(S, n, en(n.e).h); i32 f = -1; u32 cls = 0, l0 = 0; for (int h = 0; h < S.n; h++) for (i32 i = S.head[h]; i >= 0; i = en(i).next) if (en(i).kind == E_FUNC) { if ((en(i).flags & F_TEMPLATE) && !n.args) return false; const u32 sb = bad; const char* sm = msg; bad = 0; u32 ar = 0; if (en(i).flags & F_TEMPLATE) ar = infer(i, S.cls[h], n.args, nullptr, 0); const u32 l = (en(i).flags & F_TEMPLATE) && !ar ? 0 : sig(i, S.cls[h], ar); const bool ok = !bad && l; bad = sb; msg = sm; if (!ok) continue; if (f >= 0 && l != l0) return false; if (f < 0 || en(i).body) { f = i; k.args = ar; } cls = S.cls[h]; l0 = l; }
         if (f < 0) return false; k.e = f; k.cls = cls; k.pt = l0; k.n = 0; k.amb = false; return true;
     }
     NI u32 fn_type(const Pick& k) { const Ent& x = en(k.e); const u32 r = result(k.e, k.cls, k.args); if (!r) return 0; u32 fl = nothrow(k.e, k.cls, k.args) ? FF_NOEXCEPT : 0; if (x.flags & F_ELLIPSIS) fl |= FF_ELLIPSIS; if (x.flags & F_CONST) fl |= FF_CONST; if (x.flags & F_VOLATILE) fl |= FF_VOLATILE; if (x.flags & F_LREF) fl |= FF_LREF; if (x.flags & F_RREF) fl |= FF_RREF; return bad ? 0 : mk(K_FUNC, r, fl, k.pt); }
@@ -347,75 +379,113 @@
     }
     NI Val type_call(u32 t, u32& p, const Scope& s, u32 at) { // T(...) or T{...}
         const bool br = isp(p, '{'); const u32 e = tk(p).match; Args a(*this); int n = 0; if (br) { a[0] = listval(p, &s); n = 1; } else { list(p + 1, e, &s, a, n); p = e + 1; } if (bad) return none(); if (ty(t).dep) return unknown(); for (int i = 0; i < n; i++) if (a[i].t && ty(a[i].t).dep) return unknown();
+        if (ty(nocv(t)).k == K_TMPL) { t = class_from(t, a, n, at); if (!t) return none(); if (ty(t).dep) return unknown(); }
         if (!is_class(t)) { if (n > 1) { err(at, "too many values"); return none(); } if (!n) return t == K_VOID ? made(K_VOID, 0, num(K_INT, 0)) : val(nocv(t), 0, !is_float(t)).with(is_float(t) ? num(nocv(t), 0) : 0); return br && !isref(t) ? cvt(a[0], t, at) : cast(t, a[0], at); }
         if (n == 1 && !br) return cast(nocv(t), a[0], at); const u32 h = node(X_HOLE, nocv(t)); const u32 c = build(h, nocv(t), a, n, br ? 2 : 1, at); return bad ? none() : made(nocv(t), 0, node(X_INIT, nocv(t), c, h));
+    }
+    NI Val signed_(u32& p, const Scope& s) {
+        const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; p++; Val v = unary(p, s); if (bad || (v.t && ty(v.t).dep)) return bad ? none() : unknown(); Val r; if (overloaded(o, &v, 1, s, at, r)) return bad ? none() : r;
+                if (o == '!') { v = truth(v, at); if (bad) return none(); r = val(K_BOOL, !v.v, v.known); if (!v.known) r.n = node(X_UN, K_BOOL, value(v), 0, '!'); return r; } v = scalar(v, at); if (bad) return none(); if (o == '+' && is_ptr(v.t)) return cvt(v, decay(v.t), at);
+                if (!is_arith(v.t) && !is_enum(v.t)) { err(at, "operator on this type"); return none(); } const u32 t = common(v.t, K_INT); if (o == '~' && is_float(t)) { err(at, "operator on this type"); return none(); } r = val(t, fit(o == '-' ? (i64)(0 - (u64)v.v) : o == '~' ? ~v.v : v.v, t), v.known); if (!v.known) r.n = node(X_UN, t, value(v), 0, (u32)o); return r;
+    }
+    HD bool member_name(u32 p) const { // C::x, and no operator that belongs to x
+        bool two = false; if (isp(p, COLONS)) p++; for (;;) { if (isk(p, h_decltype)) p = tk(p + 1).match + 1; else if (isid(p)) p++; else return false; const u32 a = isp(p, '<') ? angles(p) : 0; if (a && isp(a, COLONS)) p = a; if (!isp(p, COLONS)) break; two = true; p++; if (isk(p, h_template)) p++; }
+        return two && !isp(p, '(') && !isp(p, '.') && !isp(p, ARROW) && !isp(p, '[') && !isp(p, '<');
+    }
+    NI Val member_ptr(const Pick& k, u32 at) { // &C::f
+        if (emit && virtual_(k)) { err(at, "a pointer to a virtual function is not supported yet"); return none(); } const u32 f = fn_type(k); if (!f) return none(); Type m{}; m.k = K_MEMPTR; m.a = f; m.own = nocv(k.cls); const u32 t = mk(m); return made(t, 0, emit ? node(X_CAST, t, fn_node(k)) : 0);
+    }
+    NI Val field_ptr(const Name& n, u32 at) { // &C::x
+        const u32 x = var_type(n); if (!x) return none(); if (ty(x).dep) return unknown(); if (isref(x) || en(n.e).bits) { err(at, "a pointer to this member is not possible"); return none(); } Type m{}; m.k = K_MEMPTR; m.a = x; m.own = nocv(n.cls); const u32 t = mk(m); const i64 o = offset(n.cls, n.e, at); return bad ? none() : val(t, o + 1);
+    }
+    NI Val to_member(Val l, const Val& r, u64 op, u32 at) { // l.*r, l->*r
+        if (op != P2('.', '*')) { l = deref(l, at); if (bad) return none(); } const u32 m = nocv(r.t), c = ty(m).own, x = ty(m).a; if (ty(m).k != K_MEMPTR || !is_class(l.t) || (nocv(l.t) != c && !derives(l.t, c))) { err(at, "this is not a pointer to a member of this class"); return none(); }
+        const u32 o = emit ? addr(to_base(as_lvalue(l), l.t, c), c) : 0; if (bad) return none(); if (ty(x).k == K_FUNC) { Val v{ m, 6, false, 0 }; v.n = emit ? value(r) : 0; v.e = (i32)o; v.cls = mkcv(c, cvof(l.t)); return v; }
+        const u32 t = mkcv(x, cvof(l.t)), pc = mk(K_PTR, K_CHAR); Val v{ t, (u8)(l.cat == 1 ? 1 : 2), false, 0 }; if (emit) v.n = node(X_DEREF, t, node(X_CAST, mk(K_PTR, t), node(X_BIN, pc, node(X_CAST, pc, o), r.known ? num(K_INT, r.v - 1) : node(X_BIN, K_INT, value(r), num(K_INT, 1), '-'), '+'))); return v;
+    }
+    NI u32 member_code(const Val& v, const Type& F) { // the function of a v.*f, with its object as the first parameter
+        List32 l(*this); const u32 n = ln(F.list); if (n + 1 > MAXT) return err(1, "too many parameters"); l[0] = mk(K_PTR, nocv(v.cls)); for (u32 i = 0; i < n; i++) l[i + 1] = li(F.list, i); return node(X_CAST, mk(K_PTR, mk(K_FUNC, F.a, F.n & FF_ELLIPSIS, mklist(l, n + 1))), v.n);
+    }
+    NI Val address_of(u32& p, const Scope& s) {
+        const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; p++; if (member_name(p)) { u32 q = p; const Name n = name(q, s, false); if (bad) return none(); if (n.kind == N_ENT && n.cls && en(n.e).kind == E_VAR && en(n.e).parent >= 0 && !(en(n.e).flags & F_STATIC)) { p = q; return field_ptr(n, at); } }
+        Val v = unary(p, s); if (bad || (v.t && ty(v.t).dep)) return bad ? none() : unknown(); if (v.cat == 4) { Pick k; if (v.t && v.cls) { const Name n{ N_ENT, 0, v.e, v.cls, v.args }; if (only_one(n, k) && !(en(k.e).flags & F_STATIC)) return member_ptr(k, at); } return v; } Val r; if (is_class(v.t) && overloaded('&', &v, 1, s, at, r)) return bad ? none() : r; if (v.cat != 1) { err(at, "address of a temporary"); return none(); } r = val(mk(K_PTR, v.t), 0, false); if (emit) r.n = addr(as_lvalue(v), v.t); return r;
+    }
+    NI Val paren(u32& p, const Scope& s) { // (T)x, a fold expression, or ( )
+        const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; const u32 e = T.match, sb = bad, ps = stop; const char* sm = msg; u32 q = p + 1; stop = 0; bool f = fold(p, s); const bool em = emit; emit = false; u32 t = f ? 0 : ptype(q, s); emit = em; stop = ps;
+                if (!bad && t && q == e && e + 1 != ps && !isp(e + 1, ')') && !isp(e + 1, ',') && (tk(e + 1).kind != T_P || isp(e + 1, '(') || isp(e + 1, '!') || isp(e + 1, '-') || isp(e + 1, '~') || isp(e + 1, '*') || isp(e + 1, '&') || isp(e + 1, '{') || isp(e + 1, COLONS) || isp(e + 1, P2('+', '+')) || isp(e + 1, P2('-', '-')))) { p = e + 1; const Val v = isp(p, '{') ? listval(p, &s) : unary(p, s); return bad ? none() : cast(t, v, at); } // (T)x
+                if (stopped()) { err(at, "stopped"); return none(); } bad = sb; msg = sm; stop = 0; Val v = none(); if (f) v = folded(p, s); else { q = p + 1; v = expr(q, s, 0); if (!bad && q != e) err(q, "')' expected"); }
+                stop = ps; p = e + 1; v.decl = 0; v.lit = v.lit && v.known; return bad ? none() : postfix(p, s, v);
+    }
+    NI Val starred(u32& p, const Scope& s) { const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; p++; Val v = unary(p, s); if (bad || ty(v.t).dep) return bad ? none() : unknown(); Val r; if (overloaded('*', &v, 1, s, at, r)) return bad ? none() : r; v = scalar(v, at); if (bad) return none(); return deref(v, at); }
+    NI Val stepped(u32& p, const Scope& s) { const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; p++; const Val v = unary(p, s); if (bad || ty(v.t).dep) return bad ? none() : unknown(); Val r; if (overloaded(o, &v, 1, s, at, r)) return bad ? none() : r; return step(v, o, false, at); }
+    NI Val size_of(u32& p, const Scope& s) {
+        const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; p++; if (isp(p, DOTS)) { const int n = pack_len(p + 2, p + 3, s); if (n == -1) { err(p + 2, "not a parameter pack"); return none(); } p += 4; return n < 0 ? unknown() : val(K_ULLONG, n); } const bool em = emit, cs = cst; emit = cst = false;
+            u32 t = 0; if (isp(p, '(')) { const u32 e = tk(p).match, sb = bad, ps = stop; const char* sm = msg; stop = 0; u32 q = p + 1; bad = 0; t = ptype(q, s); if (bad || q != e) { bad = sb; msg = sm; q = p + 1; Val v = expr(q, s, 0); t = bad ? 0 : v.t; } else bad = sb; stop = ps; p = e + 1; } else { Val v = unary(p, s); t = bad ? 0 : v.t; }
+            emit = em; cst = cs; if (!t) return none(); if (ty(t).dep) return unknown(); u32 al = 1; const u32 z = sizeof_type(t, at, al); return bad ? none() : val(K_ULLONG, T.h == h_sizeof ? z : al);
+    }
+    NI Val no_throw(u32& p, const Scope& s) {
+        const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; const u32 e = tk(p + 1).match, ps = stop; const bool em = emit, cs = cst; const u8 th = throws_; emit = false; cst = false; stop = 0; throws_ = 1; u32 q = p + 2; const Val v = expr(q, s, 0); const bool r = throws_ == 1; throws_ = th; emit = em; cst = cs; stop = ps; p = e + 1; if (bad) return none(); return v.t && ty(v.t).dep ? unknown() : val(K_BOOL, r);
+    }
+    NI Val named_cast(u32& p, const Scope& s) {
+        const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; const u32 e = angles(p + 1); u32 q = p + 2; const u32 t = ptype(q, s); if (!t) return none(); if (!e || !isp(e, '(')) { err(p, "'(' expected"); return none(); } const u32 ps = stop; stop = 0; u32 r = e + 1; const Val v = expr(r, s, 0); stop = ps; p = tk(e).match + 1; if (bad) return none(); return postfix(p, s, T.h == h_reinterpret_cast && isref(t) ? pun(t, v) : cast(t, v, at));
+    }
+    NI Val text(u32& p, const Scope& s) { const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; u32 n = 0; u32 len = 1; while (tk(p).kind == T_STR) { len += str_len(p); p++; n++; } const u32 t = mk(K_ARR, mkcv(T.h == h_L ? K_WCHAR : T.h == h_u ? K_CHAR16 : T.h == h_U ? K_CHAR32 : K_CHAR, 1), len); return postfix(p, s, made(t, 1, node(X_STR, t, at, n))); }
+    NI Val by_name(u32& p, const Scope& s) { // T(x), T{x}, or a name
+        const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; 
+        if (T.h != h_operator) { const u32 sb = bad; const char* sm = msg; bad = 0; u32 q = p; const u32 t = specs(q, s); if (stopped()) { err(at, "stopped"); return none(); } if (!bad && t && (isp(q, '(') || isp(q, '{')) && q != stop) { bad = sb; msg = sm; p = q; return postfix(p, s, type_call(t, p, s, at)); } bad = sb; msg = sm; }
+        const bool simple = isid(p) && !isp(p + 1, COLONS) && T.h != h_decltype; u64 h = T.h; Name n{ N_NONE, 0, -1, 0, 0 };
+        if (T.h == h_operator) { h = oper_name(p); n = lookup(h, s, false); if (n.kind == N_NONE && isp(p, '(')) n.kind = N_NONE; }
+        else if (simple && (isp(p + 1, '(') || (isp(p + 1, '<') && angles(p + 1) && isp(angles(p + 1), '('))) && !find_local(h) && lookup(h, s, false).kind == N_NONE && !bad) { // only found through the types of its arguments
+            p++; u32 given = 0; if (isp(p, '<')) given = args(p, s); if (bad) return none(); Args a(*this); int na = 0; const u32 e = tk(p).match; list(p + 1, e, &s, a, na); p = e + 1; if (bad) return none(); Room<Set, 1> S_(*this, true); Set& S = S_[0]; for (int i = 0; i < na; i++) { if (a[i].t && ty(a[i].t).dep) return unknown(); if (a[i].t) near_(S, a[i].t, h); } if (!S.n) { err(at, "this name is not declared"); return none(); } const Val r = call_set(S, given, nullptr, 0, a, na, at, false); return bad ? none() : postfix(p, s, r);
+        } else { n = name(p, s); if (bad) return none(); }
+        if (n.kind == N_NONE) { err(at, "this name is not declared"); return none(); } const Val r = named(n, nullptr, p, s, at, !simple, simple); return bad ? none() : postfix(p, s, r);
     }
     NI Val unary(u32& p, const Scope& s) {
         const u32 at = p; const Tok& T = tk(p); if (low()) { err(p, "nested too deeply"); return none(); }
         if (isk(p, H("typeid"))) { const Val v = typeid_(p, s); return bad ? none() : postfix(p, s, v); }
         if (isp(p, '[')) { const Val v = lambda_(p, s); return bad ? none() : postfix(p, s, v); }
         if (T.kind == T_NUM) { p++; return postfix(p, s, number_(at)); } if (T.kind == T_CHR) { p++; Val v = letter(at); v.lit = true; return v; }
-        if (T.kind == T_STR) { u32 n = 0; u32 len = 1; while (tk(p).kind == T_STR) { len += str_len(p); p++; n++; } const u32 t = mk(K_ARR, mkcv(T.h == h_L ? K_WCHAR : T.h == h_u ? K_CHAR16 : T.h == h_U ? K_CHAR32 : K_CHAR, 1), len); return postfix(p, s, made(t, 1, node(X_STR, t, at, n))); }
+        if (T.kind == T_STR) return text(p, s);
         if (T.kind == T_P) {
             const u64 o = T.h;
-            if (o == '!' || o == '-' || o == '~' || o == '+') {
-                p++; Val v = unary(p, s); if (bad || (v.t && ty(v.t).dep)) return bad ? none() : unknown(); Val r; if (overloaded(o, &v, 1, s, at, r)) return bad ? none() : r;
-                if (o == '!') { v = truth(v, at); if (bad) return none(); r = val(K_BOOL, !v.v, v.known); if (!v.known) r.n = node(X_UN, K_BOOL, value(v), 0, '!'); return r; } v = scalar(v, at); if (bad) return none(); if (o == '+' && is_ptr(v.t)) return cvt(v, decay(v.t), at);
-                if (!is_arith(v.t) && !is_enum(v.t)) { err(at, "operator on this type"); return none(); } const u32 t = common(v.t, K_INT); if (o == '~' && is_float(t)) { err(at, "operator on this type"); return none(); } r = val(t, fit(o == '-' ? (i64)(0 - (u64)v.v) : o == '~' ? ~v.v : v.v, t), v.known); if (!v.known) r.n = node(X_UN, t, value(v), 0, (u32)o); return r;
-            }
-            if (o == P2('+', '+') || o == P2('-', '-')) { p++; const Val v = unary(p, s); if (bad || ty(v.t).dep) return bad ? none() : unknown(); Val r; if (overloaded(o, &v, 1, s, at, r)) return bad ? none() : r; return step(v, o, false, at); }
-            if (o == '*') { p++; Val v = unary(p, s); if (bad || ty(v.t).dep) return bad ? none() : unknown(); Val r; if (overloaded('*', &v, 1, s, at, r)) return bad ? none() : r; v = scalar(v, at); if (bad) return none(); return deref(v, at); }
-            if (o == '&') {
-                p++; Val v = unary(p, s); if (bad || (v.t && ty(v.t).dep)) return bad ? none() : unknown(); if (v.cat == 4) return v; Val r; if (is_class(v.t) && overloaded('&', &v, 1, s, at, r)) return bad ? none() : r; if (v.cat != 1) { err(at, "address of a temporary"); return none(); } r = val(mk(K_PTR, v.t), 0, false); if (emit) r.n = addr(as_lvalue(v), v.t); return r;
-            }
-            if (o == '(') {
-                const u32 e = T.match, sb = bad, ps = stop; const char* sm = msg; u32 q = p + 1; stop = 0; bool f = fold(p, s); const bool em = emit; emit = false; u32 t = f ? 0 : ptype(q, s); emit = em; stop = ps;
-                if (!bad && t && q == e && e + 1 != ps && !isp(e + 1, ')') && !isp(e + 1, ',') && (tk(e + 1).kind != T_P || isp(e + 1, '(') || isp(e + 1, '!') || isp(e + 1, '-') || isp(e + 1, '~') || isp(e + 1, '*') || isp(e + 1, '&') || isp(e + 1, '{') || isp(e + 1, COLONS) || isp(e + 1, P2('+', '+')) || isp(e + 1, P2('-', '-')))) { p = e + 1; const Val v = isp(p, '{') ? listval(p, &s) : unary(p, s); return bad ? none() : cast(t, v, at); } // (T)x
-                if (stopped()) { err(at, "stopped"); return none(); } bad = sb; msg = sm; stop = 0; Val v = none(); if (f) v = folded(p, s); else { q = p + 1; v = expr(q, s, 0); if (!bad && q != e) err(q, "')' expected"); }
-                stop = ps; p = e + 1; v.decl = 0; v.lit = v.lit && v.known; return bad ? none() : postfix(p, s, v);
-            }
+            if (o == '!' || o == '-' || o == '~' || o == '+') return signed_(p, s);
+            if (o == P2('+', '+') || o == P2('-', '-')) return stepped(p, s);
+            if (o == '*') return starred(p, s);
+            if (o == '&') return address_of(p, s);
+            if (o == '(') return paren(p, s);
             if (o != COLONS) { err(p, "expression expected"); return none(); }
         }
         if (T.h == h_true || T.h == h_false) { p++; return val(K_BOOL, T.h == h_true); } if (T.h == h_nullptr) { p++; return val(K_NULLPTR, 0); }
         if (T.h == h_this) { if (!self) { err(at, "`this` outside a member function"); return none(); } p++; return postfix(p, s, made(mk(K_PTR, self), 0, self_ptr())); }
         if (T.h == h_new || (isp(p, COLONS) && isk(p + 1, h_new))) { if (isp(p, COLONS)) p++; return new_(p, s); } if (T.h == h_delete || (isp(p, COLONS) && isk(p + 1, h_delete))) { if (isp(p, COLONS)) p++; return delete_(p, s); }
         if (T.h == h_throw) { err(at, "exceptions are not supported yet"); return none(); }
-        if (T.h == h_sizeof || T.h == h_alignof || T.h == h___alignof) {
-            p++; if (isp(p, DOTS)) { const int n = pack_len(p + 2, p + 3, s); if (n == -1) { err(p + 2, "not a parameter pack"); return none(); } p += 4; return n < 0 ? unknown() : val(K_ULLONG, n); } const bool em = emit, cs = cst; emit = cst = false;
-            u32 t = 0; if (isp(p, '(')) { const u32 e = tk(p).match, sb = bad, ps = stop; const char* sm = msg; stop = 0; u32 q = p + 1; bad = 0; t = ptype(q, s); if (bad || q != e) { bad = sb; msg = sm; q = p + 1; Val v = expr(q, s, 0); t = bad ? 0 : v.t; } else bad = sb; stop = ps; p = e + 1; } else { Val v = unary(p, s); t = bad ? 0 : v.t; }
-            emit = em; cst = cs; if (!t) return none(); if (ty(t).dep) return unknown(); u32 al = 1; const u32 z = sizeof_type(t, at, al); return bad ? none() : val(K_ULLONG, T.h == h_sizeof ? z : al);
-        }
-        if (T.h == h_noexcept) { const u32 e = tk(p + 1).match, ps = stop; const bool em = emit, cs = cst; const u8 th = throws_; emit = false; cst = false; stop = 0; throws_ = 1; u32 q = p + 2; const Val v = expr(q, s, 0); const bool r = throws_ == 1; throws_ = th; emit = em; cst = cs; stop = ps; p = e + 1; if (bad) return none(); return v.t && ty(v.t).dep ? unknown() : val(K_BOOL, r); }
-        if (T.h == h_static_cast || T.h == h_const_cast || T.h == h_reinterpret_cast) { const u32 e = angles(p + 1); u32 q = p + 2; const u32 t = ptype(q, s); if (!t) return none(); if (!e || !isp(e, '(')) { err(p, "'(' expected"); return none(); } const u32 ps = stop; stop = 0; u32 r = e + 1; const Val v = expr(r, s, 0); stop = ps; p = tk(e).match + 1; if (bad) return none(); return postfix(p, s, T.h == h_reinterpret_cast && isref(t) ? pun(t, v) : cast(t, v, at)); }
+        if (T.h == h_sizeof || T.h == h_alignof || T.h == h___alignof) return size_of(p, s);
+        if (T.h == h_noexcept) return no_throw(p, s);
+        if (T.h == h_static_cast || T.h == h_const_cast || T.h == h_reinterpret_cast) return named_cast(p, s);
         if (isid(p) && isp(p + 1, '(') && D->src[T.off] == '_' && D->src[T.off + 1] == '_') { bool f; Val v = trait(T.h, p, s, f); if (f || bad) return v; v = builtin(T.h, p, s, f); if (f || bad) return bad ? none() : postfix(p, s, v); }
         if (isid(p) && !isp(p + 1, COLONS)) { const u32 l = find_local(T.h); if (l && nd(l).op != L_TYPE && nd(l).op != L_USE) { p++; return postfix(p, s, local_value(l, at)); } }
-        // T(x), T{x}, or a name
-        if (T.h != h_operator) { const u32 sb = bad; const char* sm = msg; bad = 0; u32 q = p; const u32 t = specs(q, s); if (stopped()) { err(at, "stopped"); return none(); } if (!bad && t && (isp(q, '(') || isp(q, '{')) && q != stop) { bad = sb; msg = sm; p = q; return postfix(p, s, type_call(t, p, s, at)); } bad = sb; msg = sm; }
-        const bool simple = isid(p) && !isp(p + 1, COLONS) && T.h != h_decltype; u64 h = T.h; Name n{ N_NONE, 0, -1, 0, 0 };
-        if (T.h == h_operator) { h = oper_name(p); n = lookup(h, s, false); if (n.kind == N_NONE && isp(p, '(')) n.kind = N_NONE; }
-        else if (simple && (isp(p + 1, '(') || (isp(p + 1, '<') && angles(p + 1) && isp(angles(p + 1), '('))) && !find_local(h) && lookup(h, s, false).kind == N_NONE && !bad) { // only found through the types of its arguments
-            p++; u32 given = 0; if (isp(p, '<')) given = args(p, s); if (bad) return none(); Args a(*this); int na = 0; const u32 e = tk(p).match; list(p + 1, e, &s, a, na); p = e + 1; if (bad) return none(); Set S{}; for (int i = 0; i < na; i++) { if (a[i].t && ty(a[i].t).dep) return unknown(); if (a[i].t) near_(S, a[i].t, h); } if (!S.n) { err(at, "this name is not declared"); return none(); } const Val r = call_set(S, given, nullptr, 0, a, na, at, false); return bad ? none() : postfix(p, s, r);
-        } else { n = name(p, s); if (bad) return none(); }
-        if (n.kind == N_NONE) { err(at, "this name is not declared"); return none(); } const Val r = named(n, nullptr, p, s, at, !simple, simple); return bad ? none() : postfix(p, s, r);
+        return by_name(p, s);
     }
     NI Val pun(u32 t, const Val& v) { const u32 x = ty(t).a; Val r{ x, (u8)(ty(t).k == K_LREF ? 1 : 2), false, 0 }; if (emit) r.n = node(X_DEREF, x, node(X_CAST, mk(K_PTR, x), addr(as_lvalue(v), v.t))); return r; }
     NI u32 str_len(u32 p) const { const char* c = D->src + tk(p).off; const u32 n = tk(p).len; u32 i = 0, k = 0; while (c[i] != '"') { if (c[i] == 'R') return n; i++; } for (i++; i + 1 < n; i++, k++) if (c[i] == '\\') { i++; if (c[i] == 'x') { while (i + 2 < n && ((c[i + 1] >= '0' && c[i + 1] <= '9') || ((c[i + 1] | 32) >= 'a' && (c[i + 1] | 32) <= 'f'))) i++; } else for (int d = 0; d < 2 && c[i] >= '0' && c[i] <= '7' && c[i + 1] >= '0' && c[i + 1] <= '7'; d++) i++; } return k; }
     NI Val deref(const Val& v, u32 at) { const u32 t = decay(v.t); if (ty(t).k != K_PTR || nocv(ty(t).a) == K_VOID) { err(at, "not a pointer"); return none(); } Val r{ ty(t).a, 1, false, 0 }; if (emit) r.n = node(X_DEREF, r.t, value(v)); return r; }
     NI Val step(const Val& v, u64 op, bool post, u32 at) { if (v.cat != 1 || (cvof(v.t) & 1) || !(is_arith(v.t) || ty(nocv(v.t)).k == K_PTR)) { err(at, "++ or -- on this"); return none(); } Val r{ post ? nocv(v.t) : v.t, (u8)(post ? 0 : 1), false, 0 }; r.n = node(post ? X_POST : X_UN, r.t, v.n, 0, (u32)op); return r; }
+    NI Val call_value(Val v, u32& p, const Scope& s, u32 at) { // calling a value: a function object, a function pointer or a pointer to a member function
+        if (v.cat == 4) { Name n{}; n.kind = N_ENT; n.e = v.e; n.cls = v.cls; n.args = v.args; return named(n, nullptr, p, s, at, false, false); } // (f)(x)
+        Args a(*this); int n = 0; const u32 e = tk(p).match; list(p + 1, e, &s, a, n); p = e + 1; if (bad) return none(); bool dp = false; for (int i = 0; i < n; i++) dp |= a[i].t && ty(a[i].t).dep; if (dp) { return unknown(); }
+        if (is_class(v.t)) { const Name m = member(v.t, h_oper('('), false); if (m.kind == N_NONE) { err(at, "this object cannot be called"); return none(); } Room<Set, 1> S_(*this, true); Set& S = S_[0]; all_of(S, m, h_oper('(')); return call_set(S, 0, &v, m.cls, a, n, at, false); }
+        u32 f = nocv(v.t); if (ty(f).k == K_PTR || v.cat == 6) f = nocv(ty(f).a); if (ty(f).k != K_FUNC || v.cat == 4) { err(at, "this cannot be called"); return none(); } const Type F = ty(f); const u32 np_ = ln(F.list); if ((u32)n < np_ || ((u32)n > np_ && !(F.n & FF_ELLIPSIS))) { err(at, "wrong number of arguments"); return none(); } if (throws_ && !(F.n & FF_NOEXCEPT)) throws_ = 2; u32 first = 0, last = 0; if (v.cat == 6) { if ((cvof(v.cls) & 1) && !(F.n & FF_CONST)) { err(at, "this function may change its object, which is const"); return none(); } if (emit) { first = last = arg((u32)v.e); v.n = member_code(v, F); } }
+        for (int i = 0; i < n && !bad; i++) { const u32 c = i < (int)np_ ? pass(a[i], li(F.list, i), at) : value(cvt(a[i], nocv(a[i].t) == K_FLOAT ? K_DOUBLE : decay(a[i].t), at)); if (bad || !emit) goto next; const u32 g = arg(c); if (last) nd(last).next = g; else first = g; last = g; next:; } if (bad) return none(); const u32 r = F.a, fnn = v.n;
+        Val z{ noref(r), (u8)(ty(r).k == K_LREF ? 1 : ty(r).k == K_RREF ? 2 : 0), false, 0 }; if (emit) { if (is_class(r) && !isref(r)) { const u32 h = node(X_HOLE, nocv(r)); u32 c; if (by_ptr(r)) { const u32 q = arg(node(X_ADDR, mk(K_PTR, nocv(r)), h)); nd(q).next = first; c = node(X_CALL, K_VOID, fnn, q); } else c = assign(h, node(X_CALL, nocv(r), fnn, first)); z.n = node(X_INIT, nocv(r), c, h); } else { z.n = node(X_CALL, r, fnn, first); if (isref(r)) z.n = node(X_DEREF, z.t, z.n); } } return z;
+    }
+    NI Val index_(const Val& v, u32& p, const Scope& s, u32 at) { const u32 e = tk(p).match, ps = stop; stop = 0; u32 q = p + 1; const Val i = isp(q, '{') ? listval(q, &s) : expr(q, s, 0); stop = ps; p = e + 1; if (bad) return none(); if (i.t && ty(i.t).dep) { return unknown(); } const Val ab[2] = { v, i }; Val r; if (overloaded('[', ab, 2, s, at, r)) { return r; } if (bad) return none(); const Val w = arith(v, i, '+', 12, at); if (bad) return none(); return deref(w, at); }
     NI Val postfix(u32& p, const Scope& s, Val v) {
         while (!bad && p != stop && tk(p).kind == T_P) {
             const u64 o = tk(p).h; const u32 at = p; if (o != '.' && o != ARROW && o != '[' && o != '(' && o != P2('+', '+') && o != P2('-', '-')) break;
             if (v.t && ty(v.t).dep) { if (o == '[' || o == '(') p = tk(p).match + 1; else if (o == '.' || o == ARROW) { p++; if (isk(p, h_template)) p++; if (isp(p, '~')) p++; if (isk(p, h_operator)) oper_name(p); else p++; const u32 a = isp(p, '<') ? angles(p) : 0; if (a && isp(a, '(')) p = a; } else p++; v = unknown(); continue; }
             if (o == P2('+', '+') || o == P2('-', '-')) { p++; Val r; if (overloaded(o, &v, 1, s, at, r, true)) { v = r; continue; } if (!bad) v = step(v, o, true, at); continue; }
-            if (o == '[') { const u32 e = tk(p).match, ps = stop; stop = 0; u32 q = p + 1; const Val i = isp(q, '{') ? listval(q, &s) : expr(q, s, 0); stop = ps; p = e + 1; if (bad) break; if (i.t && ty(i.t).dep) { v = unknown(); continue; } const Val ab[2] = { v, i }; Val r; if (overloaded('[', ab, 2, s, at, r)) { v = r; continue; } if (bad) break; const Val w = arith(v, i, '+', 12, at); if (bad) break; v = deref(w, at); continue; }
-            if (o == '(') { // calling a value: a function object or a function pointer
-                if (v.cat == 4) { Name n{}; n.kind = N_ENT; n.e = v.e; n.cls = v.cls; n.args = v.args; v = named(n, nullptr, p, s, at, false, false); continue; } // (f)(x)
-                Args a(*this); int n = 0; const u32 e = tk(p).match; list(p + 1, e, &s, a, n); p = e + 1; if (bad) break; bool dp = false; for (int i = 0; i < n; i++) dp |= a[i].t && ty(a[i].t).dep; if (dp) { v = unknown(); continue; }
-                if (is_class(v.t)) { const Name m = member(v.t, h_oper('('), false); if (m.kind == N_NONE) { err(at, "this object cannot be called"); break; } Set S{}; all_of(S, m, h_oper('(')); v = call_set(S, 0, &v, m.cls, a, n, at, false); continue; }
-                u32 f = nocv(v.t); if (ty(f).k == K_PTR) f = nocv(ty(f).a); if (ty(f).k != K_FUNC || v.cat == 4) { err(at, "this cannot be called"); break; } const Type F = ty(f); const u32 np_ = ln(F.list); if ((u32)n < np_ || ((u32)n > np_ && !(F.n & FF_ELLIPSIS))) { err(at, "wrong number of arguments"); break; } if (throws_ && !(F.n & FF_NOEXCEPT)) throws_ = 2; u32 first = 0, last = 0;
-                for (int i = 0; i < n && !bad; i++) { const u32 c = i < (int)np_ ? pass(a[i], li(F.list, i), at) : value(cvt(a[i], nocv(a[i].t) == K_FLOAT ? K_DOUBLE : decay(a[i].t), at)); if (bad || !emit) continue; const u32 g = arg(c); if (last) nd(last).next = g; else first = g; last = g; } if (bad) break; const u32 r = F.a, fnn = v.n;
-                Val z{ noref(r), (u8)(ty(r).k == K_LREF ? 1 : ty(r).k == K_RREF ? 2 : 0), false, 0 }; if (emit) { if (is_class(r) && !isref(r)) { const u32 h = node(X_HOLE, nocv(r)); u32 c; if (by_ptr(r)) { const u32 q = arg(node(X_ADDR, mk(K_PTR, nocv(r)), h)); nd(q).next = first; c = node(X_CALL, K_VOID, fnn, q); } else c = assign(h, node(X_CALL, nocv(r), fnn, first)); z.n = node(X_INIT, nocv(r), c, h); } else { z.n = node(X_CALL, r, fnn, first); if (isref(r)) z.n = node(X_DEREF, z.t, z.n); } } v = z; continue;
-            }
+            if (o == '[') { v = index_(v, p, s, at); continue; }
+            if (o == '(') { v = call_value(v, p, s, at); continue; }
             p++; if (o == ARROW) { for (int i = 0; i < 8 && is_class(v.t) && !bad; i++) { Val r; if (!overloaded(ARROW, &v, 1, s, at, r)) { err(at, "no operator-> for this class"); break; } v = r; } if (bad) break; v = deref(v, at); if (bad) break; }
             if (isk(p, h_template)) p++;
             u32 q = p; while (isid(q) && !isp(q, '~')) { const u32 a = isp(q + 1, '<') ? angles(q + 1) : 0; if (a && isp(a, COLONS)) q = a + 1; else if (isp(q + 1, COLONS)) q += 2; else break; } // p.A::~A()

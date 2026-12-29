@@ -317,7 +317,7 @@ struct Index : Core {
                 const u32 r = tk(q).match + 1; // T x(1) is a variable when it stands in a function; here it is a function
                 (void)r; if (name && (isp(name - 1, COLONS) || (isp(name - 1, '~') && isp(name - 2, COLONS)))) { v.kind = E_OUTDEF; }
                 if (v.kind == E_OUTDEF) { Where o = w; const u32 save = np; Ent x = v; u32 z = function(q, x, o); (void)save; return z; }
-                if (!w.scope || (isp(r, ARROW) && name == e.type)) { return past(q, ';') + 1; } // deduction guide
+                if (!w.scope) return past(q, ';') + 1; if (isp(r, ARROW) && name == e.type) v.h = mix(h_guide, v.h); // deduction guide
                 if (e.flags & F_FRIEND) v.scope = w.ns >= 0 ? en(w.ns).sub : GLOBAL;
                 return function(q, v, w);
             }

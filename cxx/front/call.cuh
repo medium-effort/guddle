@@ -1,7 +1,7 @@
     // Part of struct Sema: which function does a call mean? Deduction of template arguments, conversions, overloads.
-    static constexpr int MAXA = 12; // most arguments of a call
+    static constexpr int MAXA = 32; // most arguments of a call
     using Args = Room<Val, MAXA>;
-    struct Pick { i32 e; u32 cls, args, pt; int n, cost[MAXA + 1]; bool amb; };
+    struct Pick { i32 e; u32 cls, args, pt; int n; short cost[MAXA + 1]; bool amb; };
     static constexpr int MAXH = 16; struct Set { i32 head[MAXH]; u32 cls[MAXH]; int n; u32 one, inh; bool whole; }; // inh: a bit for constructors that come from a base class
     // // functions of one name; each head starts a chain. one: a bit for each head that stands alone: a friend defined inside a class
     enum : int { NO = -1, PROMOTE = 16, CONVERT = 32, USER = 256, DOTDOT = 4096 };
@@ -93,7 +93,7 @@
         if (ty(to).dep || (v.t && ty(v.t).dep)) return 0; const Type T = ty(to);
         if (v.cat == 5) return rank_list(v, to);
         if (user && is_class(v.t) && is_lambda(nocv(v.t)) && as_pointer(v.t, noref(to))) return USER;
-        if (v.cat == 4) { u32 f = nocv(noref(to)); if (ty(f).k == K_PTR) f = ty(f).a; Pick k; return ty(f).k == K_FUNC && by_type(v, f, k) ? 0 : NO; }
+        if (v.cat == 4) { u32 f = nocv(noref(to)); if (ty(f).k == K_PTR || ty(f).k == K_MEMPTR) f = ty(f).a; Pick k; return ty(f).k == K_FUNC && by_type(v, f, k) ? 0 : NO; }
         if (T.k == K_LREF || T.k == K_RREF) {
             const u32 x = T.a, q = cvof(x), f = cvof(v.t); const u32 a = ty(v.t).k == K_FUNC ? v.t : uncv(v.t), b = uncv(x); const int d = a == b || (ty(b).k == K_UARR && ty(a).k == K_ARR && ty(a).a == ty(b).a) ? 0 : base_depth(a, b); const bool fn = ty(a).k == K_FUNC;
             if (d >= 0) { // the same class or a base
@@ -117,6 +117,7 @@
             if (ty(nocv(x)).k == K_PTR && ty(nocv(y)).k == K_PTR) { Val in{ nocv(x), 0, false, 0 }; const int c = rank(in, nocv(y), false); return c == 1 && (cvof(y) & 1) ? 1 : NO; } // int** to const int* const*
             const int d = base_depth(x, y); return d > 0 ? CONVERT + d + q : NO;
         }
+        if (B.k == K_MEMPTR && A.k == K_MEMPTR) { const Type f = ty(A.a), g = ty(B.a); if (A.a != B.a && !(f.k == K_FUNC && g.k == K_FUNC && f.a == g.a && f.list == g.list && (f.n & ~FF_NOEXCEPT) == g.n)) return NO; const int d = base_depth(B.own, A.own); return d < 0 ? NO : CONVERT + d; }
         if (B.k == K_MEMPTR) return a == K_NULLPTR || (v.known && !v.v && v.lit) ? CONVERT : NO; if (B.k == K_NULLPTR) return v.known && !v.v && v.lit ? CONVERT : NO; return NO;
     }
     NI bool narrows(const Val& v, u32 to) { // would { v } lose something as a `to`? Then it is an error
@@ -189,12 +190,12 @@
             for (i32 f = find(ns_scope(en((i32)x.a).ns), h); f >= 0; f = en(f).next) if ((en(f).flags & F_FRIEND) && en(f).parent == def_of(t)) add_head(s, f, nocv(t), true); } if (x.list) for (u32 i = 0; i < ln(x.list); i++) if (li(x.list, i)) near_(s, li(x.list, i), h, depth + 1); }
     }
     NI bool by_type(const Val& v, u32 f, Pick& k) { // the function of a set that has exactly this type
-        Set s{}; if (v.cls) { const i32 d = def_of(v.cls); if (d >= 0) in_scope(s, en(d).sub, en(v.e).h, v.cls); } else in_scope(s, en(v.e).scope, en(v.e).h, 0); Args a(*this); const Type F = ty(f); const int n = (int)ln(F.list); if (n > MAXA) return false; for (int i = 0; i < n; i++) { const u32 t = li(F.list, i); a[i] = Val{ noref(t), (u8)(ty(t).k == K_LREF ? 1 : ty(t).k == K_RREF ? 2 : 0), false, 0 }; }
-        for (int h = 0; h < s.n; h++) for (i32 i = s.head[h]; i >= 0; i = en(i).next) { if (en(i).kind != E_FUNC || !cand(i, s.cls[h], v.args, a, n, nullptr, k) || k.pt != F.list) continue; const u32 r = result(k.e, k.cls, k.args); if (r == F.a) return true; } return false;
+        Room<Set, 1> s_(*this, true); Set& s = s_[0]; if (v.cls) { const i32 d = def_of(v.cls); if (d >= 0) in_scope(s, en(d).sub, en(v.e).h, v.cls); } else in_scope(s, en(v.e).scope, en(v.e).h, 0); Args a(*this); const Type F = ty(f); const int n = (int)ln(F.list); if (n > MAXA) return false; for (int i = 0; i < n; i++) { const u32 t = li(F.list, i); a[i] = Val{ noref(t), (u8)(ty(t).k == K_LREF ? 1 : ty(t).k == K_RREF ? 2 : 0), false, 0 }; }
+        for (int h = 0; h < s.n; h++) for (i32 i = s.head[h]; i >= 0; i = en(i).next) { if (en(i).kind != E_FUNC || !cand(i, s.cls[h], v.args, a, n, nullptr, k) || k.pt != F.list || (v.cls && !(en(i).flags & F_STATIC) && !(en(i).flags & F_CONST) != !(F.n & FF_CONST))) continue; const u32 r = result(k.e, k.cls, k.args); if (r == F.a) return true; } return false;
     }
     // A constructor of class t for these arguments. list: written with braces; expl: explicit ones allowed too.
     NI bool ctor(u32 t, const Val* a, int n, Pick& k, bool list_, bool expl, bool user = true) { // user: false while a conversion is looked for, so that it does not need another one
-        (void)list_; const i32 d = def_of(t); if (d < 0) { err(1, "class without a definition"); return false; } Set s{}; add_head(s, find(en(d).sub, h_ctor), nocv(t));
+        (void)list_; const i32 d = def_of(t); if (d < 0) { err(1, "class without a definition"); return false; } Room<Set, 1> s_(*this, true); Set& s = s_[0]; add_head(s, find(en(d).sub, h_ctor), nocv(t));
         if (n && !inherited(s, t, 0)) return false; return choose_fn(s, 0, a, n, nullptr, k, !expl, user) && !k.amb;
     }
     NI bool inherited(Set& s, u32 t, int depth) { // using Base::Base;
