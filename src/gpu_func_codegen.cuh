@@ -1595,6 +1595,28 @@ struct FuncCompilerT {
         emit_load_slow(tid, base_reg, disp, seg);
     }
 
+    static constexpr uint32_t MAX_INLINE_COPY = 256; // bytes; `rep movsb` takes a while to start
+
+    // Copies `n` bytes from [RAX] to [base_reg + disp]. Changes R11 (R10 if base_reg is R11) and XMM5 only.
+    __device__ __noinline__ void emit_copy(uint8_t base_reg, int32_t disp, uint32_t n) {
+        if (n > MAX_INLINE_COPY) {
+            a.push(RDI); a.push(RSI); a.push(RCX);
+            a.mov_rr64(RSI, RAX);
+            a.lea(RDI, base_reg, disp, n);
+            a.mov_ri64(RCX, n);
+            a.rep_movsb();
+            a.pop(RCX); a.pop(RSI); a.pop(RDI);
+            return;
+        }
+        const uint8_t tmp = (base_reg == R11) ? R10 : R11;
+        int32_t off = 0, left = (int32_t)n;
+        for (; left >= 16; off += 16, left -= 16) { a.movups_xm(XMM5, RAX, off); a.movups_mx(base_reg, disp + off, XMM5); }
+        if (left >= 8) { a.mov_rm64(tmp, RAX, off);   a.mov_mr64(base_reg, disp + off, tmp); off += 8; left -= 8; }
+        if (left >= 4) { a.mov_rm32(tmp, RAX, off);   a.mov_mr32(base_reg, disp + off, tmp); off += 4; left -= 4; }
+        if (left >= 2) { a.movzx_rm16(tmp, RAX, off); a.mov_mr16(base_reg, disp + off, tmp); off += 2; left -= 2; }
+        if (left)      { a.movzx_rm8(tmp, RAX, off);  a.mov_mr8(base_reg, disp + off, tmp); }
+    }
+
     // Store RAX (or XMM0) of type `tid` into [base_reg + disp]
     // For aggregates: RAX holds src address -> memcpy `t.size` bytes to [base_reg + disp]!
     __device__ __noinline__ void emit_store_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
@@ -1616,14 +1638,7 @@ struct FuncCompilerT {
             case TY_F32: a.movss_mx(base_reg, disp, XMM0); break;
             case TY_F64: case TY_F80: a.movsd_mx(base_reg, disp, XMM0); break;
             case TY_STRUCT: case TY_UNION: case TY_I128: case TY_U128:
-                if (t.size > 0) {
-                    a.push(RDI); a.push(RSI); a.push(RCX);
-                    a.mov_rr64(RSI, RAX);
-                    a.lea(RDI, base_reg, disp, t.size ? t.size : 8);
-                    a.mov_ri64(RCX, t.size);
-                    a.rep_movsb();
-                    a.pop(RCX); a.pop(RSI); a.pop(RDI);
-                }
+                if (t.size > 0) emit_copy(base_reg, disp, t.size);
                 break;
             default: break;
         }
@@ -2369,6 +2384,7 @@ struct FuncCompilerT {
                     } else {
                         a.mov_mr64(RBP, as.rbp_off, RAX);
                     }
+                    if (WIN64_ABI) a.mark_arg_temp();
                 }
             }
             if (!cur.match(TK_COMMA)) break;
@@ -2382,6 +2398,7 @@ struct FuncCompilerT {
             fn_ptr_slot = alloc_stack(8, 8);
             a.pop(RAX);
             a.mov_mr64(RBP, fn_ptr_slot, RAX);
+            if (WIN64_ABI) a.mark_arg_temp();
         }
 
         int32_t stack_bytes = 0;
@@ -2402,10 +2419,11 @@ struct FuncCompilerT {
                 const int slot = i + first;
                 if (slot < 4) continue;
                 if (args[i].is_agg_mem) a.lea(RAX, RBP, args[i].rbp_off, env->types[args[i].tid].size);
-                else a.mov_rm64(RAX, RBP, args[i].rbp_off);
+                else { a.mov_rm64(RAX, RBP, args[i].rbp_off); a.mark_arg_temp(); }
                 a.mov_mr64(RSP, 32 + (slot - 4) * 8, RAX);
             }
-            if (ret_mem) a.lea(RCX, RBP, ret_slot, env->types[rtid].size);
+            uint32_t arg_regs = CALL_ARGS;
+            if (ret_mem) { a.lea(RCX, RBP, ret_slot, env->types[rtid].size); arg_regs |= 1u; }
             for (int i = 0; i < nargs && i + first < 4; i++) {
                 const int slot = i + first;
                 const TypeRec& at = env->types[args[i].tid];
@@ -2413,12 +2431,16 @@ struct FuncCompilerT {
                 else if (ty_is_float(at)) {
                     if (at.kind == TY_F32) a.movss_xm((uint8_t)slot, RBP, args[i].rbp_off);
                     else a.movsd_xm((uint8_t)slot, RBP, args[i].rbp_off);
+                    a.mark_arg_temp();
+                    arg_regs |= 16u << slot;
                     // Unprototyped and variadic callees read floating-point arguments from the integer register.
-                    if (is_var || nparams == 0) a.mov_rm64(WIN_GP[slot], RBP, args[i].rbp_off);
-                } else a.mov_rm64(WIN_GP[slot], RBP, args[i].rbp_off);
+                    if (is_var || nparams == 0) { a.movq_rx(WIN_GP[slot], (uint8_t)slot); arg_regs |= 1u << slot; }
+                    continue;
+                } else { a.mov_rm64(WIN_GP[slot], RBP, args[i].rbp_off); a.mark_arg_temp(); }
+                arg_regs |= 1u << slot;
             }
-            if (direct_sym >= 0) a.call_sym((uint32_t)direct_sym);
-            else { a.mov_rm64(RAX, RBP, fn_ptr_slot); a.call_r64(RAX); }
+            if (direct_sym >= 0) a.call_sym((uint32_t)direct_sym, arg_regs);
+            else { a.mov_rm64(RAX, RBP, fn_ptr_slot); a.mark_arg_temp(); a.call_r64(RAX, arg_regs); }
         } else {
         // SysV AMD64 register assignment pass
         static const uint8_t GP_REGS[6] = {RDI, RSI, RDX, RCX, R8, R9};
@@ -5536,6 +5558,14 @@ struct FuncCompilerT {
             while (off + 8 <= sz) { a.mov_mr64(RBP, rbp_off + (int32_t)off, RAX); off += 8; }
             while (off + 4 <= sz) { a.mov_mr32(RBP, rbp_off + (int32_t)off, RAX); off += 4; }
             while (off < sz) { a.mov_mr8(RBP, rbp_off + (int32_t)off, RAX); off++; }
+        } else if (sz <= MAX_INLINE_COPY) {
+            a.xor_rr32(RAX, RAX);
+            a.pxor_xx(XMM5, XMM5);
+            uint32_t off = 0;
+            while (off + 16 <= sz) { a.movups_mx(RBP, rbp_off + (int32_t)off, XMM5); off += 16; }
+            while (off + 8 <= sz) { a.mov_mr64(RBP, rbp_off + (int32_t)off, RAX); off += 8; }
+            while (off + 4 <= sz) { a.mov_mr32(RBP, rbp_off + (int32_t)off, RAX); off += 4; }
+            while (off < sz) { a.mov_mr8(RBP, rbp_off + (int32_t)off, RAX); off++; }
         } else {
             a.push(RDI); a.push(RCX);
             a.lea(RDI, RBP, rbp_off, sz);
@@ -5592,12 +5622,8 @@ struct FuncCompilerT {
             const uint32_t esz = (string_elem_tid(cur) == TID_I8) ? 1u : 2u;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
             uint32_t copy_n = (slen * esz < t.size) ? slen * esz : t.size;
-            a.push(RDI); a.push(RSI); a.push(RCX);
-            a.lea_rip_reloc(RSI, roff, 0, REL_RODATA);
-            a.lea(RDI, RBP, base_rbp_off, t.size ? t.size : 8);
-            a.mov_ri64(RCX, copy_n);
-            a.rep_movsb();
-            a.pop(RCX); a.pop(RSI); a.pop(RDI);
+            a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
+            emit_copy(RBP, base_rbp_off, copy_n);
             if (braced_str) { cur.match(TK_COMMA); cur.match(TK_RBRACE); }
             return;
         }
@@ -8287,12 +8313,8 @@ struct FuncCompilerT {
                             // Already scalar value in RAX (e.g. cast/bit-pattern return of <=8B struct) — do NOT deref!
                         } else if (sret_rbp_off != 0) {
                             // Copy struct at [RAX] to hidden sret ptr at [rbp + sret_rbp_off] and return sret ptr in RAX!
-                            if (WIN64_ABI) { a.push(RDI); a.push(RSI); }
-                            a.mov_rm64(RDI, RBP, sret_rbp_off);
-                            a.mov_rr64(RSI, RAX);
-                            a.mov_ri64(RCX, env->types[ret_tid].size);
-                            a.rep_movsb();
-                            if (WIN64_ABI) { a.pop(RSI); a.pop(RDI); }
+                            a.mov_rm64(RCX, RBP, sret_rbp_off);
+                            emit_copy(RCX, 0, env->types[ret_tid].size);
                             a.mov_rm64(RAX, RBP, sret_rbp_off);
                         } else {
                             SysvClass rc = classify_sysv_agg(*env, ret_tid);

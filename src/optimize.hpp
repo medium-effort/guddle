@@ -1,0 +1,13 @@
+#pragma once
+#include "gpu_x86_enc.cuh"
+#include "gpu_types.cuh"
+#include "gpu_ir.cuh"
+
+// Improves the intermediate code of all functions in place. `scratch` holds one word per operation.
+void optimize_functions(const FuncJob* jobs, const uint32_t* order, const TuEnv* envs, uint32_t num_funcs,
+                        uint32_t* next_job, IrOp* ir, IrFuncMeta* meta, uint32_t* scratch, uint32_t blocks);
+
+// Turns the intermediate code into x86-64 machine code.
+void lower_functions(FuncJob* jobs, const uint32_t* order, uint32_t num_funcs, uint32_t* next_job, const IrOp* ir,
+                     const IrFuncMeta* meta, uint32_t* ir_to_byte, uint8_t* code, uint32_t* code_used, uint32_t code_cap,
+                     RelocRec* relocs, uint32_t* relocs_used, uint32_t reloc_cap, uint32_t blocks);

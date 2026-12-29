@@ -5,6 +5,7 @@
 #define GPUCC_ARCH_D_ONLY 1
 #include "gpu_func_codegen.cuh"
 #include "gpu_ir.cuh"
+#include "optimize.hpp"
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
 #include "host_asm_emit.hpp"
@@ -2688,6 +2689,7 @@ __global__ void k_icf_scatter_code(
         fj.code_len    = cj.code_len;
         fj.error_code  = cj.error_code;
         d_meta[jid].used_callee_mask = d_meta[cid].used_callee_mask;
+        d_meta[jid].used_xmm         = d_meta[cid].used_xmm;
         d_meta[jid].callee_save_base = d_meta[cid].callee_save_base;
         if (d_icf_ok[cid] == 2u && cj.reloc_count > 0u) {
             uint32_t roff = atomicAdd(d_reloc_bump, cj.reloc_count);
@@ -4870,6 +4872,7 @@ __global__ void k_mini_gas_pack(
         fd.linkage          = link;
         fd.is_weak          = weak;
         fd.used_callee_mask = fm.used_callee_mask;
+        fd.used_xmm         = fm.used_xmm;
         fd.callee_save_base = fm.callee_save_base;
         d_funcs[my_fpos] = fd;
     }
@@ -4932,7 +4935,7 @@ struct ArchDPool {
     DevBuf ir_to_byte, code_arena, reloc_arena;
     DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, cub_tmp;
     DevBuf mini_cnts, mini_offs, mini_funcs, mini_aliases, mini_ops, mini_strs, mini_asms;
-    DevBuf parse_trace, opt_trace, sm_heavy, pch_memo;
+    DevBuf parse_trace, sm_heavy, pch_memo;
     DevBuf par_funcs, par_chunks, job_par_id, par_ctrl, par_fallback, par_sched;
     DevBuf icf_ht, icf_keys, icf_canon, icf_has_dup, icf_ok, icf_fb, icf_stats;
     DevBuf lean_buf, lean_stats;
@@ -4951,8 +4954,6 @@ struct ArchDPool {
             gpu_prefer_max_l1(k_arch_d_parse_lean);
             gpu_prefer_max_l1(k_arch_d_parse_to_ir<false, false>);
             gpu_prefer_max_l1(k_arch_d_parse_to_ir<true, true>);
-            gpu_prefer_max_l1(k_arch_d_opt_regalloc);
-            gpu_prefer_max_l1(k_arch_d_lower_x86);
         }
         if (!ev1) CUDA_CHECK(cudaEventCreate(&ev1));
     }
@@ -4975,7 +4976,7 @@ struct ArchDPool {
         sym_map.release(); elf_buf.release(); cub_tmp.release();
         mini_cnts.release(); mini_offs.release(); mini_funcs.release();
         mini_aliases.release(); mini_ops.release(); mini_strs.release(); mini_asms.release();
-        parse_trace.release(); opt_trace.release(); sm_heavy.release(); pch_memo.release();
+        parse_trace.release(); sm_heavy.release(); pch_memo.release();
         par_funcs.release(); par_chunks.release(); job_par_id.release();
         par_ctrl.release(); par_fallback.release(); par_sched.release();
         icf_ht.release(); icf_keys.release(); icf_canon.release();
@@ -6349,30 +6350,7 @@ void gpu_run_backend_arch_d(
     }
 
     // ========================================================
-    // Kernel D2: 32-Lane Warp-Cooperative Peephole + SMEM RegAlloc!
-    // ========================================================
-    OptTraceRec* d_otr = tr ? P.opt_trace.ensure<OptTraceRec>(1) : nullptr;
-    if (tr) CUDA_CHECK(cudaMemsetAsync(d_otr, 0, sizeof(OptTraceRec)));
-    CUDA_CHECK(cudaEventRecord(P.ev0));
-    if (total_funcs > 0) {
-        k_arch_d_opt_regalloc<<<warp_blocks, 128>>>(
-            d_jobs, d_vals_out, d_envs, ts.d_src, total_funcs, d_bumps + 4, d_ir_arena, d_meta, d_otr);
-    }
-    CUDA_CHECK(cudaEventRecord(P.ev1));
-    CUDA_CHECK(cudaEventSynchronize(P.ev1));
-    CUDA_CHECK(cudaEventElapsedTime(&fms, P.ev0, P.ev1));
-    prof.gpu_ir_opt_regalloc_ms = fms;
-    if (tr) {
-        OptTraceRec ot{};
-        CUDA_CHECK(cudaMemcpy(&ot, d_otr, sizeof(OptTraceRec), cudaMemcpyDeviceToHost));
-        fprintf(stderr, "[TRACE] OptRA done (%.2fms slow_opt=%uKclk@tu=%u(%u ir, nc=%u): s0=%uK s1=%uK sj=%uK cand=%uK lea=%uK rew=%uK s3=%uK)\n",
-                fms, ot.max_kclk, ot.tu_id, ot.ir_len, ot.nc,
-                ot.s0_kclk, ot.s1_kclk, ot.s2_setjmp_kclk, ot.s2_cand_kclk, ot.s2_lea_kclk, ot.s2_rew_kclk, ot.s3_kclk);
-        fflush(stderr);
-    }
-
-    // ========================================================
-    // Kernel D3: Zero-Divergence 32-Warps/SM (1,280 Workers) x86-64 Lowering!
+    // Optimizer (optimize.cu)
     // ========================================================
     uint32_t ir_used = 0;
     CUDA_CHECK(cudaMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -6381,16 +6359,27 @@ void gpu_run_backend_arch_d(
     }
     if (rerun_with_bigger_tables(nullptr)) return; // function bodies add symbols and constants too
     check_function_errors(d_jobs, total_funcs, d_envs, num_tus, ts, pch_ts);
-    uint32_t* d_ir_to_byte  = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
+    uint32_t* d_ir_to_byte = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
+    CUDA_CHECK(cudaEventRecord(P.ev0));
+    if (total_funcs > 0)
+        optimize_functions(d_jobs, d_vals_out, d_envs, total_funcs, d_bumps + 4, d_ir_arena, d_meta, d_ir_to_byte, warp_blocks);
+    CUDA_CHECK(cudaEventRecord(P.ev1));
+    CUDA_CHECK(cudaEventSynchronize(P.ev1));
+    CUDA_CHECK(cudaEventElapsedTime(&fms, P.ev0, P.ev1));
+    prof.gpu_ir_opt_regalloc_ms = fms;
+    if (tr) { fprintf(stderr, "[TRACE] Optimizer done (%.2fms, %u operations)\n", fms, ir_used); fflush(stderr); }
+
+    // ========================================================
+    // Machine code (optimize.cu)
+    // ========================================================
     uint8_t*  d_code_arena  = P.code_arena.ensure<uint8_t>(CODE_ARENA_CAP);
     RelocRec* d_reloc_arena = P.reloc_arena.ensure<RelocRec>(RELOC_ARENA_CAP);
 
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (total_funcs > 0) {
-        k_arch_d_lower_x86<<<warp_blocks, 128>>>(
-            d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
-            d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
-            d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP);
+        lower_functions(d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
+                        d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
+                        d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP, warp_blocks);
         if (enable_icf) {
             const TuEnv* d_pch_envs_ptr = use_pch ? (const TuEnv*)pch->d_pch_envs : nullptr;
             uint32_t icf_blocks = (total_funcs + 255u) / 256u;

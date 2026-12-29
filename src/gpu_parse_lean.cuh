@@ -476,6 +476,7 @@ struct LeanCompiler {
         if (direct_sid == UINT32_MAX) {
             fn_slot = alloc_stack(8u, 8u);
             a.mov_mr64(RBP, fn_slot, RAX);
+            a.mark_arg_temp();
         }
 
         expect(TK_LPAREN);
@@ -494,6 +495,7 @@ struct LeanCompiler {
             }
             arg_slots[nargs] = alloc_stack(8u, 8u);
             a.mov_mr64(RBP, arg_slots[nargs], RAX);
+            a.mark_arg_temp();
             nargs++;
             if (!match_tk(TK_COMMA)) break;
         }
@@ -518,17 +520,20 @@ struct LeanCompiler {
             a.sub_ri64(RSP, stk_bytes);
             for (int i = 0; i < nstk; i++) {
                 a.mov_rm64(RAX, RBP, arg_slots[NREG + i]);
+                a.mark_arg_temp();
                 a.mov_mr64(RSP, HOME + i * 8, RAX);
             }
         }
         int ngp = (nargs < NREG) ? nargs : NREG;
-        for (int i = 0; i < ngp; i++) a.mov_rm64(GP_REGS[i], RBP, arg_slots[i]);
+        for (int i = 0; i < ngp; i++) { a.mov_rm64(GP_REGS[i], RBP, arg_slots[i]); a.mark_arg_temp(); }
+        const uint32_t arg_regs = WIN64_ABI ? CALL_ARGS | ((1u << ngp) - 1u) : 0u;
         if (ft.is_variadic && !WIN64_ABI) a.xor_rr32(RAX, RAX);
         if (direct_sid != UINT32_MAX) {
-            a.call_sym(direct_sid);
+            a.call_sym(direct_sid, arg_regs);
         } else {
             a.mov_rm64(R11, RBP, fn_slot);
-            a.call_r64(R11);
+            a.mark_arg_temp();
+            a.call_r64(R11, arg_regs);
         }
         if (stk_bytes > 0) a.add_ri64(RSP, stk_bytes);
         a.mov_rm64(RSP, RSP, 0);

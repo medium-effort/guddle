@@ -83,7 +83,6 @@ if (-not $Arch) {
 New-Item -ItemType Directory -Force $build | Out-Null
 Write-Host "gpu2exe build: $Arch, $nvcc"
 
-# Flags mirror the Makefile; -Xcompiler GCC flags become their MSVC equivalents.
 $common = @("-arch=$Arch", "-std=c++17",
             "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",
             "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
@@ -95,13 +94,14 @@ if ($Jobs -gt 1) { $gpu += "--split-compile=$Jobs" }
 $units = @(
     @{ name = "frontend"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "arch_d";   flags = $gpu + @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2,--device-function-maxrregcount=64") },
+    @{ name = "optimize"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") },
     @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") },
     @{ name = "host_link"; ext = ".cpp"; flags = @("-O2") },
     @{ name = "host_server"; ext = ".cpp"; flags = @("-O2") }
 )
 
-# Any header change rebuilds every unit (same granularity as the Makefile).
+# Any header change rebuilds every unit.
 $hdrTime = (Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", ".hpp" } |
             Measure-Object -Property LastWriteTime -Maximum).Maximum
 

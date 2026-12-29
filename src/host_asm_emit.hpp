@@ -91,8 +91,10 @@ struct MiniFuncDesc {
     uint8_t  linkage;
     uint8_t  is_weak;
     uint8_t  used_callee_mask;
-    uint8_t  pad;
+    uint8_t  used_xmm;
     int32_t  callee_save_base;
+
+    IrFuncMeta meta() const { return {op_off, op_len, used_callee_mask, used_xmm, callee_save_base}; }
 };
 
 struct MiniAliasDesc {
@@ -128,8 +130,7 @@ static inline void emit_ir_func_body(
     std::string& out,
     uint32_t sym_id,
     uint32_t compile_flags,
-    uint8_t used_callee_mask,
-    int32_t callee_save_base,
+    const IrFuncMeta& meta,
     const IrOp* ops,
     uint32_t n,
     SymResolverFn&& append_sym,
@@ -137,7 +138,6 @@ static inline void emit_ir_func_body(
     ClabelFn&& append_clabel,
     AsmTextFn&& append_asm_text)
 {
-    static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
     auto app_rr = [&](const char* op, const char* s, const char* d) {
         out.push_back('\t'); out.append(op); out.push_back(' '); out.append(s); out.append(", ", 2); out.append(d); out.push_back('\n');
     };
@@ -169,6 +169,16 @@ static inline void emit_ir_func_body(
             out.append(".Lir_", 5); app_u64(out, sym_id); out.push_back('_'); app_u64(out, i); out.append(":\n", 2);
         }
         int32_t d32 = (int32_t)(int64_t)o.imm;
+        // Operations made by the optimizer have no text form here: write their machine code.
+        if (o.op == IR_LEAVE || o.op == IR_PROLOGUE_SUB_RSP || o.op == IR_MOVUPS_XM || o.op == IR_MOVUPS_MX ||
+            o.op == IR_SHL_I32 || o.op == IR_SHR_I32 || o.op == IR_SAR_I32 || o.op == IR_JMP_TABLE || ((o.aux & MEM_INDEX) && ir_has_address(o.op))) {
+            uint8_t code[128];
+            X64Asm one{code, 0, sizeof(code), nullptr, 0, 0, false};
+            emit_one_ir_op(o, meta, one);
+            for (uint32_t k = 0; k < one.pos; k++) { out.append(k ? "," : "\t.byte "); app_hex2(out, code[k]); }
+            if (one.pos) out.push_back('\n');
+            continue;
+        }
         switch (o.op) {
             case IR_NOP: case IR_ASM_BARRIER: break;
             case IR_UD2: out.append("\tud2\n", 5); break;
@@ -181,32 +191,6 @@ static inline void emit_ir_func_body(
                         app_hex2(out, (uint8_t)(o.imm >> (k * 8)));
                     }
                     out.push_back('\n');
-                }
-                break;
-            case IR_LEAVE:
-                if (used_callee_mask) {
-                    int sl = 0;
-                    for (int r = 0; r < 5; r++) {
-                        if (used_callee_mask & (1u << r)) {
-                            app_rm("movq", callee_save_base - sl * 8, "%rbp", reg64(CALLEE_REGS[r]));
-                            sl++;
-                        }
-                    }
-                }
-                out.append("\tleave\n", 7);
-                break;
-            case IR_PROLOGUE_SUB_RSP:
-                if (o.imm != 0) {
-                    out.append("\tsubq $", 7); app_u64(out, (uint32_t)o.imm); out.append(", %rsp\n", 7);
-                }
-                if (used_callee_mask) {
-                    int sl = 0;
-                    for (int r = 0; r < 5; r++) {
-                        if (used_callee_mask & (1u << r)) {
-                            app_mr("movq", reg64(CALLEE_REGS[r]), callee_save_base - sl * 8, "%rbp");
-                            sl++;
-                        }
-                    }
                 }
                 break;
             case IR_PUSH: app_u1("pushq", reg64(o.r1)); break;
@@ -312,6 +296,10 @@ static inline void emit_ir_func_body(
             case IR_SETCC:
                 out.append("\tset", 4); out.append(cc_name(o.r1)); out.push_back(' '); out.append(reg8(o.r2));
                 out.append("\n\tmovzbl ", 9); out.append(reg8(o.r2)); out.append(", ", 2); out.append(reg32(o.r2)); out.push_back('\n');
+                break;
+            case IR_TABLE_ENTRY:
+                out.append("\t.long .Lir_"); app_u64(out, sym_id); out.push_back('_'); app_u64(out, (uint32_t)o.imm);
+                out.append(" - . + "); app_u64(out, 4u * o.aux); out.push_back('\n');
                 break;
             case IR_JMP: {
                 uint32_t tgt = (uint32_t)o.imm;
@@ -447,7 +435,7 @@ static inline std::string serialize_mini_tu_to_gas(const MiniGasWavePack& pack, 
         out.append(fnm, flen); out.append(":\n", 2);
 
         emit_ir_func_body(
-            out, fd.sym_id, sl.compile_flags, fd.used_callee_mask, fd.callee_save_base,
+            out, fd.sym_id, sl.compile_flags, fd.meta(),
             pack.ops.data() + fd.op_off, fd.op_len,
             app_packed_str, app_mini_reloc, app_packed_str, app_packed_asm);
 
@@ -730,7 +718,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
         out.append("\t.type "); out.append(fnm); out.append(", @function\n");
         out.append(fnm); out.append(":\n");
         emit_ir_func_body(
-            out, fj.sym_id, ti.compile_flags, fm.used_callee_mask, fm.callee_save_base,
+            out, fj.sym_id, ti.compile_flags, fm,
             ti.all_ops.data() + ti.func_op_offs[j], fm.ir_len,
             app_full_sym, app_full_rel, app_full_clbl, app_full_asm);
         out.append(".Lir_"); app_u64(out, fj.sym_id); out.append("_end:\n\t.size ");
@@ -913,7 +901,6 @@ static inline bool assemble_mini_funcs_inproc(
     std::vector<uint8_t>& out_obj)
 {
     using namespace host_mini_asm;
-    static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
     const char* sp = pack.strs.data();
     const size_t ssz = pack.strs.size();
     const char* ap = pack.asms.data();
@@ -968,55 +955,17 @@ static inline bool assemble_mini_funcs_inproc(
                     break;
                 case IR_UD2: enc.ud2(); break;
                 case IR_RET: enc.ret(); break;
-                case IR_LEAVE:
-                    if (fd.used_callee_mask) {
-                        int slot = 0;
-                        for (int r = 0; r < 5; r++) {
-                            if (fd.used_callee_mask & (1u << r)) {
-                                enc.mov_rm64(CALLEE_REGS[r], RBP, fd.callee_save_base - slot * 8);
-                                slot++;
-                            }
-                        }
-                    }
-                    enc.leave();
-                    break;
-                case IR_PROLOGUE_SUB_RSP:
-                    if (o.imm != 0) {
-                        enc.rex(true, 0, 0, RSP); enc.emit8(0x81); enc.modrm(3, 5, RSP); enc.emit32((uint32_t)o.imm);
-                    }
-                    if (fd.used_callee_mask) {
-                        int slot = 0;
-                        for (int r = 0; r < 5; r++) {
-                            if (fd.used_callee_mask & (1u << r)) {
-                                enc.mov_mr64(RBP, fd.callee_save_base - slot * 8, CALLEE_REGS[r]);
-                                slot++;
-                            }
-                        }
-                    }
-                    break;
                 case IR_PUSH: enc.push(o.r1); break;
                 case IR_POP:  enc.pop(o.r1); break;
                 case IR_MOV_RR64: enc.mov_rr64(o.r1, o.r2); break;
                 case IR_MOV_RR32: enc.mov_rr32(o.r1, o.r2); break;
                 case IR_MOV_RI64: enc.mov_ri64(o.r1, o.imm); break;
                 case IR_MOV_RI32: enc.mov_ri32(o.r1, (uint32_t)o.imm); break;
-                case IR_MOV_RM64:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.mov_rm64(o.r1, o.r2, d32); break; }
-                case IR_MOV_RM32:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.mov_rm32(o.r1, o.r2, d32); break; }
-                case IR_MOVSXD_RM:  { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.movsxd_rm(o.r1, o.r2, d32); break; }
-                case IR_MOVSX_RM8:  { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.movsx_rm8(o.r1, o.r2, d32); break; }
-                case IR_MOVZX_RM8:  { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.movzx_rm8(o.r1, o.r2, d32); break; }
-                case IR_MOVSX_RM16: { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.movsx_rm16(o.r1, o.r2, d32); break; }
-                case IR_MOVZX_RM16: { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.movzx_rm16(o.r1, o.r2, d32); break; }
-                case IR_MOV_MR64:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.mov_mr64(o.r1, d32, o.r2); break; }
-                case IR_MOV_MR32:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.mov_mr32(o.r1, d32, o.r2); break; }
-                case IR_MOV_MR16:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.mov_mr16(o.r1, d32, o.r2); break; }
-                case IR_MOV_MR8:    { uint8_t sg = (o.flags >> 4) & 3u; if (sg) enc.set_next_seg(sg); enc.mov_mr8(o.r1, d32, o.r2); break; }
                 case IR_MOVSX_RR8:  enc.movsx_rr8(o.r1, o.r2); break;
                 case IR_MOVZX_RR8:  enc.movzx_rr8(o.r1, o.r2); break;
                 case IR_MOVSX_RR16: enc.movsx_rr16(o.r1, o.r2); break;
                 case IR_MOVZX_RR16: enc.movzx_rr16(o.r1, o.r2); break;
                 case IR_MOVSXD_RR:  enc.movsxd_rr(o.r1, o.r2); break;
-                case IR_LEA:        enc.lea(o.r1, o.r2, d32); break;
                 case IR_LEA_RIP_RELOC: {
                     int64_t add = (int32_t)o.aux;
                     int32_t sid = -1;
@@ -1108,12 +1057,6 @@ static inline bool assemble_mini_funcs_inproc(
                 case IR_BSF64:    enc.bsf64(o.r1, o.r2); break;
                 case IR_POPCNT32: enc.popcnt32(o.r1, o.r2); break;
                 case IR_POPCNT64: enc.popcnt64(o.r1, o.r2); break;
-                case IR_MOVSD_RR: enc.sse_rr(0xF2, 0x10, o.r1, o.r2); break;
-                case IR_MOVSS_RR: enc.sse_rr(0xF3, 0x10, o.r1, o.r2); break;
-                case IR_MOVSD_XM: enc.sse_xm(0xF2, o.r1, o.r2, d32); break;
-                case IR_MOVSD_MX: enc.sse_mx(0xF2, o.r1, d32, o.r2); break;
-                case IR_MOVSS_XM: enc.sse_xm(0xF3, o.r1, o.r2, d32); break;
-                case IR_MOVSS_MX: enc.sse_mx(0xF3, o.r1, d32, o.r2); break;
                 case IR_MOVQ_XR:  enc.movq_xr(o.r1, o.r2); break;
                 case IR_MOVQ_RX:  enc.movq_rx(o.r1, o.r2); break;
                 case IR_MOVD_XR:  enc.movd_xr(o.r1, o.r2); break;
@@ -1131,8 +1074,6 @@ static inline bool assemble_mini_funcs_inproc(
                 case IR_PXOR_XX:  enc.sse_rr(0x66, 0xEF, o.r1, o.r2); break;
                 case IR_CVTSS2SD: enc.sse_rr(0xF3, 0x5A, o.r1, o.r2); break;
                 case IR_CVTSD2SS: enc.sse_rr(0xF2, 0x5A, o.r1, o.r2); break;
-                case IR_CVTSI2SD64:  enc.cvtsi2sd64(o.r1, o.r2); break;
-                case IR_CVTSI2SS64:  enc.cvtsi2ss64(o.r1, o.r2); break;
                 case IR_CVTTSD2SI64: enc.cvttsd2si64(o.r1, o.r2); break;
                 case IR_CVTTSS2SI64: enc.cvttss2si64(o.r1, o.r2); break;
                 case IR_INLINE_ASM: {
@@ -1144,18 +1085,23 @@ static inline bool assemble_mini_funcs_inproc(
                     }
                     break;
                 }
-                default: break;
+                default: { // everything without a relocation: the same encoder as on the GPU
+                    uint8_t code[128];
+                    X64Asm one{code, 0, sizeof(code), nullptr, 0, 0, false};
+                    emit_one_ir_op(o, fd.meta(), one);
+                    for (uint32_t k = 0; k < one.pos; k++) enc.emit8(code[k]);
+                    break;
+                }
             }
         }
         uint32_t fn_end = enc.pos();
         // Pass 2: Patch all JMP / JCC displacements & inline-asm C-label fixups
         for (uint32_t i = 0; i < n; i++) {
-            uint8_t op = ops[i].op;
-            if (op == IR_JMP || op == IR_JCC) {
+            if (ir_has_target(ops[i].op)) {
                 uint32_t tgt_ir = (uint32_t)ops[i].imm;
                 uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : fn_end;
-                uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : 2u);
-                enc.patch_branch(disp_at, tgt_byte);
+                X64Asm code{sec.data.data(), 0, (uint32_t)sec.data.size(), nullptr, 0, 0, false};
+                patch_target(ops[i], code, ir_pos[i], tgt_byte);
             }
         }
         if (!fctx.resolve_all(elf)) return false;
@@ -1244,7 +1190,7 @@ static inline std::string serialize_mini_subset_to_gas(
         out.append(fnm, flen); out.append(":\n", 2);
 
         emit_ir_func_body(
-            out, fd.sym_id, sl.compile_flags, fd.used_callee_mask, fd.callee_save_base,
+            out, fd.sym_id, sl.compile_flags, fd.meta(),
             pack.ops.data() + fd.op_off, fd.op_len,
             app_packed_str, app_mini_reloc, app_packed_str, app_packed_asm);
 
