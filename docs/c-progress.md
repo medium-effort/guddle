@@ -5,8 +5,8 @@ As of 2026-12-29. This page is about C only; C++ has its own [roadmap](../README
 ## New in this version
 
 **gpu2exe can stay ready in the background.** Starting CUDA is most of the time of a small compile.
-`gpu2exe --server-start` keeps it started for the commands that follow. SQLite then takes 0.4 s instead of 0.85 s. It uses up to
-about 4.5 GB of graphics memory while it runs.
+`gpu2exe --server-start` keeps it started for the commands that follow. SQLite then takes 0.4 s instead of 0.85 s. It uses
+about 4.5 GB of graphics memory while it runs, and up to 7 GB after several large projects.
 
 **The preprocessor is faster and more correct.** The first pass over SQLite takes 58 ms instead of 160 ms. Corrected:
 

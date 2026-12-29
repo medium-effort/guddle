@@ -53,6 +53,20 @@ After `gpu2exe --server-start`:
 "One file changed" means that a line was added to the last source file before every run. This is not a comparison with
 other compilers: `cl` was not measured with a build tool that skips unchanged files.
 
+This is one. A line was added to **every** source file before every run, so neither compiler could skip anything:
+
+| Project | gpu2exe, background | cl /Od | Fastest to slowest run |
+|---|---:|---:|---|
+| Lua 5.4.7 | **0.39 s** | 0.62 s | 0.38-0.40 s, 0.60-0.63 s |
+| mbedTLS 2.28.9 | **0.67 s** | 1.34 s | 0.62-0.86 s, 1.31-1.79 s |
+| SQLite 3.47.2 | **0.47 s** | 0.86 s | 0.45-0.48 s, 0.83-0.92 s |
+
+- gpu2exe has an advantage here: CUDA is already started and unchanged headers are still in memory. `cl` starts from
+  nothing, as it always does. Without the background process, gpu2exe needs about as long as `cl /Od` for SQLite.
+- These are medians of 9 runs on an otherwise idle computer. Repeated with a browser open, SQLite took 0.49 to 0.53 s and
+  `cl` 0.99 to 1.00 s. One other repeat was much slower for an unknown reason: 0.95 s, and 1.01 s for `cl`.
+- The background process used about 4.7 GB of graphics memory for SQLite, and up to 7 GB after all projects.
+
 ## How fast the resulting programs run
 
 | Program | gpu2exe | cl /Od | cl /O2 | TinyCC |

@@ -55,7 +55,8 @@ def timed(cmd, cwd, env=None, **kw):
 
 
 def background(tmp, projects, command, runs):
-    """Compiles with the background process: everything as before, and after a change to the last source file."""
+    """Compiles with the background process: everything as before, after a change to the last source file, and after a
+    change to every source file. Then nothing can be skipped, so that is also compared with a full build by cl /Od."""
     subprocess.run([GPU2EXE, "--server-start"], stdout=subprocess.DEVNULL, check=True)
     try:
         print("| Project | Nothing changed | One file changed |\n|---|---:|---:|", flush=True)
@@ -78,6 +79,26 @@ def background(tmp, projects, command, runs):
                 row.append(times)
             print(f"| {name} | " + " | ".join(f"{statistics.median(t):.2f} s" for t in row) + " |", flush=True)
             print("  fastest to slowest: " + ", ".join(f"{min(t):.2f}-{max(t):.2f} s" for t in row), file=sys.stderr)
+
+        print("\n| Every file changed | gpu2exe | cl /Od |\n|---|---:|---:|", flush=True)
+        for k, (name, src, defs, incs, libs, _, _) in enumerate(projects):
+            folder = tmp / f"all{k}"
+            folder.mkdir()
+            texts = {folder / os.path.basename(f): pathlib.Path(f).read_bytes() for f in src}
+            times = {"gpu2exe": [], "cl /Od": []}
+            for i in range(runs + 1):
+                for c in times:
+                    for f, text in texts.items():
+                        f.write_bytes(text + b"\nstatic int bench_%d_%d;\n" % (i, len(c)))
+                    exe, cmd, env = command(c, name, [str(f) for f in texts], defs, [*incs, os.path.dirname(src[0])], libs)
+                    pathlib.Path(exe).unlink(missing_ok=True)
+                    sec, r = timed(cmd, tmp, env)
+                    if r.returncode != 0 or not os.path.exists(exe):
+                        sys.exit(f"{name}, {c} failed: {r.stdout}{r.stderr}")
+                    if i > 0:
+                        times[c].append(sec)
+            print(f"| {name} | " + " | ".join(f"{statistics.median(t):.2f} s" for t in times.values()) + " |", flush=True)
+            print("  fastest to slowest: " + ", ".join(f"{c} {min(t):.2f}-{max(t):.2f} s" for c, t in times.items()), file=sys.stderr)
     finally:
         subprocess.run([GPU2EXE, "--server-stop"], stdout=subprocess.DEVNULL)
 
