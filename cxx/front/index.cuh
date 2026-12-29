@@ -90,7 +90,7 @@ struct Index : Core {
             if (tk(q).kind != T_P) continue;
             const u64 c = tk(q).h;
             if (c == '<') { if (q == p || isid(q - 1)) d++; }
-            else if (c == '>') { if (!--d) return q + 1; }
+            else if (c == '>') { if (!--d) { const u8 k = tk(q + 1).kind; return k == T_NUM || k == T_STR || k == T_CHR ? 0 : q + 1; } } // `a < b, c > 0` compares
             else if (c == '(' || c == '[' || c == '{') q = tk(q).match;
             else if (c == ';' || c == ')' || c == '}') return 0;
         }
@@ -140,7 +140,7 @@ struct Index : Core {
     NI bool holds_values(u32 p) const {
         const u32 r = p + 1; const Tok& t = tk(r); if (t.kind == T_NUM || t.kind == T_STR || t.kind == T_CHR) return true;
         if (t.kind == T_P) return isp(r, '&') || isp(r, '-') || isp(r, '!') || isp(r, '~') || isp(r, '+') || isp(r, '*') || isp(r, '(');
-        if (!isid(r)) return false; const u64 h = t.h; if (h == h_true || h == h_false || h == h_nullptr || h == h_new || h == h_sizeof || h == h_static_cast || h == h_reinterpret_cast || h == h_const_cast) return true; if (is_builtin_type(r)) return false;
+        if (!isid(r) || isk(r, h_decltype)) return false; const u64 h = t.h; if (h == h_true || h == h_false || h == h_nullptr || h == h_new || h == h_sizeof || h == h_static_cast || h == h_reinterpret_cast || h == h_const_cast) return true; if (is_builtin_type(r)) return false;
         u32 q = r + 1; while (isp(q, COLONS) && isid(q + 1)) q += 2; if (isp(q, '(')) return !isp(q + 1, '*') && !isp(q + 1, '&') && !isp(q + 1, ANDAND) && holds_values(q);
         return isp(q, '.') || isp(q, ARROW) || isp(q, '+') || isp(q, '-') || isp(q, '/') || isp(q, '%') || isp(q, '[') || isp(q, '?') || isp(q, '|') || isp(q, P2('=', '='));
     }

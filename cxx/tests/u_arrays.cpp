@@ -1,0 +1,4 @@
+// new[] and delete[] for objects, with values and without; arrays as parameters.
+extern "C" int printf(const char*, ...); struct L { int v; static int n; L() : v(++n) { printf("+%d ", v); } ~L() { printf("~%d ", v); } }; int L::n = 0; struct D { double x = 1.5; };
+template <class T, unsigned long long N> T* fin(T (&a)[N]) { return a + N; } int tw(int x) { return 2 * x; }
+int main() { L* a = new L[3]; printf("| "); delete[] a; printf("\n"); int n = 4; D* d = new D[n]; printf("%.1f\n", d[3].x); delete[] d; int* i = new int[n]{1, 2}; printf("%d %d %d\n", i[0], i[1], i[3]); delete[] i; int* z = new int[5](); printf("%d\n", z[4]); delete[] z; int q[3]; printf("%d\n", (int)(fin(q) - q)); L* e = nullptr; delete[] e; const char** s = new const char*[2]{"x", "y"}; printf("%s\n", s[1]); return 0; }

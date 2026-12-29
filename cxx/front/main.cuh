@@ -101,8 +101,9 @@ struct InstJob { // one thread per function to write, and per constant or alias 
     Db* D; const u32* which;
     HD void operator()(u32 i) const {
         Sema x; x.start(D, i); Inst& n = D->inst[which[i]]; const Ent& e = x.en(n.ent & ~EMIT); const bool special = n.args >= Sema::SPECIAL;
-        if (n.ent & EMIT) x.run_var(n); else if (special || e.kind == E_FUNC) x.run_fn(n); else if (e.kind == E_TYPEDEF) x.typedef_type(n.ent, n.cls, n.args); else x.var_value(Name{ N_ENT, 0, n.ent, n.cls, n.args }, e.name);
-        n.on = x.on; if (x.waiting) return; if (x.full) { x.bad = 0; x.err(e.name, "nested too deeply"); } n.errtok = x.bad > 1 ? x.bad : e.name; n.msg = x.msg; a_store(&n.status, x.bad ? I_ERROR : I_DONE);
+        if (n.ent & EMIT) x.run_var(n); else if (special || e.kind == E_FUNC) x.run_fn(n); else if (e.kind == E_TYPEDEF) x.typedef_type(n.ent, n.cls, n.args); else if (e.kind == E_CLASS) { u32 b[8]; x.bases(n.cls, b); } else x.var_value(Name{ N_ENT, 0, n.ent, n.cls, n.args }, e.name);
+        n.on = x.on; if (x.waiting) return; if (x.full) { if (n.errtok < 20) { n.errtok++; n.on = 0; return; } x.bad = 0; x.err(e.name, "nested too deeply"); } // tries again: what it has worked out is remembered, so it does not go as deep the next time
+        n.errtok = x.bad > 1 ? x.bad : e.name; n.msg = x.msg; a_store(&n.status, x.full ? I_DEEP : x.bad ? I_ERROR : I_DONE);
     }
 };
 struct ErrJob { Db* D; const u32* which; Note* out; HD void operator()(u32 i) const { const Inst& n = D->inst[which[i]]; Note& o = out[i]; o.state = 3; o.tok = n.errtok; o.of = D->ent[n.ent & ~EMIT].name; for (int j = 0; j < 55 && n.msg && n.msg[j]; j++) o.msg[j] = n.msg[j]; } };
@@ -119,7 +120,7 @@ struct Equal { const u32* p; u32 v; HD bool operator()(u32 i) const { return p[i
 struct NotZero { const u32* p; HD bool operator()(u32 i) const { return p[i] != 0; } };
 
 struct Front {
-    u32 waves = 0, show = 12; // most messages to print
+    u32 waves = 0, show = 12, stack = 0; // show: most messages to print; stack: for tests, how much of the stack may be used
     Machine m; Db h{}; Db* d = nullptr; std::string text, file; u32 items = 0;
     bool open(const char* path) {
         FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", path); return false; }
@@ -132,7 +133,7 @@ struct Front {
         if (text.find("_Xbad_function_call(") != std::string::npos) stops += "[[noreturn]] void _Xbad_function_call() { ::__gpu2exe_stop(\"bad function call\"); }\n";
         if (!stops.empty()) text += "extern \"C\" int _write(int, const void*, unsigned int); extern \"C\" void abort(); inline void __gpu2exe_stop(const char* m) { unsigned int n = 0; while (m[n]) n++; _write(2, m, n); _write(2, \"\\n\", 1); ::abort(); }\nnamespace std { " + stops + "}\n";
         h.nsrc = (u32)text.size(); text.append(16, '\0'); h.cap_tok = h.nsrc / 2 + 64; const u32 u = h.nsrc / 16 + 4096;
-        h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u + 65536; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1 << 18; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1; h.stack = m.cpu ? 4 * STACK : STACK; h.cap_memo = s / 2 + 100000; // room for every thread to add one more after the table is half full
+        h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u + 65536; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1 << 18; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1; h.stack = stack ? stack : m.cpu ? 4 * STACK : STACK; h.cap_memo = s / 2 + 100000; // room for every thread to add one more after the table is half full
         char* src = m.alloc<char>(text.size()); m.put(src, text.data(), text.size()); h.src = src;
         h.tok = m.alloc<Tok>(h.cap_tok); h.ent = m.alloc<Ent>(h.cap_ent); h.tpar = m.alloc<TPar>(h.cap_tpar); h.par = m.alloc<Par>(h.cap_par); h.names = m.alloc<u32>(s);
         h.type = m.alloc<Type>(h.cap_type); h.memo = m.alloc<Memo>(h.cap_memo); h.memos = m.alloc<u32>(s); h.sel = m.alloc<u32>(h.cap_type); h.selargs = m.alloc<u32>(h.cap_type); h.types = m.alloc<u32>(s); h.list = m.alloc<u32>(h.cap_list); h.lists = m.alloc<u32>(s); h.inst = m.alloc<Inst>(h.cap_inst); h.cap_node = m.cpu ? 1u << 24 : 1u << 23; h.node = m.alloc<Node>(h.cap_node); h.insts = m.alloc<u32>(s);
@@ -225,7 +226,7 @@ struct Front {
         if (!mn) { fprintf(stderr, "%s: there is no main function\n", file.c_str()); return false; } const u32 ns = (u32)seed.size();
         { Inst* p = m.alloc<Inst>(ns); m.put(p, seed.data(), ns); Db* D = d; m.each(ns - 1, [=] HDL (u32 i) { Core x; x.D = D; const Inst& n = p[i + 1]; x.mkinst(n.ent, 0, 0); }); }
         u32 good, wrong, open_; if (!asserts(good, wrong, open_, true)) return false;
-        const u32 ni = count(C_INST); std::vector<Inst> in = m.read(h.inst, ni); u32* idx = m.alloc<u32>(h.cap_type + ni); u32* kinds = m.alloc<u32>(2 * ni + 16); u32* ats = m.alloc<u32>(2 * ni + 16); Out O{}; O.ref = m.alloc<u32>(h.cap_inst); O.used = m.alloc<u32>(h.cap_type); O.tag = m.alloc<u32>(h.cap_type); O.depth = m.alloc<u32>(h.cap_type);
+        const u32 ni = count(C_INST); std::vector<Inst> in = m.read(h.inst, ni); u32* idx = m.alloc<u32>(h.cap_type + ni); u32* kinds = m.alloc<u32>(2 * ni + 16); u32* ats = m.alloc<u32>(2 * ni + 16); Out O{}; O.ref = m.alloc<u32>(h.cap_inst); O.used = m.alloc<u32>(h.cap_type); O.info = m.alloc<u32>(h.cap_type); O.tag = m.alloc<u32>(h.cap_type); O.depth = m.alloc<u32>(h.cap_type);
         std::vector<u32> todo, used(ni, 0); for (u32 i = 1; i < ni; i++) if (!in[i].cls && !in[i].args) for (u32 k = 1; k < ns; k++) if (seed[k].ent == in[i].ent) { const bool var = in[i].ent & EMIT; if (in[i].status != I_DONE || k == mn || (var && in[i].params == 3 && (in[i].root || in[i].fini))) todo.push_back(i); break; }
         while (!todo.empty()) { // follow what is used, starting from these
             std::vector<u32> broken; for (u32 i : todo) { used[i] = 1; if (in[i].status != I_DONE) broken.push_back(i); } if (!broken.empty()) return report(broken, in);
@@ -237,7 +238,7 @@ struct Front {
         const u32 nt = count(C_TYPE); std::vector<u32> k, w; auto add = [&](u32 kind, const std::vector<u32>& v) { for (u32 x : v) { k.push_back(kind); w.push_back(x); } };
         { const u32 n = m.pick(nt, idx, NotZero{ O.tag }); add(P_TAG, m.read(idx, n)); } const u32 n = m.pick(nt, idx, Equal{ O.used, 2 }); u32* ch = m.alloc<u32>(1);
         for (u32 i = 0;; i++) { u32 z = 0; m.put(ch, &z, 1); m.each(n, DepthJob{ d, O, idx, ch }, h.rooms); m.get(&z, ch, 1); if (!z) break; if (i > 200) { fprintf(stderr, "%s: a class that contains itself\n", file.c_str()); return false; } }
-        { std::vector<u32> t = m.read(idx, n); const std::vector<u32> dep = m.read(O.depth, nt); std::stable_sort(t.begin(), t.end(), [&](u32 a, u32 b) { return dep[a] < dep[b]; }); add(P_TYPE, t); }
+        { std::vector<u32> t = m.read(idx, n); const std::vector<u32> dep = m.read(O.depth, nt); std::stable_sort(t.begin(), t.end(), [&](u32 a, u32 b) { return dep[a] < dep[b]; }); add(P_TYPE, t); } { const u32 z = m.pick(nt, idx, NotZero{ O.info }); add(P_INFO, m.read(idx, z)); }
         std::vector<u32> fn, vars; for (u32 i = 1; i < ni; i++) if (used[i]) { fn.push_back(i); if ((in[i].ent & EMIT) && in[i].args < Sema::SPECIAL) vars.push_back(i); } add(P_PROTO, fn); const u32 bodies = (u32)w.size(); add(P_BODY, fn); const u32 starts = (u32)w.size();
         std::stable_sort(vars.begin(), vars.end(), [&](u32 a, u32 b) { return e[in[a].ent & ~EMIT].name < e[in[b].ent & ~EMIT].name; }); add(P_START, vars); const u32 np = (u32)w.size();
         u32 *dk = m.alloc<u32>(np), *dw = m.alloc<u32>(np), *da = m.alloc<u32>(np + 1); Note* err = m.alloc<Note>(np); m.put(dk, k.data(), np); m.put(dw, w.data(), np); m.each(np, PrintJob{ d, O, dk, dw, da, err }, h.rooms); if (!ok("internal error") || !notes(err, np)) return false;

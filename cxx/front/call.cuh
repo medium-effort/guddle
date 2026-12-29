@@ -2,7 +2,7 @@
     static constexpr int MAXA = 12; // most arguments of a call
     using Args = Room<Val, MAXA>;
     struct Pick { i32 e; u32 cls, args, pt; int n, cost[MAXA + 1]; bool amb; };
-    struct Set { i32 head[8]; u32 cls[8]; int n; u32 one, inh; }; // inh: a bit for constructors that come from a base class
+    struct Set { i32 head[8]; u32 cls[8]; int n; u32 one, inh; bool whole; }; // inh: a bit for constructors that come from a base class
     // // functions of one name; each head starts a chain. one: a bit for each head that stands alone: a friend defined inside a class
     enum : int { NO = -1, PROMOTE = 16, CONVERT = 32, USER = 256, DOTDOT = 4096 };
 
@@ -17,7 +17,7 @@
     NI void push_params(i32 e, u32 list) { // the names of the parameters, for code that uses them
         const Ent& x = en(e); u32 k = 0; const int pk = packi;
         for (u32 i = 0; i < x.npar; i++) {
-            const Par& P = D->par[x.par0 + i]; const bool pack = par_pack(P); u32 nm = 0; for (u32 q = P.ts; q < P.te; q++) { const u32 z = isp(q, '<') && isid(q - 1) ? angles(q) : 0; if (z) { q = z - 1; nm = 0; continue; } if (isid(q)) nm = isp(q - 1, COLONS) ? 0 : q; if (isp(q, '(') && !(isp(q + 1, '*') || isp(q + 1, '&') || isp(q + 1, ANDAND))) q = tk(q).match; }
+            const Par& P = D->par[x.par0 + i]; const bool pack = par_pack(P); u32 nm = 0; for (u32 q = P.ts; q < P.te; q++) { const u32 z = isp(q, '<') && isid(q - 1) ? angles(q) : 0; if (z) { q = z - 1; nm = 0; continue; } if (isp(q, '(') && (isp(q + 1, '*') || isp(q + 1, '&') || isp(q + 1, ANDAND))) { u32 r = q + 2; while (isk(r, h_const) || isp(r, '*')) r++; nm = isid(r) ? r : 0; break; } if (isid(q)) nm = isp(q - 1, COLONS) ? 0 : q; if (isp(q, '(') && !(isp(q + 1, '*') || isp(q + 1, '&') || isp(q + 1, ANDAND))) q = tk(q).match; }
             if (nm && (is_builtin_type(nm) || (nm == P.ts && !pack))) nm = 0; if (nm && nm + 1 < P.te && !isp(nm + 1, '[') && !isp(nm + 1, ')') && !isp(nm + 1, ',')) nm = 0;
             if (!pack) { local(nm, k < ln(list) ? li(list, k) : 0, LF_PARAM); k++; continue; }
             const u32 rest = x.npar - i - 1, c = ln(list) - k > rest ? ln(list) - k - rest : 0; const u32 at = lnode(L_PACK, 0, nm, locals, c, 0); u32 last = 0;
@@ -37,7 +37,7 @@
             back(k); if (!t || bad) return 0; if (!stopped()) remember({ e | 0x40000000, cls, a, t, 0, 0, 0 });
         }
         if (!body || !has_auto(t)) return t; const u32 id = mkinst(e, cls, a); const Inst& i = D->inst[id]; const u32 st = a_load(&i.status); a_fence();
-        if (st == I_DONE) return i.ret; if (st == I_ERROR) return err(i.errtok, i.msg); waiting = true; on = id; return err(x.name, "waiting");
+        if (st == I_DONE) return i.ret; if (st == I_DEEP) { full = true; return err(x.name, "nested too deeply"); } if (st == I_ERROR) return err(i.errtok, i.msg); waiting = true; on = id; return err(x.name, "waiting");
     }
     NI bool nothrow(i32 e, u32 cls, u32 a) {
         const Ent& x = en(e); if ((x.flags & F_NOEXCEPT) || ((x.flags & F_DTOR) && !x.bits)) return true; if (!x.bits) return false;
@@ -49,6 +49,7 @@
     NI bool deduce(u32 P, const Val& v, u32* b, bool fwd) { // one parameter; fwd: T&& may become a reference to an lvalue
         if (!ty(P).dep) return true; const Type x = ty(P); u32 A = v.t; if (x.k == K_DEP) return true;
         if (v.cat == 4) return true; // a set of functions says nothing
+        if (v.cat == 5) { const u32 el = list_elem(P); return !el || !ty(el).dep || deduce_values(v, el, b); }
         if (x.k == K_LREF || x.k == K_RREF) { if (fwd && x.k == K_RREF && ty(x.a).k == K_TPARAM && !ty(x.a).list && v.cat == 1) { A = mkref(A, false, 0); return unify(x.a, A, b); } P = x.a; }
         else A = decay(A);
         if ((ty(P).k == K_ARR || ty(P).k == K_UARR) && (ty(A).k == K_ARR || ty(A).k == K_UARR)) A = mkcv(A, cvof(P));
@@ -98,7 +99,7 @@
             if (d >= 0) { // the same class or a base
                 const int c = (d ? CONVERT + d : 0) + (q != f ? 1 : 0); if (f & ~q) { return NO; }
                 if (T.k == K_LREF) { if (v.cat == 1) return c; return q == 1 ? c + 2 : NO; }
-                return v.cat != 1 || fn ? c : NO;
+                return v.cat != 1 ? c : fn ? c + 1 : NO;
             }
             if (T.k == K_LREF && q != 1) return user && is_class(v.t) ? conv_fn(v, to, nullptr) : NO;
             const int c = rank(v, b, user); return c < 0 ? NO : c + (T.k == K_LREF ? 2 : 0);
@@ -119,7 +120,7 @@
         if (B.k == K_MEMPTR) return a == K_NULLPTR || (v.known && !v.v && v.lit) ? CONVERT : NO; if (B.k == K_NULLPTR) return v.known && !v.v && v.lit ? CONVERT : NO; return NO;
     }
     NI int rank_list(const Val& v, u32 to) { // { ... } given to a parameter; v.e is its token
-        const u32 p = (u32)v.e, e = tk(p).match; u32 t = nocv(noref(to)); if (isref(to) && ty(to).k == K_LREF && cvof(ty(to).a) != 1) return NO; Args a(*this); int n = 0; const bool em = emit; emit = false; const u32 sb = bad; const char* sm = msg; bad = 0; const int pk = packi; packi = v.pk; list(p + 1, e, v.s, a, n); packi = pk; emit = em; const bool ok = !bad; bad = sb; msg = sm; if (!ok) return NO;
+        if (const u32 el = list_elem(to)) return isref(to) && ty(to).k == K_LREF && cvof(ty(to).a) != 1 ? NO : rank_values(v, el); const u32 p = (u32)v.e, e = tk(p).match; u32 t = nocv(noref(to)); if (is_class(t) && takes_ctors(t)) { Pick k; if (list_ctor(t, v, k)) return USER + (ty(to).k == K_LREF ? 2 : 0); if (stopped()) return NO; } if (isref(to) && ty(to).k == K_LREF && cvof(ty(to).a) != 1) return NO; Args a(*this); int n = 0; const bool em = emit; emit = false; const u32 sb = bad; const char* sm = msg; bad = 0; const int pk = packi; packi = v.pk; list(p + 1, e, v.s, a, n); packi = pk; emit = em; const bool ok = !bad; bad = sb; msg = sm; if (!ok) return NO;
         const int l = ty(to).k == K_LREF ? 2 : 0; // T&& fits a new object better than const T&
         if (ty(t).k != K_CLASS) { if (n > 1) return NO; const int c = n ? rank(a[0], t) : 0; return c < 0 ? NO : c + l; } if (n == 1 && nocv(a[0].t) == t) return l; Pick k; if (ctor(t, a, n, k, true, false)) return USER + l; return aggregate(t) ? USER + l : NO;
     }
@@ -164,7 +165,7 @@
     }
     NI bool choose_fn(const Set& s, u32 given, const Val* a, int n, const Val* obj, Pick& best, bool noexpl = false, bool user = true) {
         bool any = false; for (int h = 0; h < s.n; h++) for (i32 i = s.head[h]; i >= 0; i = en(i).next) {
-            if (i != s.head[h] && (s.one >> h & 1)) break; if (s.inh >> h & 1) { const int w = kind_of(i, s.cls[h]); if (w >= 0) continue; } if (en(i).kind != E_FUNC || (en(i).flags & F_FULLSPEC) || ((en(i).flags & F_FRIEND) && en(i).parent >= 0 && !(s.one >> h & 1)) || (noexpl && explicit_(i, s.cls[h]))) continue; Pick k; if (!cand(i, s.cls[h], given, a, n, obj, k, user)) { if (stopped()) return false; continue; }
+            if (i != s.head[h] && (s.one >> h & 1)) break; if (s.whole && !takes_list(i)) continue; if (s.inh >> h & 1) { const int w = kind_of(i, s.cls[h]); if (w >= 0) continue; } if (en(i).kind != E_FUNC || (en(i).flags & F_FULLSPEC) || ((en(i).flags & F_FRIEND) && en(i).parent >= 0 && !(s.one >> h & 1)) || (noexpl && explicit_(i, s.cls[h]))) continue; Pick k; if (!cand(i, s.cls[h], given, a, n, obj, k, user)) { if (stopped()) return false; continue; }
             if (!any) { best = k; any = true; continue; } const int c = better(k, best); if (c == 1) best = k; else if (c == 0) best.amb = true; else if (c == 2 && en(k.e).body && !en(best.e).body) { const bool am = best.amb; best = k; best.amb = am; }
         }
         return any;

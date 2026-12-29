@@ -51,7 +51,7 @@ def ours(src, front, flags, env):
     code, info = run([front, *flags, src, c])
     if code or not c.exists():
         return None, info.strip()
-    code, log = run([BUILD / "gpu2exe.exe", c, "-o", exe])
+    code, log = run([BUILD / "gpu2exe.exe", c, "-o", exe, *(["-llibcpmt"] if front.stem.startswith("front") else [])])
     if not exe.exists():
         return None, "gpu2exe: " + log.strip()
     return "%d\n%s" % run([exe]), info.strip()

@@ -4,8 +4,9 @@
 #pragma once
 #include "sema.cuh"
 
-struct Out { char* text; u32 *ref, *used, *tag, *depth; }; // text: null while counting. ref: per instance; per type: used: must be defined, tag: is named, depth: comes after types of lower depth
-enum PieceKind : u32 { P_TAG, P_TYPE, P_PROTO, P_BODY, P_START };
+struct Out { char* text; u32 *ref, *used, *tag, *depth, *info; };
+// text: null while counting. ref: per instance; per type: used: must be defined, tag: is named, depth: comes after types of lower depth, info: typeid needs its name
+enum PieceKind : u32 { P_TAG, P_TYPE, P_INFO, P_PROTO, P_BODY, P_START };
 
 struct Print : Sema {
     Out O; u32 pos, cur; // cur: the instance that is being written
@@ -88,6 +89,7 @@ struct Print : Sema {
         if (low()) { err(1, "nested too deeply"); return; } if (!n) { c('0'); return; } const Node& x = nd(n); if (x.t && !O.text) need(x.t);
         switch (x.op) {
         case X_ICE: c('0'); return;
+        case X_TYPEID: mark(O.info, x.a); s("(("); type(x.t); s(")&r"); num_(x.a); c(')'); return;
         case X_INT: integer(x.t, value_of(x)); return;
         case X_TOK: { const Tok& t = tk(x.a); for (u32 i = 0; i < t.len; i++) if (D->src[t.off + i] != '\'') c(D->src[t.off + i]); return; }
         case X_STR: string(x.a, x.b); return;
@@ -148,14 +150,41 @@ struct Print : Sema {
     HD bool is_vtable(const Inst& I) const { return I.args >= SPECIAL && (I.args & 15) == SP_VTABLE; }
     HD u32 self_of(const Inst& I) const { if (I.args >= SPECIAL) return (I.args & 15) == SP_STATIC ? 0 : I.cls; return I.cls && !(en(I.ent).flags & (F_STATIC | F_FRIEND)) ? I.cls : 0; }
     HD bool is_main(const Inst& I) const { return I.args < SPECIAL && !(I.ent & EMIT) && en(I.ent).h == h_main && en(I.ent).scope == GLOBAL; }
-    NI void extern_name(const Ent& x) { // what a function or variable that is defined elsewhere is called there
-        const u64 nw = h_oper(h_new), dl = h_oper(h_delete); s(" __asm__(\""); if (x.h == nw || x.h == h_oper(mix(h_new, '['))) s("malloc"); else if (x.h == dl || x.h == h_oper(mix(h_delete, '['))) s("free"); else { if (!(x.flags & F_EXTC) && x.kind == E_FUNC) err(x.name, "this function has no body"); src(tk(x.name).off, tk(x.name).len); } s("\")");
+#include "mangle.cuh"
+    NI void extern_name(const Ent& x, const Inst& I) { // what a function or variable that is defined elsewhere is called there
+        const u64 nw = h_oper(h_new), dl = h_oper(h_delete); s(" __asm__(\""); if (x.h == nw || x.h == h_oper(mix(h_new, '['))) s("malloc"); else if (x.h == dl || x.h == h_oper(mix(h_delete, '['))) s("free"); else if (x.flags & F_EXTC) src(tk(x.name).off, tk(x.name).len); else m_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0, x.name); s("\")");
+    }
+    // The name of a type as Microsoft's typeid(T).name() gives it.
+    NI void words(const Tok& t) { src(t.off, t.len); }
+    NI void path(i32 e, u32 own) { const Ent& x = en(e); if (own) { class_name(own, false); s("::"); } else if (x.ns >= 0 && x.parent < 0) { path_ns(x.ns); } else if (x.parent >= 0) { path(x.parent, 0); s("::"); } if (x.flags & F_LAMBDA) { s("<lambda_"); num_((u32)e); c('>'); } else words(tk(x.name)); }
+    NI void path_ns(i32 n) { const Ent& x = en(n); if (x.ns >= 0) path_ns(x.ns); words(tk(x.name)); s("::"); }
+    NI void class_name(u32 t, bool key) {
+        const Type x = ty(t); const Ent& e = en((i32)x.a); if (key) s(x.k == K_ENUM ? "enum " : (e.flags & F_UNION) ? "union " : (e.flags & F_LAMBDA) || isk(e.type, h_class) ? "class " : "struct "); path((i32)x.a, x.own); if (x.k != K_CLASS || !x.list || (e.flags & F_LAMBDA)) return; c('<'); bool any = false; type_list(x.list, any); if (D_last == '>') c(' '); c('>');
+    }
+    char D_last;
+    NI void type_list(u32 l, bool& any) { for (u32 i = 0; i < ln(l); i++) { const u32 t = li(l, i); if (ty(t).k == K_PACK) { type_list(ty(t).list, any); continue; } if (any) c(','); any = true; type_name(t); } }
+    NI void type_name(u32 t) {
+        if (low()) { err(1, "nested too deeply"); return; } const Type x = ty(t); D_last = 0;
+        switch (x.k) {
+        case K_VOID: s("void"); return; case K_BOOL: s("bool"); return; case K_CHAR: s("char"); return; case K_SCHAR: s("signed char"); return; case K_UCHAR: s("unsigned char"); return; case K_WCHAR: s("wchar_t"); return; case K_CHAR16: s("char16_t"); return; case K_CHAR32: s("char32_t"); return;
+        case K_SHORT: s("short"); return; case K_USHORT: s("unsigned short"); return; case K_INT: s("int"); return; case K_UINT: s("unsigned int"); return; case K_LONG: s("long"); return; case K_ULONG: s("unsigned long"); return; case K_LLONG: s("__int64"); return; case K_ULLONG: s("unsigned __int64"); return;
+        case K_FLOAT: s("float"); return; case K_DOUBLE: s("double"); return; case K_LDOUBLE: s("long double"); return; case K_NULLPTR: s("std::nullptr_t"); return;
+        case K_CV: type_name(x.a); if (x.n & 1) s(" const"); if (x.n & 2) s(" volatile"); return;
+        case K_PTR: case K_LREF: case K_RREF: if (x.k == K_PTR && ty(nocv(x.a)).k == K_FUNC) { const Type f = ty(nocv(x.a)); type_name(f.a); s(" (__cdecl*)("); bool any = false; if (ln(f.list)) type_list(f.list, any); else s("void"); c(')'); D_last = 0; return; } if (ty(nocv(x.a)).k == K_FUNC || is_arr(x.a)) break; type_name(x.a); s(x.k == K_PTR ? " * __ptr64" : x.k == K_LREF ? " & __ptr64" : " && __ptr64"); return;
+        case K_VALUE: if (x.val < 0) c('-'); num_(x.val < 0 ? 0 - (u64)x.val : (u64)x.val); return;
+        case K_CLASS: case K_ENUM: class_name(t, true); D_last = x.k == K_CLASS && x.list && !(en((i32)x.a).flags & F_LAMBDA) ? '>' : 0; return;
+        case K_FUNC: { type_name(x.a); s(" __cdecl("); bool any = false; if (ln(x.list)) type_list(x.list, any); else s("void"); c(')'); D_last = 0; return; }
+        default: break; }
+        err(1, "typeid of this type is not supported yet");
+    }
+    NI void info(u32 t) { // what std::type_info looks like: a table of virtual functions (never used), the name, and a text to compare
+        u32 a = pos; s("static char n"); num_(t); s("[] = \""); a = pos; type_name(t); const u32 n = pos - a; s("\"; static struct { void* v; char* n; char d["); num_(n + 2); s("]; } r"); num_(t); s(" = { 0, n"); num_(t); s(", \"."); type_name(t); s("\" };\n");
     }
     NI void proto(u32 i) {
         const Inst& I = D->inst[i]; cur = i; statics(I.vars); if (is_main(I) || helper(I)) return;
         if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k); s("];\n"); return; }
-        if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); s(I.params == 2 ? "extern " : "static "); type(I.sig); s(" "); id('g', i); if (I.params == 2) extern_name(x); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
-        const Ent& x = en(I.ent); const bool ext = !I.root; s(ext ? "extern " : "static "); rtype_(I.ret); c(' '); id('f', i); signature(I.ret, self_of(I), I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext) extern_name(x); s(";\n");
+        if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); s(I.params == 2 ? "extern " : "static "); type(I.sig); s(" "); id('g', i); if (I.params == 2) extern_name(x, I); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
+        const Ent& x = en(I.ent); const bool ext = !I.root; s(ext ? "extern " : "static "); rtype_(I.ret); c(' '); id('f', i); signature(I.ret, self_of(I), I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext) extern_name(x, I); s(";\n");
     }
     NI void body(u32 i) {
         const Inst& I = D->inst[i]; cur = i; static_ends(I.vars);
@@ -166,5 +195,5 @@ struct Print : Sema {
         locals_(I.vars); if (mn) s("start_();\n"); stmts(I.root); if (mn) s("return 0;\n"); s("}\n");
     }
     NI void start_line(u32 i) { const Inst& I = D->inst[i]; if (!is_var(I) || I.params != 3) return; if (I.root) { id('i', i); s("();\n"); } if (I.fini) { s("atexit("); id('d', i); s(");\n"); } } // global variables, in the order of the file
-    HD void piece(u32 kind, u32 n) { switch (kind) { case P_TAG: tagname(n); s(";\n"); break; case P_TYPE: define_type(n); break; case P_PROTO: proto(n); break; case P_BODY: body(n); break; case P_START: start_line(n); break; } }
+    HD void piece(u32 kind, u32 n) { switch (kind) { case P_TAG: tagname(n); s(";\n"); break; case P_TYPE: define_type(n); break; case P_INFO: info(n); break; case P_PROTO: proto(n); break; case P_BODY: body(n); break; case P_START: start_line(n); break; } }
 };

@@ -96,7 +96,7 @@ enum FuncFlags : u32 { FF_ELLIPSIS = 1, FF_NOEXCEPT = 2, FF_CONST = 4, FF_VOLATI
 struct Type { u32 k, a, n, own, list, dep; i64 val; };
 static constexpr i32 EMIT = 0x20000000; // added to the number of a variable: the variable itself, not only its value
 struct Inst { i32 ent; u32 cls, args, ret, status, errtok, on, root, vars, params, sig, fini; const char* msg; }; // one function or variable to write
-enum InstStatus : u32 { I_NEW, I_DONE, I_RETRY, I_ERROR };
+enum InstStatus : u32 { I_NEW, I_DONE, I_ERROR, I_DEEP /* no thread has enough room for it */ };
 
 struct Memo { i32 ent; u32 cls, args, t, cat, known; i64 v; }; // a constant or alias that has been worked out
 
@@ -105,7 +105,7 @@ struct Memo { i32 ent; u32 cls, args, t, cat, known; i64 v; }; // a constant or 
 enum Op : u32 {
     X_NONE, X_INT /* a, b: value */, X_TOK /* a: number */, X_STR /* a: first token, b: how many */, X_LOCAL /* a: L_VAR */, X_GLOBAL /* a: instance */, X_FN /* a: instance */,
     X_SELF, X_UN /* a, c: operator */, X_POST, X_BIN /* a, b, c: operator */, X_ASSIGN, X_COND /* a, b, c */, X_COMMA /* a, b */, X_CALL /* a: function, b: arguments */,
-    X_FIELD /* a: object, b: member */, X_BASE /* a: object, b: number of the base, c: 1 if it takes no room */, X_DEREF, X_ADDR, X_CAST, X_ZERO /* a: object */, X_ICE /* 1 in constants, 0 when the program runs */, X_HOLE /* a: the object, filled in later */,
+    X_FIELD /* a: object, b: member */, X_BASE /* a: object, b: number of the base, c: 1 if it takes no room */, X_DEREF, X_ADDR, X_CAST, X_ZERO /* a: object */, X_TYPEID /* a: type */, X_ICE /* 1 in constants, 0 when the program runs */, X_HOLE /* a: the object, filled in later */,
     X_INIT /* a class value that has no place yet. a: expression that builds it, b: its X_HOLE */, X_VPTR /* a: object */, X_SLOT /* a: object, b: number, c: parameter types; t: result */, X_VTABLE /* a: instance */, X_COPYSTR /* a: array, b: string */,
     S_EXPR, S_IF, S_WHILE, S_DO, S_FOR, S_RET, S_BREAK, S_CONT, S_BLOCK, S_SWITCH, S_CASE, S_DEFAULT, S_LABEL, S_GOTO, S_ONCE /* a: L_VAR, b: statement run the first time */,
     L_VAR /* a: name, b: previous local, c: LocalFlags, d: number, e: next of all locals */, L_TYPE, L_NS /* using namespace. c: namespace */, L_USE /* using X::name. c: entity, d: class */, L_PACK /* c: how many, d: first element, linked by next */

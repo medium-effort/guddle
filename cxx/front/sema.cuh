@@ -18,7 +18,7 @@ struct Sema : Index {
     const char* msg; int packi; bool waiting, full, two; // two: a name was both a type and something else
     u32 on; struct Seen { u32 p, end; Scope s; int packi; u32 type; Name n; } seen[16]; // on: the instance it waits for
     // While a function is written: emit: build its tree; cst: a constant is needed; throws_: 1 while noexcept(...) looks for calls that may throw, 2 if it found one
-    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[16], ntemp, self, nn, nend, swtype, stop, in_enum, selfn; int branch; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`
+    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[16], ntemp, self, nn, nend, swtype, stop, in_enum, selfn; bool keep_list; int branch; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`
     struct Keep { u32 locals, self, stop, swtype; int packi, branch; bool emit, cst; u8 throws_; };
     NI Keep outside(bool c) { const Keep k{ locals, self, stop, swtype, packi, branch, emit, cst, throws_ }; locals = self = stop = 0; packi = -1; branch = 0; emit = false; cst = c; throws_ = 0; return k; } // goes on reading somewhere else, where the names of this function mean nothing
     NI void back(const Keep& k) { locals = k.locals; self = k.self; stop = k.stop; swtype = k.swtype; packi = k.packi; branch = k.branch; emit = k.emit; cst = k.cst; throws_ = k.throws_; }
@@ -32,7 +32,7 @@ struct Sema : Index {
         HD operator T*() const { return p; }
     };
     using List32 = Room<u32, MAXT>;
-    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = 0; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; for (Seen& c : seen) c.p = 0; }
+    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = 0; keep_list = false; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; for (Seen& c : seen) c.p = 0; }
     // GPU threads have a small stack. A thread that has used half of it does not go deeper: it asks for the constant or
     // alias it needs, stops, and is run again after another thread has worked that out. See Front::asserts.
     NI u32 used() const { volatile char c = 0; const char* a = (const char*)this; const char* b = (const char*)&c; (void)c; return (u32)(a > b ? a - b : b - a); }
@@ -41,7 +41,7 @@ struct Sema : Index {
     NI bool later(i32 e, u32 cls, u32 args, u32 at) { // true: stop, the answer comes later or not at all
         if (stopped()) { err(at, "stopped"); return true; } if (used() < D->stack / 8 * 3) return false;
         const u32 id = mkinst(e, cls, args); const Inst& i = D->inst[id]; const u32 st = a_load(&i.status); a_fence();
-        if (st == I_ERROR) err(i.errtok, i.msg); else if (st == I_DONE) err(at, "too many different templates"); else { waiting = true; on = id; err(at, "waiting"); }
+        if (st == I_DEEP) { full = true; err(at, "nested too deeply"); } else if (st == I_ERROR) err(i.errtok, i.msg); else if (st == I_DONE) err(at, "too many different templates"); else { waiting = true; on = id; err(at, "waiting"); }
         return true;
     }
     HD u32 err(u32 p, const char* m) { if (!bad) { bad = p ? p : 1; msg = m; } return 0; }
@@ -134,7 +134,9 @@ struct Sema : Index {
         return { N_NONE, 0, -1, 0, 0 };
     }
     NI u32 bases(u32 t, u32* b) {
-        const i32 d = (i32)D->sel[t] - 1; u32 p = en(d).init, n = 0; if (!p) return 0; Scope s{ en(d).ntp ? d : -1, D->selargs[t], ty(t).own, en(d).ns }; // not inside the class itself
+        const i32 d = (i32)D->sel[t] - 1; u32 p = en(d).init, n = 0; if (!p) return 0;
+        if (const Memo* m = recall(d | 0x10000000, t, 0)) { n = ln(m->t); for (u32 i = 0; i < n; i++) b[i] = li(m->t, i); return n; }
+        if (later(d, t, 0, en(d).name)) return 0; if (low()) { err(en(d).name, "nested too deeply"); return 0; } Scope s{ en(d).ntp ? d : -1, D->selargs[t], ty(t).own, en(d).ns }; // not inside the class itself
         const u32 e = en(d).body; const Keep k = outside(true);
         while (p < e && n < 8 && !bad) {
             while (isk(p, h_public) || isk(p, h_private) || isk(p, h_protected) || isk(p, h_virtual)) { if (isk(p, h_virtual)) err(p, "virtual base classes are not supported yet"); p++; }
@@ -143,7 +145,7 @@ struct Sema : Index {
             else { b[n] = nocv(ptype(p, s)); if (b[n]) n++; }
             if (isp(p, ',')) p++; else break;
         }
-        back(k); return n;
+        back(k); if (!bad && !stopped()) remember({ d | 0x10000000, t, 0, mklist(b, n), 0, 0, 0 }); return n;
     }
     // ------------------------------------------------------------ template parameters and arguments
     HD const TPar& tp(i32 e, u32 i) const { return D->tpar[en(e).tp0 + i]; }
@@ -178,7 +180,8 @@ struct Sema : Index {
         }
         packi = pk; return r;
     }
-    HD u32 arg_end(u32 q, u32 end) const { for (; q < end && !isp(q, ',');) { const u32 a = isp(q, '<') && isid(q - 1) ? angles(q) : 0; q = a ? a : skip(q); } return q; }
+    HD u32 arg_end(u32 q, u32 end) const { for (; q < end && !isp(q, ',');) { const u32 a = isp(q, '<') && isid(q - 1) && !(locals && a_variable(q - 1)) ? angles(q) : 0; q = a ? a : skip(q); } return q; }
+    HD bool a_variable(u32 q) const { const u32 l = find_local(tk(q).h); return l && (nd(l).op == L_VAR || nd(l).op == L_PACK) && !isp(q - 1, '.') && !isp(q - 1, ARROW) && !isp(q - 1, COLONS); }
     NI u32 one_arg(u32 p, u32 e, const Scope& s) {
         const u32 sb = bad; const char* sm = msg; bad = 0; u32 q = p;
         if (isid(p) || isp(p, COLONS)) { // a template used as an argument
@@ -321,11 +324,12 @@ struct Sema : Index {
         for (;;) {
             Name n{ N_NONE, 0, -1, 0, 0 };
             if (isk(p, h_template)) p++;
-            if (first && isk(p, h_decltype)) { n = { N_TYPE, decl_type(p, s), -1, 0, 0 }; if (!n.t) return n; }
+            if (first && isk(p, H("__make_integer_seq")) && isp(p + 1, '<')) { p++; n = int_seq(p, s); if (bad) return { N_NONE, 0, -1, 0, 0 }; }
+            else if (first && isk(p, h_decltype)) { n = { N_TYPE, decl_type(p, s), -1, 0, 0 }; if (!n.t) return n; }
             else {
                 if (!isid(p)) { err(p, "name expected"); return n; }
                 u64 h = tk(p).h; const u32 a = isp(p + 1, '<') && h != h_operator ? angles(p + 1) : 0; const bool more = isp(p + 1, COLONS) || (a && isp(a, COLONS)); if (h == h_operator && !first) h = oper_name(p); else p++; // A::operator++
-                if (first && locals) if (const u32 l = find_local(h)) { if (nd(l).op == L_USE) { n = classify((i32)nd(l).c, nd(l).d); } else if (nd(l).op != L_TYPE) { err(p - 1, "this name is a variable"); return n; } else { n = { N_TYPE, nd(l).t, -1, 0, 0 }; return n; } }
+                if (first && locals) if (const u32 l = find_local(h)) { if (nd(l).op == L_USE) { n = classify((i32)nd(l).c, nd(l).d); } else if (nd(l).op != L_TYPE) { err(p - 1, "this name is a variable"); return n; } else n = { N_TYPE, nd(l).t, -1, 0, 0 }; }
                 if (n.kind) {} else
                 n = first ? lookup(h, s, type || more) : cur.kind == N_NS ? in_ns(ns_scope(cur.e), h, type || more) : cur.kind == N_TYPE ? member(cur.t, h, type || more) : cur.kind == N_DEP ? cur : n;
                 if (bad) return { N_NONE, 0, -1, 0, 0 };
@@ -451,4 +455,5 @@ struct Sema : Index {
 #include "expr.cuh"
 #include "stmt.cuh"
 #include "lambda.cuh"
+#include "lists.cuh"
 };

@@ -123,6 +123,13 @@
         }
         stop = ps; packi = pk;
     }
+    NI u32 construct(const Pick& k, u32 c, u32 to, const Val* a, int n, u32 at) { // builds an object of class c with constructor k
+        if (k.cls != c) { // a constructor of a base class: it builds that part, then the rest is built
+                u32 chain[10], idx[10], len = 0, x = c; for (; nocv(x) != k.cls && len < 10; len++) { u32 b[8]; const u32 nb = bases(x, b); u32 i = 0; while (i < nb && b[i] != k.cls && !derives(b[i], k.cls)) i++; if (i >= nb) return err(at, "this constructor is not reachable"); chain[len] = x; idx[len] = i; x = b[i]; to = node(X_BASE, x, to, i, is_empty(x)); }
+                const Val z = call_fn(k, nullptr, a, n, at, true, emit ? to : 0); u32 code = z.n; while (len-- && !bad) { to = emit ? nd(to).a : 0; code = comma(code, special(chain[len], SP_INHERIT + 16 * idx[len], to, 0)); } return code;
+            }
+        const Val z = call_fn(k, nullptr, a, n, at, true, emit ? to : 0); return z.n;
+    }
     // Code that builds an object of type t at `to`. how: 0 as in `T x;`, 1 `T x(...)`, 2 `T x{...}`, 3 `T x = ...`
     NI u32 build(u32 to, u32 t, const Val* a, int n, int how, u32 at) {
         if (bad) return 0; if (low()) return err(at, "nested too deeply"); const Type T = ty(nocv(t)); if (T.dep) return 0;
@@ -136,18 +143,14 @@
         if (n == 1 && a[0].cat == 5) return build_list(to, t, a[0], at); if (n == 1 && a[0].cat == 0 && nocv(a[0].t) == c) return place(a[0].n, to);
         const bool same = n == 1 && a[0].t && base_depth(a[0].t, c) >= 0; Pick k; bool ok = takes_ctors(c) && ctor(c, a, n, k, how == 2, how != 3); if (stopped()) return err(at, "stopped");
         if (same && !copies(c)) { const int q = a[0].cat == 1 ? (cvof(a[0].t) & 1 ? 0 : 1) : 0; if (!ok || k.cost[0] > q || (k.cost[0] == q && (en(k.e).flags & F_TEMPLATE))) { if (!can_copy(c, a[0].cat != 1)) return err(at, "this class cannot be copied"); const u32 from = emit ? to_base(as_lvalue(a[0]), a[0].t, c) : 0; if (trivial(c, 0)) return is_empty(c) ? 0 : assign(to, from); return special(c, a[0].cat != 1 && (!(cvof(a[0].t) & 1)) ? 2 : 1, to, from); } }
-        if (ok) { const Val o = made(c, 1, to); (void)o;
-            if (k.cls != c) { // a constructor of a base class: it builds that part, then the rest is built
-                u32 chain[10], idx[10], len = 0, x = c; for (; nocv(x) != k.cls && len < 10; len++) { u32 b[8]; const u32 nb = bases(x, b); u32 i = 0; while (i < nb && b[i] != k.cls && !derives(b[i], k.cls)) i++; if (i >= nb) return err(at, "this constructor is not reachable"); chain[len] = x; idx[len] = i; x = b[i]; to = node(X_BASE, x, to, i, is_empty(x)); }
-                const Val z = call_fn(k, nullptr, a, n, at, true, emit ? to : 0); u32 code = z.n; while (len-- && !bad) { to = emit ? nd(to).a : 0; code = comma(code, special(chain[len], SP_INHERIT + 16 * idx[len], to, 0)); } return code;
-            }
-            const Val z = call_fn(k, nullptr, a, n, at, true, emit ? to : 0); return z.n; }
+        if (ok) return construct(k, c, to, a, n, at);
         if (!n && !own_ctors(c)) { if (!constructible(c, nullptr, 0, at, emit && nd(to).op == X_BASE)) return err(at, "this class has no default constructor"); const u32 z = how ? node(X_ZERO, c, to) : 0; return trivial(c, F_CTOR) ? z : comma(z, special(c, 0, to, 0)); }
         return err(at, n || own_ctors(c) ? "no constructor fits" : "cannot be built");
     }
     HD bool is_arr(u32 t) const { const u32 k = ty(nocv(t)).k; return k == K_ARR || k == K_UARR; }
     HD u32 item_at(u32 to, u32 t, u32 i) { return emit ? node(X_DEREF, t, node(X_BIN, mk(K_PTR, t), to, num(K_INT, i), '+')) : 0; }
     NI u32 build_list(u32 to, u32 t, const Val& l, u32 at) { // from { ... }
+        if (is_class(t)) { if (const u32 el = list_elem(t)) return build_values(to, t, el, l, at); if (takes_ctors(t)) { Pick k; if (list_ctor(t, l, k)) return construct(k, nocv(t), to, &l, 1, at); if (stopped()) return err(at, "stopped"); } }
         const u32 p0 = (u32)l.e + 1, e = tk((u32)l.e).match; const Type T = ty(nocv(t)); const int pk0 = packi; packi = l.pk; u32 code = 0;
         if (T.k == K_CLASS && (own_ctors(t) || !aggregate(t))) { Args a(*this); int n = 0; list(p0, e, l.s, a, n); code = bad ? 0 : build(to, t, a, n, n ? 2 : 1, at); packi = pk0; return code; }
         if (T.k == K_CLASS) { u32 q = p0; if (q < e && arg_end(q, e) >= e - (isp(e - 1, ',') ? 1 : 0) && !isp(q, '{') && !isp(e - 1, DOTS)) { const bool em = emit; emit = false; const Val v = expr(q, *l.s, 1); emit = em; if (!bad && nocv(v.t) == nocv(t)) { q = p0; const Val w = expr(q, *l.s, 1); code = build(to, t, &w, 1, 1, at); packi = pk0; return code; } if (bad) return 0; } }
@@ -333,13 +336,13 @@
         const bool par = isp(p, '('); const u32 pe = par ? tk(p).match : 0; if (par) p++; u32 t = specs(p, s); while (t && (isp(p, '*') || isk(p, h_const))) { t = isp(p, '*') ? mkptr(t, p) : mkcv(t, 1); p++; } if (!t) return none(); if (par) p = pe + 1; if (ty(t).dep) { if (isp(p, '[') || isp(p, '(') || isp(p, '{')) p = skip(p); if (isp(p, '(')) p = skip(p); return unknown(); }
         const u32 pt = mk(K_PTR, t); Val count = val(K_ULLONG, 1); const bool arr = isp(p, '['); if (arr) { const u32 e = tk(p).match; u32 q = p + 1; const u32 ps = stop; stop = 0; count = cvt(expr(q, s, 0), K_ULLONG, at); stop = ps; p = e + 1; if (bad) return none(); }
         u32 al = 1; const u32 z = sizeof_type(t, at, al); if (bad) return none(); int how = 0; na = 0; Val l; if (isp(p, '(') && p != stop) { how = 1; list(p + 1, tk(p).match, &s, a, na); p = tk(p).match + 1; } else if (isp(p, '{')) { how = 2; l = listval(p, &s); a[0] = l; na = 1; } if (bad) return none();
-        const u32 w = emit ? hidden(pt) : 0; u32 code = 0; if (emit) { u32 size; if (arr) size = node(X_BIN, K_ULLONG, value(count), num(K_ULLONG, z), '*'); else size = num(K_ULLONG, z); code = assign(use(w), node(X_CAST, pt, given ? where : rt(0, mk(K_PTR, K_VOID), size))); }
-        if (arr) { if (!trivial(t, F_CTOR) || !trivial(t, F_DTOR)) { err(at, "new[] of a class with a constructor or destructor is not supported yet"); return none(); } if (how) { err(at, "new[] with values is not supported yet"); return none(); } }
-        else code = comma(code, build(node(X_DEREF, t, use(w)), t, a, na, how, at)); if (bad) return none(); return made(pt, 0, comma(code, use(w)));
+        if (arr) { const u32 w = emit ? hidden(pt) : 0; const u32 code = new_row(w, t, count, z, al, given, where, how, a, na, at); return bad ? none() : made(pt, 0, comma(code, use(w))); }
+        const u32 w = emit ? hidden(pt) : 0; u32 code = 0; if (emit) { const u32 size = num(K_ULLONG, z); code = assign(use(w), node(X_CAST, pt, given ? where : rt(0, mk(K_PTR, K_VOID), size))); }
+        code = comma(code, build(node(X_DEREF, t, use(w)), t, a, na, how, at)); if (bad) return none(); return made(pt, 0, comma(code, use(w)));
     }
     NI Val delete_(u32& p, const Scope& s) {
-        const u32 at = p; p++; const bool arr = isp(p, '['); if (arr) p += 2; const Val v = unary(p, s); if (bad) return none(); if (ty(v.t).dep) return unknown(); const u32 t = decay(v.t); if (ty(t).k != K_PTR) { err(at, "not a pointer"); return none(); } const u32 c = ty(t).a; if (arr && !trivial(c, F_DTOR)) { err(at, "delete[] of a class with a destructor is not supported yet"); return none(); } if (!emit) return val(K_VOID, 0, false);
-        const u32 w = hidden(t); const bool vd = !arr && poly(c) && dtor_slot(c) >= 0; const u32 d = destroy(node(X_DEREF, c, use(w)), c, true, 1); return made(K_VOID, 0, comma(assign(use(w), value(v)), node(X_COND, K_VOID, use(w), node(X_CAST, K_VOID, vd ? d : comma(d, rt(1, K_VOID, use(w)))), node(X_CAST, K_VOID, num(K_INT, 0)))));
+        const u32 at = p; p++; const bool arr = isp(p, '['); if (arr) p += 2; const Val v = unary(p, s); if (bad) return none(); if (ty(v.t).dep) return unknown(); const u32 t = decay(v.t); if (ty(t).k != K_PTR) { err(at, "not a pointer"); return none(); } const u32 c = ty(t).a; if (!emit) return val(K_VOID, 0, false);
+        const u32 w = hidden(t); if (arr && !trivial(c, F_DTOR)) { const u32 d = delete_row(w, c); return bad ? none() : made(K_VOID, 0, comma(assign(use(w), value(v)), node(X_COND, K_VOID, use(w), node(X_CAST, K_VOID, d), node(X_CAST, K_VOID, num(K_INT, 0))))); } const bool vd = !arr && poly(c) && dtor_slot(c) >= 0; const u32 d = destroy(node(X_DEREF, c, use(w)), c, true, 1); return made(K_VOID, 0, comma(assign(use(w), value(v)), node(X_COND, K_VOID, use(w), node(X_CAST, K_VOID, vd ? d : comma(d, rt(1, K_VOID, use(w)))), node(X_CAST, K_VOID, num(K_INT, 0)))));
     }
     NI Val type_call(u32 t, u32& p, const Scope& s, u32 at) { // T(...) or T{...}
         const bool br = isp(p, '{'); const u32 e = tk(p).match; Args a(*this); int n = 0; if (br) { a[0] = listval(p, &s); n = 1; } else { list(p + 1, e, &s, a, n); p = e + 1; } if (bad) return none(); if (ty(t).dep) return unknown(); for (int i = 0; i < n; i++) if (a[i].t && ty(a[i].t).dep) return unknown();
@@ -348,6 +351,7 @@
     }
     NI Val unary(u32& p, const Scope& s) {
         const u32 at = p; const Tok& T = tk(p); if (low()) { err(p, "nested too deeply"); return none(); }
+        if (isk(p, H("typeid"))) { const Val v = typeid_(p, s); return bad ? none() : postfix(p, s, v); }
         if (isp(p, '[')) { const Val v = lambda_(p, s); return bad ? none() : postfix(p, s, v); }
         if (T.kind == T_NUM) { p++; return postfix(p, s, number_(at)); } if (T.kind == T_CHR) { p++; Val v = letter(at); v.lit = true; return v; }
         if (T.kind == T_STR) { u32 n = 0; u32 len = 1; while (tk(p).kind == T_STR) { len += str_len(p); p++; n++; } const u32 t = mk(K_ARR, mkcv(T.h == h_L ? K_WCHAR : T.h == h_u ? K_CHAR16 : T.h == h_U ? K_CHAR32 : K_CHAR, 1), len); return postfix(p, s, made(t, 1, node(X_STR, t, at, n))); }
