@@ -84,6 +84,19 @@ How this was measured, and the speed of the resulting programs: [docs/benchmarks
 - Unwind data does not restore all registers, so do not rely on exceptions passing through its functions.
 - There is no resident mode: every run starts CUDA again.
 
+### Progress and next steps
+
+This work is on a development branch and **not in this version yet**:
+
+| Step | State |
+|---|---|
+| Stay ready in the background: SQLite in about 0.3 s instead of 0.8 s | done, will be merged |
+| Faster preprocessor, with several mistakes corrected that this version still has | done, will be merged |
+| An optimizer on the GPU, so that programs run about as fast as with `cl /Od` | **being worked on now**: first results are good, but one of the last 20 random test programs gave a wrong result |
+| New measurements for all of this | after the optimizer |
+
+Details, first measurements and the plan for the coming days: [docs/c-progress.md](docs/c-progress.md).
+
 ## C++ (preview)
 
 A `.cpp` file becomes C on the GPU, and gpu2exe turns that C into machine code, also on the GPU. The CPU reads the
