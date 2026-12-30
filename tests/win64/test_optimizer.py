@@ -292,6 +292,32 @@ def run(exe):
         return ["did not finish"]
 
 
+def same_every_time(tmp, files, times=6):
+    """Compiling again must give exactly the same files, and must not hang. With GPU2EXE_LONG=1, several warps work
+    together on every function, as they otherwise do only on long ones."""
+    bad = set()
+    for long in ("1000", "1"):
+        seen = {}
+        for k in range(times):
+            out = tmp / f"again{long}"
+            out.mkdir(exist_ok=True)
+            try:
+                r = subprocess.run([GPU2EXE, "-c", "--outdir", out.name, *files], cwd=tmp, capture_output=True, text=True, timeout=30,
+                                   env={**os.environ, "GPU2EXE_LONG": long})
+            except subprocess.TimeoutExpired:
+                sys.exit(f"gpu2exe hangs (GPU2EXE_LONG={long}, attempt {k + 1})")
+            if r.returncode:
+                sys.exit(f"gpu2exe failed (GPU2EXE_LONG={long}, attempt {k + 1}): " + (r.stdout + r.stderr)[-1500:])
+            for o in out.iterdir():
+                data = bytearray(o.read_bytes())
+                data[4:8] = bytes(4)  # time of the compilation
+                if seen.setdefault(o.name, data) != data:
+                    bad.add(f"{o.name} (GPU2EXE_LONG={long})")
+    if bad:
+        print("not the same every time:", ", ".join(sorted(bad)[:5]))
+    return len(bad)
+
+
 def main():
     first = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     number = int(sys.argv[2]) if len(sys.argv) > 2 else 12
@@ -313,6 +339,7 @@ def main():
             sys.exit("the test program is wrong: " + "\n".join(errors[:3]))
         if r.returncode:
             sys.exit("gpu2exe failed: " + (r.stdout + r.stderr)[-1500:])
+        unstable = same_every_time(tmp, [f"p{s}.c" for s in seeds])
         link = [cl.with_name("link.exe"), "/nologo", "/subsystem:console", "msvcrt.lib", "ucrt.lib", "vcruntime.lib", "legacy_stdio_definitions.lib", "kernel32.lib"]
         jobs = []
         for s in seeds:
@@ -329,8 +356,8 @@ def main():
                 wrong += 1
                 line = next((k for k, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
                 print(f"program {s}: different from result {line}: {want[line:line + 1]} but gpu2exe {got[line:line + 1]}")
-    print(f"{number} programs with {FUNCS} functions each: {wrong} different")
-    sys.exit(1 if wrong else 0)
+    print(f"{number} programs with {FUNCS} functions each: {wrong} different, {unstable} files not the same every time")
+    sys.exit(1 if wrong or unstable else 0)
 
 
 if __name__ == "__main__":

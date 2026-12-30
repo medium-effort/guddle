@@ -290,6 +290,7 @@ def main():
             (builds, d, "runtime functions", [str(TESTS / "runtime.c"), "-o", "runtime.exe"], "runtime.exe", [],
              "1 1 0 4 0 -1 1\n1 1\nabc 0 0 1.5 -2.0\nv() f(in) | x y\nv() f(out) l(3) l(5) l() |\n"
              "f(a) v() | -v\n?() ?() ?() |\n"),
+            (builds, d, "volatile", [str(TESTS / "volatile.c"), "-o", "volatile.exe"], "volatile.exe", [], "volatile memory is used as often as written\n"),
             (builds, d, "atomics", [str(TESTS / "atomics.c"), "-o", "atomics.exe"], "atomics.exe", [],
              "5 13\n13 12\n240 15\n1 9\n0 9\n15 15\n14 14\n0\n"),
             (builds, d, "#include with a macro", ["-DCONFIG=\"wild/config.h\"", "-Iwild", "macro.c"], "macro.exe", [], "7 8\n"),

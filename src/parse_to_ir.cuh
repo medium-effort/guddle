@@ -124,6 +124,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.sym_cache_mask   = 31u;
         fc.field_cache_ptr  = s_field_cache[w_in_blk];
         fc.field_cache_mask = 15u;
+        if (fj.func_flags & FJ_VOLATILE_PARTS) { fc.a.words = &fc.cur.ts; fc.a.word = &fc.cur.pos; }
         fc.func_sym_id  = fj.sym_id;
         fc.func_type_id = fj.type_id;
         fc.tu_id        = fj.tu_id;
@@ -189,6 +190,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.sym_cache_mask   = 31u;
         fc.field_cache_ptr  = s_field_cache[w_in_blk];
         fc.field_cache_mask = 15u;
+        if (fj.func_flags & FJ_VOLATILE_PARTS) { fc.a.words = &fc.cur.ts; fc.a.word = &fc.cur.pos; }
         fc.func_sym_id  = fj.sym_id;
         fc.func_type_id = fj.type_id;
         fc.tu_id        = fj.tu_id;

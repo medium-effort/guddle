@@ -389,6 +389,7 @@ enum TokFlags : uint16_t {
     TF_LDOUBLE  = 1 << 4,
     TF_WIDE     = 1 << 5,
     TF_HEX      = 1 << 6,
+    TF_VOLATILE = 1 << 7,  // in or right after a statement that may use volatile memory (volatile_names.cu)
 };
 
 // ============================================================
@@ -496,6 +497,9 @@ struct FuncJob {
     int32_t  error_code;
     uint32_t func_flags;    // bit 0: static inline candidate for dead-function elimination
 };
+// FuncJob::func_flags, set by find_volatile()
+constexpr uint32_t FJ_VOLATILE       = 4096u; // any memory this function uses may be volatile
+constexpr uint32_t FJ_VOLATILE_PARTS = 8192u; // only in the statements with TF_VOLATILE
 
 // ============================================================
 // Per-Stage Timing Profile

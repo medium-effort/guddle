@@ -1817,9 +1817,11 @@ __global__ void k_icf_claim(
     uint32_t slot = (uint32_t)((klo ^ (klo >> 32) ^ khi) & (ICF_HT_CAP - 1u));
     for (int pr = 0; pr < 32; pr++) {
         uint64_t prev = (uint64_t)atomicCAS((unsigned long long*)&d_ht[slot].key_lo, 0ULL, (unsigned long long)klo);
+        // The first of the identical functions is the one that is compiled, whichever thread comes first: the same
+        // program always gives the same files. Kept as ~jid, because the table starts with zeros.
+        if (prev == 0ULL || prev == klo) atomicMax(&d_ht[slot].canon_jid, ~jid);
         if (prev == 0ULL) {
             d_ht[slot].key_hi    = khi;
-            d_ht[slot].canon_jid = jid;
             // ONLY 1 winning thread per unique PCH body checks for TK_ASM/TK_STR/TK_STATIC!
             // (C `goto` is 100% intra-function and safe to deduplicate!)
             uint32_t bad_pch = 0u;
@@ -1861,8 +1863,8 @@ __global__ void k_icf_assign(
         if (hlo == 0ULL) return;
         if (hlo == klo && d_ht[slot].key_hi == khi) {
             if (d_ht[slot].pad != 0u) return; // PCH body has TK_ASM/TK_STR/TK_STATIC -> skip ICF!
-            uint32_t cid = d_ht[slot].canon_jid;
-            if (cid != jid && cid < total_funcs) {
+            uint32_t cid = ~d_ht[slot].canon_jid;
+            if (cid != jid && cid < total_funcs && d_job_keys[cid * 2u + 1u] == khi) {
                 d_icf_canon[jid] = cid;
                 d_jobs[jid].func_flags |= 512u; // FJ_ICF_DUP
                 d_job_par_id[jid] = 0xFFFFFFFDu;
@@ -4549,7 +4551,9 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cub::DeviceReduce::Sum(d_tmp, tb_r, d_keys_in, d_sum_toks, total_funcs));
         uint32_t sum_toks = 0;
         CUDA_CHECK(cudaMemcpy(&sum_toks, d_sum_toks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        exact_ir_need  = (uint64_t)sum_toks * 6ULL + (uint64_t)total_funcs * 1536ULL + 8ULL * 1024 * 1024;
+        // 6 per token for the parser, and 2 for the copies that inline_calls() makes: when the room runs out there,
+        // calls stay calls, and which ones depends on the timing.
+        exact_ir_need  = (uint64_t)sum_toks * 8ULL + (uint64_t)total_funcs * 1536ULL + 8ULL * 1024 * 1024;
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)total_funcs * 64ULL  + 4096ULL;
     }
     uint64_t max_ir_cap      = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (256ULL * 1024 * 1024) : (144ULL * 1024 * 1024);
@@ -4699,6 +4703,8 @@ void gpu_run_backend_arch_d(
     if (total_funcs > 0) {
         const TuEnv* d_pch_envs_ptr = use_pch ? (const TuEnv*)pch->d_pch_envs : nullptr;
         uint32_t icf_blocks = (total_funcs + 255u) / 256u;
+
+        find_volatile(ts, pch_ts, d_jobs, total_funcs, warp_blocks);
 
         // 0. Cross-TU GPU ICF (PCH O(1) + Non-PCH static inline 128-bit dedup) BEFORE Lean & match!
         if (enable_icf) {

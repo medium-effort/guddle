@@ -12,6 +12,7 @@ gpucc's documentation of the original design is in [upstream](upstream/README.md
 | `read_decls.cu`, `gpu_decl_pass.cuh` | types, declarations, values of global variables | 60 s |
 | `parse_to_ir_plain.cu`, `parse_to_ir_asm.cu`, `parse_to_ir.cuh`, `gpu_func_codegen.cuh` | functions to intermediate code; two versions, without and with inline assembly | 45 s |
 | `arch_d.cu`, `gpu_parse_lean.cuh` | runs all steps, leaves out unused and duplicate functions, a fast parser for simple functions | 55 s |
+| `volatile_names.cu` | finds the functions and statements that may use `volatile` memory | 20 s |
 | `inline_calls.cu` | places small functions at their calls | 20 s |
 | `optimize.cu` | optimizer, machine code | 50 s |
 | `main.cu`, `host_vfs.hpp` | command line, reading files | 20 s |
@@ -67,6 +68,9 @@ The parser writes simple code: every value goes through RAX and the stack. `opti
 | 8 | `promote_locals`: local variables get registers. Variables that are never needed at the same time can share one |
 | 16 | `simplify_calls`: the stack is aligned once per function |
 | 32 | `simplify_jumps`: jumps to jumps, and jumps to the next instruction |
+| 128 | `reuse_values`: what was already computed or read is used again |
+| 256 | global variables are read and written in one instruction |
+| 512 | division by a constant becomes a multiplication |
 
 Before that, `inline_calls.cu` copies small functions to the places that call them. `GPU2EXE_INLINE=0` turns this off.
 Its default is `1,200,40,3000`: one round, at most 200 operations for a function without calls and 40 for one with calls,
@@ -82,6 +86,10 @@ Rules that must hold, because every step relies on them:
 - The result may not depend on how many lanes work on a function: that is 32 or 256.
 - A register that holds a local variable has the variable's upper bits (zeros or sign) at the end of each
   statement, not in the middle of one.
+- A step first decides and then changes, with a `sync()` in between, when lanes read each other's operations. The same
+  program must give the same bytes every time.
+- Memory that may be `volatile` has the flag `SEG_VOLATILE`: every access stays, and in the same order. `reuse_values`
+  leaves out functions where `volatile_names.cu` cannot tell which statements use such memory.
 - Functions with inline assembly are left alone. Functions that call `setjmp` keep their variables in memory.
 
 ## Finding a mistake
@@ -92,7 +100,7 @@ python tests\win64\test_optimizer.py 1000 20      # 20 random programs, compared
 
 If a program differs:
 
-1. Set `GPU2EXE_PASSES` to a sum of the numbers above, to find the step. 0 turns the optimizer off, 127 is everything.
+1. Set `GPU2EXE_PASSES` to a sum of the numbers above, to find the step. 0 turns the optimizer off, 1023 is everything.
    Stop the background process first: it only reads the variable when it starts.
    `GPU2EXE_LONG` is the number of operations from which a function gets 256 threads: 0 means all, 99999999 none.
 2. Put `__asm__ __volatile__("");` at the start of functions. That keeps one function out of the optimizer, so it shows
@@ -100,6 +108,15 @@ If a program differs:
 3. Remove lines for as long as the result stays wrong, then look at the machine code with `dumpbin /disasm`.
 
 `GPUCC_TRACE=1` prints how long each stage takes.
+
+If gpu2exe hangs, or stops with "illegal instruction", and every small change of the code makes that disappear:
+
+1. Run `python tests\win64\check_kernels.py`. When a function is so large that ptxas (CUDA 12.8) runs out of the registers
+   B0-B15, with which the threads of a warp wait for each other, it borrows one that other threads are using. Then threads
+   pass a barrier without the rest of their warp. The remedy is to split the function with `__noinline__`. This is why
+   `forward()` consists of several functions. Adding `__syncwarp()` does not help: ptxas leaves it out.
+2. Set `CUDA_ENABLE_COREDUMP_ON_EXCEPTION=1`, `CUDA_ENABLE_LIGHTWEIGHT_COREDUMP=1` and `CUDA_COREDUMP_FILE` to get a file that
+   shows where every warp was. `cuobjdump -sass` shows the code at these addresses.
 
 ## Tests
 
@@ -109,10 +126,12 @@ python tests\win64\test_cli.py                                     # command lin
 python tests\win64\test_server.py                                  # background process
 python tests\win64\test_conditions.py                              # random #if conditions
 python tests\win64\test_limits.py                                  # very large input
-python tests\win64\test_optimizer.py                               # random programs
+python tests\win64\test_optimizer.py                               # random programs, and the same output every time
+python tests\win64\test_division.py                                # division by constants
+python tests\win64\check_kernels.py                                # a mistake of ptxas, see above
 ```
 
 After a change to the generated code, also build Lua, SQLite, mbedTLS and TinyCC and run their tests. They find
-mistakes that small tests do not. Object files can differ between two runs, so compare what programs do, not their bytes.
+mistakes that small tests do not. Apart from the time in their header, object files are the same every time.
 
 Measure speed with `scripts/bench_windows.py`, on a computer that does nothing else.

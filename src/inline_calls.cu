@@ -127,7 +127,7 @@ __device__ uint32_t call_start(const IrOp* ops, uint32_t n, uint32_t i) {
     return j - 4u;
 }
 
-__global__ void k_place_small(const FuncJob* __restrict__ jobs, const TuEnv* __restrict__ envs, uint32_t num_funcs,
+__global__ void k_place_small(FuncJob* __restrict__ jobs, const TuEnv* __restrict__ envs, uint32_t num_funcs,
                               const uint8_t* __restrict__ shared_code, IrOp* __restrict__ ir, uint32_t* __restrict__ ir_used, uint32_t ir_cap,
                               IrFuncMeta* __restrict__ meta, const Candidate* __restrict__ found, const uint64_t* __restrict__ keys,
                               const uint32_t* __restrict__ values, uint32_t cap, InlineLimits limit, uint32_t* __restrict__ placed) {
@@ -217,6 +217,7 @@ __global__ void k_place_small(const FuncJob* __restrict__ jobs, const TuEnv* __r
             const Candidate c = found[t.func];
             const IrOp* from = ir + c.off;
             const uint32_t to = t.pos + t.shift;
+            if (lane == 0u && (jobs[t.func].func_flags & FJ_VOLATILE)) atomicOr(&jobs[j].func_flags, FJ_VOLATILE);
             for (uint32_t k = HEAD + lane; k < c.len - TAIL; k += 32u) {
                 IrOp o = from[k];
                 if (ir_has_target(o.op)) o.imm = to + (uint32_t)o.imm - HEAD;
@@ -246,7 +247,7 @@ __global__ void k_place_small(const FuncJob* __restrict__ jobs, const TuEnv* __r
 
 } // namespace
 
-void inline_calls(const FuncJob* jobs, const TuEnv* envs, uint32_t num_funcs, const uint8_t* shared_code, IrOp* ir,
+void inline_calls(FuncJob* jobs, const TuEnv* envs, uint32_t num_funcs, const uint8_t* shared_code, IrOp* ir,
                   uint32_t* ir_used, uint32_t ir_cap, IrFuncMeta* meta, uint32_t blocks) {
     static uint32_t* placed = nullptr;
     static uint8_t* memory = nullptr;

@@ -45,6 +45,7 @@ enum IrOpcode : uint8_t {
     IR_ADD_RI32, IR_OR_RI32,  IR_AND_RI32, IR_SUB_RI32, IR_XOR_RI32, IR_CMP_RI32,
     IR_IMUL_RR64, IR_IMUL_RR32, IR_IMUL_RRI64,
     IR_CQO, IR_CDQ, IR_IDIV64, IR_DIV64, IR_MUL64, IR_IDIV32, IR_DIV32,
+    IR_DIV_CONST,    // division by a constant, see emit_div_const()
     IR_NEG64, IR_NOT64, IR_NEG32, IR_NOT32,
     IR_SHL_CL64, IR_SHR_CL64, IR_SAR_CL64,
     IR_SHL_CL32, IR_SHR_CL32, IR_SAR_CL32,
@@ -104,13 +105,18 @@ struct X64IrRec {
     uint32_t num_relocs; // unused in IR stage (relocs emitted in Kernel D3!)
     bool     overflow;
     uint8_t  next_seg;   // 0=none, 1=%gs:, 2=%fs: (applied to next emitted IrOp!)
+    // Where the parser is. Only set for functions with FJ_VOLATILE_PARTS, see volatile_flag().
+    const TokenStreamSoA* const* words;
+    const uint32_t* word;
 
     __device__ __forceinline__ void set_next_seg(uint8_t seg) { next_seg = seg; }
 
+    __device__ __noinline__ uint8_t volatile_flag(uint8_t op, uint8_t r1, uint8_t r2) const;
     __device__ __forceinline__ uint32_t emit_ir(uint8_t op, uint8_t r1 = 0, uint8_t r2 = 0, uint64_t imm = 0, uint32_t aux = 0) {
         uint32_t idx = pos;
         uint8_t fl = (uint8_t)((next_seg & 3u) << 4);
         next_seg = 0;
+        if (words && !fl) fl = volatile_flag(op, r1, r2);
         if (pos < cap) {
             uint64_t lo = (uint64_t)op | ((uint64_t)r1 << 8) | ((uint64_t)r2 << 16) |
                           ((uint64_t)fl << 24) | ((uint64_t)aux << 32);
@@ -334,6 +340,17 @@ __host__ __device__ __forceinline__ constexpr bool ir_has_address(uint8_t op) {
     return (op >= IR_MOV_RM64 && op <= IR_MOV_MR8) || op == IR_LEA || (op >= IR_MOVSD_XM && op <= IR_MOVUPS_MX);
 }
 
+// Marks memory accesses that may be volatile as if they had a segment: no step of the optimizer touches those. The
+// function's own variables never get the mark; a function where they may be volatile has FJ_VOLATILE.
+constexpr uint8_t SEG_VOLATILE = 3u;
+__device__ __noinline__ inline uint8_t X64IrRec::volatile_flag(uint8_t op, uint8_t r1, uint8_t r2) const {
+    if (!ir_has_address(op) || op == IR_LEA) return 0;
+    const bool store = (op >= IR_MOV_MR64 && op <= IR_MOV_MR8) || op == IR_MOVSD_MX || op == IR_MOVSS_MX || op == IR_MOVUPS_MX;
+    const uint8_t base = store ? r1 : r2;
+    if (base == RBP || base == RSP || *word >= (*words)->total_tokens) return 0;
+    return ((*words)->d_flags[*word] & TF_VOLATILE) ? SEG_VOLATILE << 4 : 0;
+}
+
 // Operations whose machine code holds the distance to another operation
 __host__ __device__ __forceinline__ constexpr bool ir_has_target(uint8_t op) {
     return op == IR_JMP || op == IR_JCC || op == IR_TABLE_ENTRY;
@@ -367,6 +384,57 @@ __host__ __device__ inline void emit_saved_registers(const IrFuncMeta& fm, X64As
     for (int x = 0; x < fm.used_xmm; x++) {
         if (save) a.movups_mx(RBP, at - 8, (uint8_t)(XMM6 + x)); else a.movups_xm((uint8_t)(XMM6 + x), RBP, at - 8);
         at -= 16;
+    }
+}
+
+// Divides RAX by the constant d = aux & DIV_MAX without a division. Quotient in RAX, or remainder in RDX (r2 & 128).
+// The other one of these, and r1, are changed too. r2 & 63 is a shift. imm is the factor, 0 for powers of two.
+constexpr uint32_t DIV_WIDE = 1u << 31, DIV_SIGNED = 1u << 30, DIV_MAX = DIV_SIGNED - 1u;
+__host__ __device__ inline void emit_div_const(const IrOp& o, X64Asm& a) {
+    const bool wide = (o.aux & DIV_WIDE) != 0, is_signed = (o.aux & DIV_SIGNED) != 0, rest = (o.r2 & 128u) != 0;
+    const uint8_t t = o.r1, k = o.r2 & 63u;
+    const int32_t d = (int32_t)(o.aux & DIV_MAX);
+    if (o.imm == 0) {
+        if (!is_signed) {
+            if (rest) { a.and_ri32(RAX, d - 1); a.mov_rr32(RDX, RAX); }
+            else if (wide) a.shr_i64(RAX, k); else a.shr_i32(RAX, k);
+            return;
+        }
+        // Rounding is towards zero: negative numbers first get d - 1 added.
+        if (wide) {
+            a.mov_rr64(t, RAX); a.sar_i64(t, 63); a.shr_i64(t, (uint8_t)(64 - k)); a.add_rr64(RAX, t);
+            if (rest) { a.and_ri64(RAX, d - 1); a.sub_rr64(RAX, t); a.mov_rr64(RDX, RAX); } else a.sar_i64(RAX, k);
+        } else {
+            a.mov_rr32(t, RAX); a.sar_i32(t, 31); a.shr_i32(t, (uint8_t)(32 - k)); a.add_rr32(RAX, t);
+            if (rest) { a.and_ri32(RAX, d - 1); a.sub_rr32(RAX, t); a.mov_rr32(RDX, RAX); } else a.sar_i32(RAX, k);
+        }
+        return;
+    }
+    if (wide) {
+        a.mov_rr64(t, RAX);
+        a.mov_ri64(RDX, o.imm);
+        a.rex(true, 0, 0, RDX); a.emit8(0xF7); a.modrm(3, is_signed ? 5 : 4, RDX); // RDX:RAX = RAX * RDX
+        if (is_signed) { // the factor is imm - 2^64 for imul
+            a.add_rr64(RDX, t);
+            if (k) a.sar_i64(RDX, k);
+            a.mov_rr64(RAX, t); a.shr_i64(RAX, 63); a.add_rr64(RAX, RDX);
+        } else {         // the factor is imm + 2^64
+            a.mov_rr64(RAX, t); a.sub_rr64(RAX, RDX); a.shr_i64(RAX, 1); a.add_rr64(RAX, RDX);
+            if (k) a.shr_i64(RAX, k);
+        }
+    } else if (is_signed) {
+        a.movsxd_rr(t, RAX);
+        a.mov_ri64(RAX, o.imm); a.imul_rr64(RAX, t); a.sar_i64(RAX, k);
+        a.mov_rr64(RDX, t); a.shr_i64(RDX, 63); a.add_rr32(RAX, RDX);
+    } else {
+        a.mov_rr32(t, RAX);
+        a.mov_ri64(RAX, o.imm);
+        a.rex(true, 0, 0, t); a.emit8(0xF7); a.modrm(3, 4, t); // RDX:RAX = RAX * t
+        a.mov_rr32(RAX, RDX);
+    }
+    if (rest) {
+        a.imul_rri64(RAX, RAX, d);
+        if (wide) { a.sub_rr64(t, RAX); a.mov_rr64(RDX, t); } else { a.sub_rr32(t, RAX); a.mov_rr32(RDX, t); }
     }
 }
 
@@ -464,6 +532,7 @@ __host__ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrF
             case IR_MUL64:  a.mul64(o.r1); break;
             case IR_IDIV32: a.idiv32(o.r1); break;
             case IR_DIV32:  a.div32(o.r1); break;
+            case IR_DIV_CONST: emit_div_const(o, a); break;
             case IR_NEG64:  a.neg64(o.r1); break;
             case IR_NOT64:  a.not64(o.r1); break;
             case IR_NEG32:  a.neg32(o.r1); break;

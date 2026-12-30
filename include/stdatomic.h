@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define _Atomic
+#define _Atomic volatile
 
 typedef enum {
     memory_order_relaxed = 0,
@@ -16,34 +16,34 @@ typedef enum {
     memory_order_seq_cst = 5
 } memory_order;
 
-typedef _Bool              atomic_bool;
-typedef char               atomic_char;
-typedef signed char        atomic_schar;
-typedef unsigned char      atomic_uchar;
-typedef short              atomic_short;
-typedef unsigned short     atomic_ushort;
-typedef int                atomic_int;
-typedef unsigned int       atomic_uint;
-typedef long               atomic_long;
-typedef unsigned long      atomic_ulong;
-typedef long long          atomic_llong;
-typedef unsigned long long atomic_ullong;
-typedef size_t             atomic_size_t;
-typedef ptrdiff_t          atomic_ptrdiff_t;
-typedef intptr_t           atomic_intptr_t;
-typedef uintptr_t          atomic_uintptr_t;
-typedef int_least32_t      atomic_int_least32_t;
-typedef uint_least32_t     atomic_uint_least32_t;
-typedef int_least64_t      atomic_int_least64_t;
-typedef uint_least64_t     atomic_uint_least64_t;
-typedef int_fast32_t       atomic_int_fast32_t;
-typedef uint_fast32_t      atomic_uint_fast32_t;
-typedef int_fast64_t       atomic_int_fast64_t;
-typedef uint_fast64_t      atomic_uint_fast64_t;
-typedef intmax_t           atomic_intmax_t;
-typedef uintmax_t          atomic_uintmax_t;
+typedef volatile _Bool atomic_bool;
+typedef volatile char atomic_char;
+typedef volatile signed char atomic_schar;
+typedef volatile unsigned char atomic_uchar;
+typedef volatile short atomic_short;
+typedef volatile unsigned short atomic_ushort;
+typedef volatile int atomic_int;
+typedef volatile unsigned int atomic_uint;
+typedef volatile long atomic_long;
+typedef volatile unsigned long atomic_ulong;
+typedef volatile long long atomic_llong;
+typedef volatile unsigned long long atomic_ullong;
+typedef volatile size_t atomic_size_t;
+typedef volatile ptrdiff_t atomic_ptrdiff_t;
+typedef volatile intptr_t atomic_intptr_t;
+typedef volatile uintptr_t atomic_uintptr_t;
+typedef volatile int_least32_t atomic_int_least32_t;
+typedef volatile uint_least32_t atomic_uint_least32_t;
+typedef volatile int_least64_t atomic_int_least64_t;
+typedef volatile uint_least64_t atomic_uint_least64_t;
+typedef volatile int_fast32_t atomic_int_fast32_t;
+typedef volatile uint_fast32_t atomic_uint_fast32_t;
+typedef volatile int_fast64_t atomic_int_fast64_t;
+typedef volatile uint_fast64_t atomic_uint_fast64_t;
+typedef volatile intmax_t atomic_intmax_t;
+typedef volatile uintmax_t atomic_uintmax_t;
 
-typedef struct { unsigned char __flag; } atomic_flag;
+typedef struct { volatile unsigned char __flag; } atomic_flag;
 #define ATOMIC_FLAG_INIT { 0 }
 #define ATOMIC_VAR_INIT(val) (val)
 #define atomic_init(obj, val) (*(obj) = (val))

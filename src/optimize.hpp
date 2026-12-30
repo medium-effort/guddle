@@ -5,8 +5,12 @@
 
 // Replaces calls of small functions by the function itself (inline_calls.cu). `shared_code` marks functions whose
 // code other files use too, or is null.
-void inline_calls(const FuncJob* jobs, const TuEnv* envs, uint32_t num_funcs, const uint8_t* shared_code, IrOp* ir,
+// A function also gets the mark FJ_VOLATILE of what is placed in it.
+void inline_calls(FuncJob* jobs, const TuEnv* envs, uint32_t num_funcs, const uint8_t* shared_code, IrOp* ir,
                   uint32_t* ir_used, uint32_t ir_cap, IrFuncMeta* meta, uint32_t blocks);
+
+// Marks the functions and statements that may use volatile memory (volatile_names.cu). For parse_to_ir().
+void find_volatile(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, FuncJob* jobs, uint32_t num_funcs, uint32_t blocks);
 
 // Improves the intermediate code of all functions in place. `scratch` holds one word per operation.
 void optimize_functions(const FuncJob* jobs, const uint32_t* order, const TuEnv* envs, uint32_t num_funcs,

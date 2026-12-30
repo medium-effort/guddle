@@ -71,6 +71,12 @@ __host__ __device__ __forceinline__ constexpr uint8_t index_reg(uint32_t ix) {
     return (ix & MEM_INDEX) ? (uint8_t)(ix & 15u) : (uint8_t)0;
 }
 
+// Memory operand that is a global variable: [rip + symbol + disp]. Kept in IrOp::aux with the relocation's target.
+constexpr uint32_t MEM_SYMBOL = 0x20000000u, MAX_SYMBOL = 1u << 27;
+__host__ __device__ __forceinline__ constexpr uint32_t mem_symbol(uint32_t id, uint8_t kind) {
+    return MEM_SYMBOL | ((uint32_t)(kind & 3u) << 27) | id;
+}
+
 struct X64Asm {
     uint8_t*  buf;
     uint32_t  pos;
@@ -141,6 +147,12 @@ struct X64Asm {
     // or for [base + index * scale + disp], see mem_index().
     __host__ __device__ __forceinline__ void emit_mem_disp(uint8_t reg_field, uint8_t base, int32_t disp, uint32_t ix = 0) {
         uint8_t b3 = base & 7;
+        if (ix & MEM_SYMBOL) {
+            modrm(0, reg_field, 5);
+            add_reloc(pos, ix & (MAX_SYMBOL - 1u), disp - 4, R_X86_64_PC32, (uint8_t)((ix >> 27) & 3u));
+            emit32(0);
+            return;
+        }
         if (ix & MEM_INDEX) {
             const uint8_t mod = (disp == 0 && b3 != 5) ? 0 : (disp >= -128 && disp <= 127) ? 1 : 2;
             modrm(mod, reg_field, 4);

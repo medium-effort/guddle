@@ -103,6 +103,7 @@ $units = @(
     @{ name = "parse_to_ir_asm"; flags = $parse },
     @{ name = "optimize"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "inline_calls"; flags = @("-O3", "--ptxas-options=-O3") },
+    @{ name = "volatile_names"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") },
     @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") },
     @{ name = "host_link"; ext = ".cpp"; flags = @("-O2") },
