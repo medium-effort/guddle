@@ -1,0 +1,37 @@
+# Runs for every pull request. GitHub's computers have no NVIDIA card, so this only tests what works without one:
+# the C++ front end on the CPU. Tests on a graphics card still have to be run by hand.
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  without-gpu:
+    name: C++ front end on the CPU
+    runs-on: windows-2022 # has Visual Studio 2022; windows-latest has a newer one
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: No personal data or keys in the files
+        run: |
+          New-Item -ItemType File .git/private-terms.txt | Out-Null
+          python scripts/check_public.py --all
+
+      - name: Build
+        run: powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -HostOnly
+
+      - name: Test types and constants
+        run: python cxx\test_meta.py --cpu

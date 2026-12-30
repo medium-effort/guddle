@@ -1,0 +1,57 @@
+name: C or C++ code that goes wrong
+description: gpu2exe refuses correct code, stops, or makes a program that does the wrong thing.
+title: "[Code] "
+body:
+  - type: dropdown
+    id: language
+    attributes:
+      label: Language
+      options:
+        - C
+        - C++ (preview)
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What goes wrong?
+      options:
+        - The program does something else than it should
+        - Correct code is refused
+        - gpu2exe crashes or does not finish
+        - Wrong code is accepted without an error
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: The code
+      description: The shorter, the easier to fix. For a larger project, a link and the name of the file are fine.
+      render: c
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: The command
+      placeholder: build\gpu2exe test.c -o test.exe
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happens, and what should happen?
+      description: |
+        Add the full error message, or the output of the program. If you know it: what does the program do when
+        Microsoft's compiler builds it? Please remove personal data, such as your user name in a folder.
+    validations:
+      required: true
+  - type: textarea
+    id: info
+    attributes:
+      label: Your computer
+      description: Paste what `build\gpu2exe --info` prints. It contains no names or folders.
+      render: text
+    validations:
+      required: true

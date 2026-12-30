@@ -102,6 +102,17 @@ def noinline_source(marked):
     return f"{text}\nint main(int c, char **v) {{ return {calls}; }}\n"
 
 
+def info():
+    """--info is pasted into public issues, so it may not contain the user, the computer or a folder."""
+    r = subprocess.run([str(GPU2EXE), "--info"], env=ENV, capture_output=True, text=True, timeout=60)
+    names = [line[:15].strip() for line in r.stdout.splitlines()]
+    want = ["gpu2exe", "Graphics card", "Driver", "Visual Studio", "Windows", "Processor"]
+    private = [os.environ.get(k, "") for k in ("USERNAME", "COMPUTERNAME")] + [":\\", ":/"]
+    leaked = any(len(p) > 1 and p.lower() in r.stdout.lower() for p in private)
+    ok = r.returncode == 0 and list(dict.fromkeys(names)) == want and "unknown" not in r.stdout and not leaked
+    return "--info", ok, r.stdout + r.stderr
+
+
 HELLO = '#include <stdio.h>\nint main(void) { printf("hello\\n"); return 0; }\n'
 NOT_ERRORS = r'''
 #include <stdio.h>
@@ -284,6 +295,7 @@ def main():
             (builds, d, "#include with a macro", ["-DCONFIG=\"wild/config.h\"", "-Iwild", "macro.c"], "macro.exe", [], "7 8\n"),
             (builds, d, "128-bit integers", ["int128.c"], "int128.exe", [], int128, 25),
             (dll, d),
+            (info,),
             *([] if "--server" in sys.argv else [(noinline, d)]),  # the background process keeps its trace to itself
             (objects, d),
         ] + [(mistake, d, *m) for m in MISTAKES]

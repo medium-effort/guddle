@@ -7,10 +7,12 @@ clearer error message, a corrected sentence. You do not need to know compilers o
 
 **Good first steps**
 
-- **Try it on your computer and [open an issue](https://github.com/sebvannistel/gpu2exe/issues) with the result**, also
-  when everything works. So far gpu2exe has only been tested on one PC, with one graphics card (RTX 3060 Ti). Another
-  card, Windows 10, or another version of CUDA or Visual Studio is new information.
-- **Send C or C++ code that goes wrong.** The shorter the example, the easier it is to fix.
+- **Try it on your computer and [send a report](https://github.com/sebvannistel/gpu2exe/issues/new?template=1-computer.yml)**,
+  also when everything works. So far gpu2exe has only been tested on [one PC](docs/computers.md), with one graphics card
+  (RTX 3060 Ti). Another card, Windows 10, or another version of CUDA or Visual Studio is new information.
+  `build\gpu2exe --info` prints the details for the report.
+- **Send [C or C++ code that goes wrong](https://github.com/sebvannistel/gpu2exe/issues/new?template=2-wrong-code.yml).** The
+  shorter the example, the easier it is to fix.
 - **Add a test program** to `cxx/tests` or `tests/win64`. A test that fails today is useful too: open an issue with it.
 - **Make the documentation clearer** wherever something was hard to follow.
 
@@ -50,6 +52,8 @@ python cxx\test_meta.py --cpu
 3. Add a test that fails without your change, if there is something to test.
 4. Run the tests for the part you changed, and write in the pull request which ones you ran. If you could not run
    some of them, just say so.
+   GitHub also builds the C++ front end for the CPU and runs `test_meta.py` on every pull request. It has no graphics card,
+   so it cannot test anything else.
 5. For a claim about speed, give the times before and after, and your graphics card and processor.
 
 Not finished yet? Open a draft pull request and say where you are stuck.

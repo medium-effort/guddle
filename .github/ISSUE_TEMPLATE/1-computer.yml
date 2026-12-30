@@ -1,0 +1,47 @@
+name: I tried gpu2exe on my computer
+description: Also when everything works. Every other computer is new information.
+title: "[Computer] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for trying it. A few lines are enough. Results are added to the
+        [list of tested computers](https://github.com/sebvannistel/gpu2exe/blob/main/docs/computers.md).
+  - type: textarea
+    id: info
+    attributes:
+      label: Your computer
+      description: |
+        Paste what `build\gpu2exe --info` prints. It contains no names or folders.
+        If gpu2exe does not start or was not built, write your graphics card, driver version, Windows version and Visual Studio version.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Everything I tried works
+        - Some things work
+        - It starts, but nothing works
+        - I could not build it or start it
+    validations:
+      required: true
+  - type: checkboxes
+    id: tried
+    attributes:
+      label: What did you try?
+      options:
+        - label: A small C program
+        - label: A larger C project
+        - label: The C tests, `scripts\test_win64.ps1`
+        - label: The C++ preview
+        - label: The C++ tests, `python cxx\test.py`
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: |
+        Which projects, error messages, or times. Leave it empty if there is nothing to add.
+        Please remove personal data, such as your user name in a folder.

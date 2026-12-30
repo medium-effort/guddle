@@ -187,6 +187,7 @@ All tests: [cxx/README.md](cxx/README.md#tests).
 - Python 3, only to run the tests.
 
 So far it has only been tested on one computer: Windows 11, RTX 3060 Ti (8 GB), CUDA 12.8, Visual Studio 2022.
+Reports from others are added to the [list of tested computers](docs/computers.md).
 
 ## Build it
 
@@ -214,6 +215,7 @@ build\gpu2exe window.c -mwindows -luser32 -lgdi32        # Windows program witho
 build\gpu2exe -shared plugin.c -o plugin.dll             # DLL
 build\gpu2exe -c a.c b.c                                 # only object files, for Microsoft's linker
 build\gpu2exe --server-start                              # stay ready: later commands are faster
+build\gpu2exe --info                                      # your graphics card, driver and tools, for a report
 
 powershell -ExecutionPolicy Bypass -File cxx\cpp2exe.ps1 hello.cpp -o hello.exe    # C++ preview, one file
 ```
@@ -224,9 +226,10 @@ powershell -ExecutionPolicy Bypass -File cxx\cpp2exe.ps1 hello.cpp -o hello.exe 
 
 **Please join in: I would like to get as many pull requests as possible.** Some places to start:
 
-- **Try gpu2exe on your computer** and [open an issue](https://github.com/sebvannistel/gpu2exe/issues) with the result, also
-  when everything works. It has only been tested on one PC so far.
-- **Send C or C++ code that goes wrong.** Short examples are the easiest to fix.
+- **Try gpu2exe on your computer** and [send a report](https://github.com/sebvannistel/gpu2exe/issues/new?template=1-computer.yml),
+  also when everything works. It has only been tested on one PC so far.
+- **Send [C or C++ code that goes wrong](https://github.com/sebvannistel/gpu2exe/issues/new?template=2-wrong-code.yml).** Short
+  examples are the easiest to fix.
 - **Add a test program**, or make an error message or this documentation clearer.
 - **Take a step from the [C list](docs/c-progress.md#next) or the [C++ roadmap](#roadmap).**
 

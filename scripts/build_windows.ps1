@@ -102,7 +102,8 @@ $units = @(
     @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") },
     @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") },
     @{ name = "host_link"; ext = ".cpp"; flags = @("-O2") },
-    @{ name = "host_server"; ext = ".cpp"; flags = @("-O2") }
+    @{ name = "host_server"; ext = ".cpp"; flags = @("-O2") },
+    @{ name = "host_info"; ext = ".cpp"; flags = @("-O2") }
 )
 
 # Any header change rebuilds every unit.

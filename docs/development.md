@@ -14,6 +14,7 @@ gpucc's documentation of the original design is in [upstream](upstream/README.md
 | `optimize.cu` | optimizer, machine code | 50 s |
 | `main.cu`, `host_vfs.hpp` | command line, reading files | 20 s |
 | `host_server.cpp` | background process | seconds |
+| `host_info.cpp` | `--info`: details of the computer, for reports | seconds |
 | `host_coff.cpp`, `host_link.cpp`, `host_asm_emit.hpp` | object files, linking, inline assembly | seconds |
 
 The parts compile at the same time, so a full build takes about 2 minutes. To rebuild only some of them:

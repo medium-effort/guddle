@@ -1,5 +1,6 @@
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
+#include "host_info.hpp"
 #include "host_link.hpp"
 #include "host_server.hpp"
 #include <future>
@@ -148,6 +149,7 @@ static void print_usage(FILE* fp) {
         "  --profile              Show how long each step takes\n"
         "  --server-start         Keep gpu2exe ready in the background, which makes every compile faster\n"
         "  --server-stop          Stop that (also happens after 15 minutes without a compile)\n"
+        "  --info                 Show the graphics card, driver, Visual Studio and Windows, to add to a report\n"
         "  --version, -h, --help\n"
         "\n"
         "Optimization and warning options such as -O2 and -Wall are accepted and ignored.\n"
@@ -1294,6 +1296,7 @@ int main(int argc, char** argv) {
             printf("gpu2exe stays ready in the background. It stops after 15 idle minutes, or with --server-stop.\n");
             return 0;
         }
+        if (a == "--info") return host_info::print(GPU2EXE_VERSION);
         if (a == "--server-stop") return host_server::stop() ? 0 : 1;
     }
 
