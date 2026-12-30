@@ -179,12 +179,16 @@ def main():
             details.append(f"{name}: GPU {num(r'GPU_Total=([0-9.]+)'):.0f} ms, link.exe {num(r'link.exe.: ([0-9.]+)'):.0f} ms; "
                            "fastest to slowest run: " + ", ".join(f"{c} {min(v):.2f}-{max(v):.2f} s" for c, v in times.items() if v))
             if len(src) > 1:
-                outputs, row = set(), {}
-                for c, x in exes.items():
-                    runs = [timed([x, *run_args], tmp, input=stdin) for _ in range(5)]
-                    row[c] = statistics.median(s for s, _ in runs)
-                    outputs |= {(r.returncode, r.stdout) for _, r in runs}
-                speed.append(f"| {name} | " + " | ".join(f"{row[c]:.2f} s" if c in row else "-" for c in compilers) + f" | {'yes' if len(outputs) == 1 else 'NO'} |")
+                outputs, runs = set(), {c: [] for c in exes}
+                for i in range(args.runs + 1):  # taking turns, so that a short disturbance cannot spoil one compiler's result
+                    for c, x in exes.items():
+                        sec, r = timed([x, *run_args], tmp, input=stdin)
+                        outputs.add((r.returncode, r.stdout))
+                        if i > 0:  # Windows checks a new program when it first runs
+                            runs[c].append(sec)
+                row = {c: statistics.median(t) for c, t in runs.items()}
+                details.append(f"running {name}, fastest to slowest: " + ", ".join(f"{c} {min(t):.3f}-{max(t):.3f} s" for c, t in runs.items()))
+                speed.append(f"| {name} | " + " | ".join(f"{row[c]:.3f} s" if c in row else "-" for c in compilers) + f" | {'yes' if len(outputs) == 1 else 'NO'} |")
         print("\nHow fast the resulting programs run:\n\n| Program | " + " | ".join(compilers) + " | Same output |\n|---|" + "---:|" * len(compilers) + "---|")
         print("\n".join(speed) + "\n\n" + "\n".join(f"- {d}" for d in details))
 

@@ -11,13 +11,34 @@
 
 **gpu2exe compiles C and a subset of C++ on an NVIDIA GPU into native Windows x64 programs.**
 
+**[Download gpu2exe 0.1.0](https://github.com/sebvannistel/gpu2exe/releases/latest)** (27 MB): unpack the zip and double-click
+`try.cmd`. You need an RTX 20, 30, 40 or 50 or GTX 16 card and Visual Studio 2022 or its free Build Tools, but not the CUDA
+Toolkit. It has only been tested on one PC, with an RTX 3060 Ti. [How is it on yours?](https://github.com/sebvannistel/gpu2exe/issues/new?template=1-computer.yml)
+
+![Quake and Doom in two windows, both with the title "compiled on a graphics card with gpu2exe"](assets/quake-doom.png)
+
+Quake (41,199 lines of C) and Doom (55,720 lines), each compiled by gpu2exe in 0.9 seconds. I compared
+3,000 frames with builds by Microsoft's compiler, and [in none of them was gpu2exe the only one that
+differed](docs/benchmarks.md#how-fast-the-resulting-programs-run).
+
+<sub>Graphics: [LibreQuake](https://github.com/lavenderdotpet/LibreQuake) and [Freedoom](https://freedoom.github.io/),
+[licenses](assets/quake-doom-licenses.txt).</sub>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
+  <img src="assets/speed-light.svg" alt="Two bar charts for Lua, mbedTLS, SQLite, Quake and Doom. Compiling takes gpu2exe about as long as Microsoft's compiler without optimization. The compiled programs are faster than Microsoft's unoptimized builds and take 1.2 to 1.7 times as long as its optimized builds." width="920">
+</picture>
+
+Compiling takes about as long as with Microsoft's compiler when that does not optimize. The programs run faster than those, but
+slower than Microsoft's optimized ones. gpu2exe is not the fastest C compiler: TinyCC compiles much faster. [All numbers](#speed)
+
 The C++ part is a preview. It compiles small programs that use Microsoft's real `<vector>`, `<string>`, `<map>`,
 `<memory>`, `<algorithm>`, `<functional>` and `<variant>`. `<iostream>` and exceptions do not work yet.
 [Try it](#use-it) or see the [roadmap](#roadmap).
 
 | | State | Command |
 |---|---|---|
-| **[C](#c)** | Compiles real projects such as Lua and SQLite | `gpu2exe hello.c -o hello.exe` |
+| **[C](#c)** | Compiles real projects such as Lua, SQLite, Quake and Doom | `gpu2exe hello.c -o hello.exe` |
 | **[C++](#c-preview)** | Preview: small programs, with much of the standard library | `cxx\cpp2exe.ps1 hello.cpp -o hello.exe` |
 
 > kklemon wrote the original GPU C compiler, from preprocessing to machine code. gpu2exe is an
@@ -46,6 +67,8 @@ compilers or CUDA. See [Contributing](#contributing).
 | SQLite 3.47.2 | 17,412 lines of query output and the database file are identical to a clang build |
 | TinyCC | Compiles itself twice; both results are identical |
 | mbedTLS 2.28.9 | Passes 12 of its self tests, with the same output as a Microsoft build |
+| Quake ([quakegeneric](https://github.com/erysdren/quakegeneric)) | 1,000 frames of a recorded match: gpu2exe is never the only one that differs |
+| Doom ([doomgeneric](https://github.com/ozkl/doomgeneric)) | 2,000 frames of a recorded match: gpu2exe is never the only one that differs |
 
 `tests/win64` has the project's own tests: calling convention against Microsoft's compiler, language
 features, 128-bit arithmetic, command line, and error messages. Random programs and `#if` conditions are compared with
@@ -64,33 +87,35 @@ process from C source to a finished Windows executable, including linking.
 
 | Project | Files | Lines | gpu2exe | Microsoft `cl /Od` | Microsoft `cl /O2` | TinyCC |
 |---|---:|---:|---:|---:|---:|---:|
-| Hello world | 1 | 2 | 0.51 s | 0.14 s | 0.14 s | **0.02 s** |
-| Lua 5.4.7 | 33 | 23,940 | 0.86 s | 0.67 s | 1.75 s | **0.21 s** |
-| mbedTLS 2.28.9 | 97 | 100,220 | **1.19 s** | 3.27 s | 4.40 s | build failed |
-| SQLite 3.47.2 | 2 | 293,855 | **0.82 s** | 1.04 s | 13.97 s | build failed |
+| Hello world | 1 | 2 | 0.50 s | 0.13 s | 0.14 s | **0.01 s** |
+| Lua 5.4.7 | 33 | 23,940 | 0.82 s | 0.59 s | 1.56 s | **0.19 s** |
+| mbedTLS 2.28.9 | 97 | 100,220 | **1.09 s** | 1.25 s | 2.92 s | build failed |
+| SQLite 3.47.2 | 2 | 293,855 | **0.81 s** | 0.87 s | 12.14 s | build failed |
+| Quake | 69 | 41,199 | 0.87 s | **0.85 s** | 1.39 s | not tried |
+| Doom | 81 | 55,720 | 0.89 s | **0.86 s** | 1.37 s | not tried |
 
-TinyCC built Hello world and Lua fastest. It ran into missing Windows declarations in the other two
-projects. Compiling just `sqlite3.c` to an object file took TinyCC **0.12 s** and gpu2exe **0.71 s**.
+TinyCC built Hello world and Lua fastest. It ran into missing Windows declarations in mbedTLS
+and SQLite. Compiling just `sqlite3.c` to an object file took TinyCC **0.11 s** and gpu2exe **0.68 s**.
 Startup matters most for small programs. The GPU spent just 0.03 s compiling Hello world.
 
 **Repeated builds.** Run `gpu2exe --server-start` to keep CUDA ready between commands.
 
 | Project | Normal | Background, nothing changed | Background, one file changed |
 |---|---:|---:|---:|
-| Hello world | 0.51 s | 0.10 s | 0.12 s |
-| Lua | 0.86 s | 0.31 s | 0.34 s |
-| mbedTLS | 1.19 s | 0.41 s | 0.51 s |
-| SQLite | 0.82 s | 0.36 s | 0.49 s |
+| Hello world | 0.50 s | 0.09 s | 0.11 s |
+| Lua | 0.82 s | 0.29 s | 0.33 s |
+| mbedTLS | 1.09 s | 0.36 s | 0.48 s |
+| SQLite | 0.81 s | 0.35 s | 0.39 s |
 
 When **every C source file changed**, both compilers rebuilt the whole project. gpu2exe kept CUDA and
 cached headers in memory. Microsoft's compiler started a fresh process for each build.
 
 | Project | gpu2exe, background | Microsoft `cl /Od` |
 |---|---:|---:|
-| Hello world | **0.13 s** | 0.14 s |
-| Lua | **0.41 s** | 1.01 s |
-| mbedTLS | **0.88 s** | 3.44 s |
-| SQLite | **0.45 s** | 1.10 s |
+| Hello world | **0.12 s** | 0.13 s |
+| Lua | **0.36 s** | 0.61 s |
+| mbedTLS | **0.63 s** | 1.30 s |
+| SQLite | **0.41 s** | 0.86 s |
 
 The background process stops after 15 minutes without a compile or when you run `gpu2exe --server-stop`.
 
@@ -98,12 +123,14 @@ The background process stops after 15 minutes without a compile or when you run 
 
 | Program | gpu2exe | `cl /Od` | `cl /O2` | TinyCC |
 |---|---:|---:|---:|---:|
-| Lua | 0.28 s | 0.37 s | **0.21 s** | 0.53 s |
-| mbedTLS | 0.20 s | 0.38 s | **0.12 s** | - |
-| SQLite | 0.37 s | 0.54 s | **0.27 s** | - |
+| Lua | 0.27 s | 0.36 s | **0.20 s** | 0.51 s |
+| mbedTLS | 0.20 s | 0.37 s | **0.12 s** | - |
+| SQLite | 0.36 s | 0.40 s | **0.24 s** | - |
+| Quake, 1,000 frames | 0.91 s | 1.36 s | **0.75 s** | - |
+| Doom, 2,000 frames | 1.83 s | 2.55 s | **1.40 s** | - |
 
-All builds of each workload produced the same output and exit status. The programs built by gpu2exe
-ran faster than the `cl /Od` builds and took about 1.3 to 1.7 times as long as the `cl /O2` builds.
+All builds of Lua, mbedTLS and SQLite produced the same output and exit status. The programs built by gpu2exe
+ran faster than the `cl /Od` builds and took about 1.2 to 1.7 times as long as the `cl /O2` builds.
 See [benchmark details](docs/benchmarks.md) for the workloads, timing ranges and commands.
 
 ### Known limits
@@ -114,6 +141,7 @@ See [benchmark details](docs/benchmarks.md) for the workloads, timing ranges and
 - Not supported: SSE/AVX intrinsics, computed `goto`, 128-bit division, weak symbols, `u""` and `U""`
   strings, importing variables with `__declspec(dllimport)`, `#pragma comment(lib, ...)`.
   Complex inline assembly needs an external assembler.
+- Local variables get at most 16 bytes of alignment, even if the code asks for more.
 - `long` and `int` count as the same type in `_Generic`, and bit-fields are laid out like GCC does,
   which can differ from Microsoft's compiler.
 - Unwind data does not restore all registers, so do not rely on exceptions passing through its functions.
@@ -181,7 +209,7 @@ All tests: [cxx/README.md](cxx/README.md#tests).
 
 - Windows 11, 64-bit (Windows 10 has not been tested)
 - An NVIDIA GPU with a current driver
-- [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads), to build gpu2exe
+- [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads), only to build gpu2exe yourself
 - Visual Studio 2022 or its free [Build Tools](https://visualstudio.microsoft.com/downloads/) with
   "Desktop development with C++". gpu2exe uses its linker and C library.
 - Python 3, only to run the tests.
@@ -190,6 +218,8 @@ So far it has only been tested on one computer: Windows 11, RTX 3060 Ti (8 GB), 
 Reports from others are added to the [list of tested computers](docs/computers.md).
 
 ## Build it
+
+You can skip this with the [download](https://github.com/sebvannistel/gpu2exe/releases/latest).
 
 ```powershell
 git clone https://github.com/sebvannistel/gpu2exe

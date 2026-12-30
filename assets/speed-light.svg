@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 368" width="920" height="368" role="img" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328">
+<title>gpu2exe next to Microsoft's compiler. The numbers are in the tables of the README.</title>
+<rect x="0" y="4" width="12" height="12" rx="3" fill="#257de0"/><text x="18" y="15">gpu2exe</text>
+<rect x="92" y="4" width="12" height="12" rx="3" fill="#f47230"/><text x="110" y="15">Microsoft, not optimized (cl /Od)</text>
+<text x="0" y="50" font-size="16" font-weight="600">Compiling</text><text x="0" y="70" fill="#59636e">Seconds from C files to a finished .exe. Shorter is better.</text>
+<text x="74" y="123" text-anchor="end">Lua</text>
+<path d="M84 104h195.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#257de0"/><text x="289.4" y="115.5" font-size="12">0.82 s</text>
+<path d="M84 120h139.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#f47230"/><text x="233.5" y="131.5" font-size="12">0.59 s</text>
+<text x="74" y="169" text-anchor="end">mbedTLS</text>
+<path d="M84 150h261.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#257de0"/><text x="355.1" y="161.5" font-size="12">1.09 s</text>
+<path d="M84 166h300.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#f47230"/><text x="394.0" y="177.5" font-size="12">1.25 s</text>
+<text x="74" y="215" text-anchor="end">SQLite</text>
+<path d="M84 196h193.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#257de0"/><text x="287.0" y="207.5" font-size="12">0.81 s</text>
+<path d="M84 212h207.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#f47230"/><text x="301.6" y="223.5" font-size="12">0.87 s</text>
+<text x="74" y="261" text-anchor="end">Quake</text>
+<path d="M84 242h207.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#257de0"/><text x="301.6" y="253.5" font-size="12">0.87 s</text>
+<path d="M84 258h202.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#f47230"/><text x="296.7" y="269.5" font-size="12">0.85 s</text>
+<text x="74" y="307" text-anchor="end">Doom</text>
+<path d="M84 288h212.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#257de0"/><text x="306.4" y="299.5" font-size="12">0.89 s</text>
+<path d="M84 304h205.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H84z" fill="#f47230"/><text x="299.2" y="315.5" font-size="12">0.86 s</text>
+<path d="M84 98V326" stroke="#d1d9e0"/>
+<text x="480" y="50" font-size="16" font-weight="600">Running the compiled program</text><text x="480" y="70" fill="#59636e">Time compared with Microsoft's optimized build. Shorter is better.</text>
+<text x="554" y="123" text-anchor="end">Lua</text>
+<path d="M564 104h124.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#257de0"/><text x="698.5" y="115.5" font-size="12">1.3×</text>
+<path d="M564 120h168.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#f47230"/><text x="742.3" y="131.5" font-size="12">1.8×</text>
+<text x="554" y="169" text-anchor="end">mbedTLS</text>
+<path d="M564 150h158.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#257de0"/><text x="732.4" y="161.5" font-size="12">1.7×</text>
+<path d="M564 166h300.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#f47230"/><text x="874.0" y="177.5" font-size="12">3.1×</text>
+<text x="554" y="215" text-anchor="end">SQLite</text>
+<path d="M564 196h141.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#257de0"/><text x="715.7" y="207.5" font-size="12">1.5×</text>
+<path d="M564 212h159.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#f47230"/><text x="733.3" y="223.5" font-size="12">1.7×</text>
+<text x="554" y="261" text-anchor="end">Quake</text>
+<path d="M564 242h112.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#257de0"/><text x="686.9" y="253.5" font-size="12">1.2×</text>
+<path d="M564 258h171.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#f47230"/><text x="745.0" y="269.5" font-size="12">1.8×</text>
+<text x="554" y="307" text-anchor="end">Doom</text>
+<path d="M564 288h122.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#257de0"/><text x="696.3" y="299.5" font-size="12">1.3×</text>
+<path d="M564 304h171.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H564z" fill="#f47230"/><text x="745.5" y="315.5" font-size="12">1.8×</text>
+<path d="M564 98V326" stroke="#d1d9e0"/>
+<path d="M660.6 98V326" stroke="#59636e" stroke-width="1.5" stroke-dasharray="6 4"/><text x="660.6" y="344" text-anchor="middle" fill="#59636e">Microsoft, optimized (cl /O2): 1.0×</text>
+</svg>

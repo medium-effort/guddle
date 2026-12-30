@@ -18,7 +18,7 @@ MAX_BYTES = 400_000
 HEADERS, HEADERS_MAX_BYTES, HEADERS_EXT = "mingw/", 450_000, {".rh", ".inl", ""}  # MinGW-w64, see mingw/README.md
 TEXT_EXT = {".c", ".h", ".cu", ".cuh", ".hpp", ".cpp", ".asm", ".md", ".py", ".ps1", ".cmd", ".sh", ".txt", ".yml", ".yaml", ".json", ".expected", ".svg"}
 NAMES = {"LICENSE", "NOTICE", "Makefile", ".gitignore", ".gitattributes", "pre-commit", "pre-push"}
-BINARY_OK = {"docs/upstream/banner.png", "assets/banner.png"}
+BINARY_OK = {"docs/upstream/banner.png", "assets/banner.png", "assets/quake-doom.png"}
 RULES = [
     ("private key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     ("GitHub token", r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})"),
