@@ -1,6 +1,7 @@
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
 #include "host_info.hpp"
+#include "host_install.hpp"
 #include "host_link.hpp"
 #include "host_server.hpp"
 #include "ir_bundle.hpp"
@@ -1381,6 +1382,9 @@ static int run_from_ir(const CliOpts& opt) {
 }
 
 int main(int argc, char** argv) {
+#if ENABLE_SELF_INSTALL
+    if (int install_rc = self_install::maybe_run(argc, argv, print_usage); install_rc >= 0) return install_rc;
+#endif
     if (argc == 2) { // no CUDA needed, except in the background process itself
         const std::string a = argv[1];
         if (a == "--server-run") {
