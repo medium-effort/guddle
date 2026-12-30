@@ -303,7 +303,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
                 for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= *((volatile uint32_t*)&d_par_sched[2u + w]);
                 if (!any_m) break;
             }
-            __nanosleep(4096u);
+            gpu_spin_backoff(4096u);
             continue;
         }
         // 1. Drain remaining skeletons immediately across all active SMs!
@@ -357,7 +357,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
                 if (!any_m) break;
                 continue; // grab remaining chunk right away!
             }
-            __nanosleep(2048u);
+            gpu_spin_backoff(2048u);
             continue;
         }
 

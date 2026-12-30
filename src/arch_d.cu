@@ -3521,14 +3521,17 @@ struct DevBuf {
         size_t bytes = count * sizeof(T);
         if (bytes == 0) bytes = 16;
         if (bytes > cap) {
-            if (ptr) CUDA_CHECK(cudaFree(ptr));
+            size_t extra = bytes - cap;
+            gpu_vram_grow_check(extra, "ArchDPool");
+            if (ptr) { CUDA_CHECK(cudaFree(ptr)); gpu_vram_track_release(cap); }
             CUDA_CHECK(cudaMalloc(&ptr, bytes));
+            gpu_vram_track_alloc(bytes);
             cap = bytes;
         }
         return (T*)ptr;
     }
     void release() {
-        if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; }
+        if (ptr) { cudaFree(ptr); gpu_vram_track_release(cap); ptr = nullptr; cap = 0; }
     }
 };
 
@@ -3554,9 +3557,9 @@ struct ArchDPool {
     void init_events() {
         if (!ev0) {
             CUDA_CHECK(cudaEventCreate(&ev0));
-            cudaFuncSetAttribute((const void*)k_arch_d_decl_pass, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
-            cudaFuncSetAttribute((const void*)k_arch_d_decl_deferred_inits, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
-            cudaFuncSetAttribute((const void*)k_arch_d_decl_deferred_structs_fast, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+            gpu_set_smem_carveout(k_arch_d_decl_pass, 50);
+            gpu_set_smem_carveout(k_arch_d_decl_deferred_inits, 50);
+            gpu_set_smem_carveout(k_arch_d_decl_deferred_structs_fast, 50);
             gpu_prefer_max_l1(k_arch_d_decl_deferred_structs);
             gpu_prefer_max_l1(k_arch_d_decl_deferred_structs_slow);
             gpu_prefer_max_l1(k_classify_const_eval);
@@ -3799,7 +3802,10 @@ void gpu_build_multi_pch(
     size_t total_slab  = align256(off_fcnt    + sizeof(uint32_t) * K);
 
     uint8_t* d_slab = nullptr;
+    gpu_vram_grow_check(total_slab, "Multi-PCH slab");
     CUDA_CHECK(cudaMalloc(&d_slab, total_slab));
+    gpu_vram_track_alloc(total_slab);
+    out_pch.slab_bytes = total_slab;
     out_pch.d_slab_types   = d_slab + off_types;
     out_pch.d_slab_fields  = d_slab + off_fields;
     out_pch.d_slab_params  = d_slab + off_params;
@@ -3847,7 +3853,7 @@ void gpu_build_multi_pch(
     ArchDPool& P = g_arch_d_pool;
     static bool s_pch_decl_attr_set = false;
     if (!s_pch_decl_attr_set) {
-        cudaFuncSetAttribute((const void*)k_arch_d_decl_pass, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+        gpu_set_smem_carveout(k_arch_d_decl_pass, 50);
         gpu_prefer_max_l1(k_arch_d_decl_deferred_structs);
         s_pch_decl_attr_set = true;
     }
@@ -3955,12 +3961,14 @@ void gpu_build_multi_pch(
 }
 
 void gpu_release_multi_pch(GpuPchContext& p) {
-    if (p.pch_ts.d_src) cudaFree(p.pch_ts.d_src);
+    if (p.pch_ts.d_src) { cudaFree(p.pch_ts.d_src); gpu_vram_track_release(p.pch_ts.src_cap); }
     if (p.pch_ts.d_kind) {
         cudaFree(p.pch_ts.d_kind); cudaFree(p.pch_ts.d_off); cudaFree(p.pch_ts.d_len); cudaFree(p.pch_ts.d_val);
         cudaFree(p.pch_ts.d_flags); cudaFree(p.pch_ts.d_match); cudaFree(p.pch_ts.d_depth); cudaFree(p.pch_ts.d_line);
+        gpu_vram_track_release((size_t)p.pch_ts.cap_tokens * 27ULL);
     }
     if (p.d_slab_types) cudaFree(p.d_slab_types);
+    if (p.slab_bytes) { gpu_vram_track_release(p.slab_bytes); p.slab_bytes = 0; }
     p.d_pch_envs = nullptr; p.d_pch_raw_jobs = nullptr; p.d_pch_fcnt = nullptr;
     p.d_slab_types = nullptr; p.d_slab_fields = nullptr; p.d_slab_params = nullptr; p.d_slab_syms = nullptr;
     p.d_slab_shash = nullptr; p.d_slab_thash = nullptr; p.d_slab_rodata = nullptr; p.d_slab_data = nullptr;
@@ -4157,7 +4165,7 @@ void gpu_run_backend_arch_d(
         ts, d_tus, d_tu_order, num_tus, d_bumps + 8, d_envs, d_raw_jobs, MAX_JOBS_TU,
         d_fcnt, d_decl_scratches, d_deferred, d_bumps + 9, max_deferred,
         d_def_structs, d_bumps + 10, max_def_structs,
-        tr ? (d_bumps + 24) : nullptr,
+        (tr && gpu_dev_info().cc_major >= 7) ? (d_bumps + 24) : nullptr,
         d_def_inits, d_bumps + 17, max_def_inits,
         d_tu_giant_idx, d_pre_items, d_pre_cnts);
     if (tr) CUDA_CHECK(cudaEventRecord(de_3a));
@@ -4165,7 +4173,7 @@ void gpu_run_backend_arch_d(
     {
         static bool s_carveout_set = false;
         if (!s_carveout_set) {
-            cudaFuncSetAttribute(k_arch_d_decl_deferred_structs_fast, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            gpu_set_smem_carveout(k_arch_d_decl_deferred_structs_fast, 100);
             s_carveout_set = true;
         }
     }
@@ -4577,10 +4585,8 @@ void gpu_run_backend_arch_d(
         int v = atoi(cv_env);
         if (v >= 0 && v <= 100) parse_carveout = v;
     }
-    cudaFuncSetAttribute((const void*)parse_to_ir_plain(),
-                         cudaFuncAttributePreferredSharedMemoryCarveout, parse_carveout);
-    cudaFuncSetAttribute((const void*)parse_to_ir_asm(),
-                         cudaFuncAttributePreferredSharedMemoryCarveout, parse_carveout);
+    gpu_set_smem_carveout(parse_to_ir_plain(), parse_carveout);
+    gpu_set_smem_carveout(parse_to_ir_asm(), parse_carveout);
     uint32_t parse_wps = 20u;
     if (const char* wps_env = getenv("GPUCC_PARSE_WPS")) {
         int v = atoi(wps_env);

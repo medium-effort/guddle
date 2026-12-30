@@ -1032,13 +1032,16 @@ struct LexDevBuf {
         size_t bytes = count * sizeof(T);
         if (bytes == 0) bytes = 16;
         if (bytes > cap) {
-            if (ptr) CUDA_CHECK(cudaFree(ptr));
+            size_t extra = bytes - cap;
+            gpu_vram_grow_check(extra, "GpuLexCache");
+            if (ptr) { CUDA_CHECK(cudaFree(ptr)); gpu_vram_track_release(cap); }
             CUDA_CHECK(cudaMalloc(&ptr, bytes));
+            gpu_vram_track_alloc(bytes);
             cap = bytes;
         }
         return (T*)ptr;
     }
-    void release() { if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; } }
+    void release() { if (ptr) { cudaFree(ptr); gpu_vram_track_release(cap); ptr = nullptr; cap = 0; } }
 };
 
 struct GpuLexCache {
@@ -1047,12 +1050,12 @@ struct GpuLexCache {
     void init_events() {
         if (!e0) {
             CUDA_CHECK(cudaEventCreate(&e0));
-            cudaFuncSetAttribute(k_dfa_chunk_reduce, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            gpu_set_smem_carveout(k_dfa_chunk_reduce, 100);
             gpu_prefer_max_l1(k_lex_find_starts);
             gpu_prefer_max_l1(k_lex_count_chunks);
             gpu_prefer_max_l1(k_lex_classify_tokens);
             // 9.2KB SMEM -> 100KB SMEM carveout gives 10 blocks/SM * 4 warps = 40 warps/SM!
-            cudaFuncSetAttribute(k_lex_emit_chunks, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            gpu_set_smem_carveout(k_lex_emit_chunks, 100);
         }
         if (!e1) CUDA_CHECK(cudaEventCreate(&e1));
         if (!e2) CUDA_CHECK(cudaEventCreate(&e2));
@@ -1121,6 +1124,12 @@ inline void run_gpu_data_parallel_lexer(
     ts.total_tokens = total_tokens;
 
     if (total_tokens > ts.cap_tokens) {
+        uint64_t want_tokens = (uint64_t)total_tokens + ((uint64_t)total_tokens >> 3) + 65536ULL;
+        if (want_tokens > 0xFFFFFFFFu) want_tokens = 0xFFFFFFFFu;
+        size_t old_bytes = (uint64_t)ts.cap_tokens * 27ULL; // 1+4+4+8+2+4+4 bytes/token
+        size_t new_bytes = (size_t)want_tokens * 27ULL;
+        gpu_vram_grow_check(new_bytes > old_bytes ? new_bytes - old_bytes : new_bytes, "TokenStreamSoA");
+        if (old_bytes) gpu_vram_track_release(old_bytes);
         if (ts.d_kind) cudaFree(ts.d_kind);
         if (ts.d_off) cudaFree(ts.d_off);
         if (ts.d_len) cudaFree(ts.d_len);
@@ -1130,7 +1139,7 @@ inline void run_gpu_data_parallel_lexer(
         if (ts.d_depth) cudaFree(ts.d_depth);
         if (ts.d_line) cudaFree(ts.d_line);
         // Allocate 12.5% headroom so subsequent waves NEVER reallocate TokenStreamSoA!
-        ts.cap_tokens = total_tokens + (total_tokens >> 3) + 65536u;
+        ts.cap_tokens = (uint32_t)want_tokens;
         CUDA_CHECK(cudaMalloc(&ts.d_kind,  sizeof(uint8_t)  * ts.cap_tokens));
         CUDA_CHECK(cudaMalloc(&ts.d_off,   sizeof(uint32_t) * ts.cap_tokens));
         CUDA_CHECK(cudaMalloc(&ts.d_len,   sizeof(uint32_t) * ts.cap_tokens));
@@ -1138,6 +1147,7 @@ inline void run_gpu_data_parallel_lexer(
         CUDA_CHECK(cudaMalloc(&ts.d_flags, sizeof(uint16_t) * ts.cap_tokens));
         CUDA_CHECK(cudaMalloc(&ts.d_match, sizeof(uint32_t) * ts.cap_tokens));
         CUDA_CHECK(cudaMalloc(&ts.d_depth, sizeof(int32_t)  * ts.cap_tokens));
+        gpu_vram_track_alloc(new_bytes);
         ts.d_line = nullptr; // unused (saves ~400MB/wave on Linux!)
     }
 

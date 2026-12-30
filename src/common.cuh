@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include <string>
+#include <atomic>
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
     if (_err != cudaSuccess) { \
@@ -54,6 +55,134 @@ inline void gpu_prefer_max_l1(KernelT kernel) {
             cudaFuncAttributePreferredSharedMemoryCarveout,
             cudaSharedmemCarveoutMaxL1);
     }
+}
+
+template <typename KernelT>
+inline void gpu_set_smem_carveout(KernelT kernel, int percent) {
+    if (gpu_dev_info().cc_major >= 7) {
+        cudaFuncSetAttribute((const void*)kernel,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            percent);
+    }
+}
+
+__device__ __forceinline__ uint32_t gpu_warp_match_any(uint32_t mask, uint32_t value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return __match_any_sync(mask, value);
+#else
+    uint32_t out = 0u;
+    #pragma unroll
+    for (uint32_t src = 0u; src < 32u; src++) {
+        uint32_t other = __shfl_sync(0xFFFFFFFFu, value, (int)src);
+        if (other == value) out |= (1u << src);
+    }
+    return out & mask;
+#endif
+}
+
+__device__ __forceinline__ void gpu_spin_backoff(uint32_t ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(ns);
+#else
+    (void)ns;
+    __threadfence_block();
+#endif
+}
+
+// Dynamic VRAM budget: low-VRAM cards (<= 6 GiB) keep this process <= 2.5 GiB so the desktop
+// has headroom; 8 GiB+ cards use up to 75% of device memory and are not artificially throttled.
+inline std::atomic<size_t>& gpu_vram_tracked_counter() {
+    static std::atomic<size_t> c{0};
+    return c;
+}
+inline std::atomic<size_t>& gpu_vram_peak_counter() {
+    static std::atomic<size_t> p{0};
+    return p;
+}
+inline size_t gpu_vram_tracked_bytes() {
+    return gpu_vram_tracked_counter().load(std::memory_order_relaxed);
+}
+inline size_t gpu_vram_peak_bytes() {
+    return gpu_vram_peak_counter().load(std::memory_order_relaxed);
+}
+inline void gpu_vram_track_alloc(size_t bytes) {
+    if (!bytes) return;
+    size_t now = gpu_vram_tracked_counter().fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    size_t peak = gpu_vram_peak_counter().load(std::memory_order_relaxed);
+    while (now > peak && !gpu_vram_peak_counter().compare_exchange_weak(peak, now, std::memory_order_relaxed)) {}
+}
+inline void gpu_vram_track_release(size_t bytes) {
+    if (bytes) gpu_vram_tracked_counter().fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+inline size_t gpu_vram_budget_bytes() {
+    static size_t budget = []() -> size_t {
+        size_t total = gpu_dev_info().vram_bytes;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b == 0) total_b = total;
+        if (total_b <= (6ULL << 30)) {
+            size_t cap = (5ULL << 29); // 2.5 GiB
+            if (free_b > (256ULL << 20)) {
+                size_t usable = free_b - (256ULL << 20);
+                if (usable < cap) cap = usable;
+            }
+            if (cap < (256ULL << 20)) cap = (256ULL << 20);
+            return cap;
+        }
+        size_t cap = (total_b * 3ULL) / 4ULL;
+        if (free_b > (512ULL << 20)) {
+            size_t usable = free_b - (512ULL << 20);
+            if (usable < cap) cap = usable;
+        }
+        if (cap < (1ULL << 30)) cap = (1ULL << 30);
+        return cap;
+    }();
+    return budget;
+}
+
+inline bool gpu_low_vram() {
+    return gpu_dev_info().vram_bytes <= (6ULL << 30);
+}
+
+inline bool gpu_vram_grow_check(size_t extra_bytes, const char* what) {
+    if (extra_bytes == 0) return true;
+    size_t tracked = gpu_vram_tracked_bytes();
+    size_t budget = gpu_vram_budget_bytes();
+    bool over_budget = (extra_bytes > budget) || (tracked > budget - extra_bytes);
+    size_t free_b = 0, total_b = 0;
+    bool have_info = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b != 0);
+    bool low_vram_card = have_info && total_b <= (6ULL << 30);
+    // On low-VRAM WDDM cards let the driver fall back to shared memory for concurrent processes;
+    // the per-process budget above still keeps a single compile within 2.5 GiB.
+    bool over_free = have_info && !low_vram_card && (free_b < extra_bytes + (256ULL << 20));
+    if (over_budget || over_free) {
+        char msg[384];
+        if (over_budget) {
+            snprintf(msg, sizeof(msg),
+                     "GPU VRAM budget exceeded while growing %s (need %.1f MiB, tracked %.1f MiB, budget %.0f MiB); compile fewer files per wave (lower --batch-size)",
+                     what, extra_bytes / 1048576.0, tracked / 1048576.0, budget / 1048576.0);
+        } else {
+            snprintf(msg, sizeof(msg),
+                     "GPU VRAM exhausted while growing %s (need %.1f MiB, free %.1f MiB, budget %.0f MiB); compile fewer files per wave (lower --batch-size)",
+                     what, extra_bytes / 1048576.0, free_b / 1048576.0, budget / 1048576.0);
+        }
+        compile_fatal(msg);
+        return false;
+    }
+    return true;
+}
+
+inline bool gpu_vram_under_pressure(size_t extra_bytes = 0) {
+    size_t free_b = 0, total_b = 0;
+    bool have_info = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b != 0);
+    if (have_info) {
+        size_t safety = (total_b <= (6ULL << 30)) ? (192ULL << 20) : (384ULL << 20);
+        if (free_b < safety) return true;
+    }
+    size_t budget = gpu_vram_budget_bytes();
+    size_t high_water = budget - budget / 4; // release at 75% of budget
+    size_t tracked = gpu_vram_tracked_bytes();
+    return tracked + extra_bytes > high_water;
 }
 
 // ============================================================

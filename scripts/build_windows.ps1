@@ -55,6 +55,21 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 }
 
 # ---- nvcc ----
+$nvccCompat = @()
+$msvc_major = 0; $msvc_minor = 0
+if ($env:VCToolsVersion -match '^(\d+)\.(\d+)') {
+    $msvc_major = [int]$Matches[1]; $msvc_minor = [int]$Matches[2]
+} elseif (Get-Command cl.exe -ErrorAction SilentlyContinue) {
+    $cl_banner = (& cl.exe 2>&1 | Select-Object -First 1 | Out-String)
+    if ($cl_banner -match 'Version\s+(\d+)\.(\d+)') {
+        $cl_major = [int]$Matches[1]; $cl_minor = [int]$Matches[2]
+        if ($cl_major -eq 19) { $msvc_major = 14; $msvc_minor = $cl_minor }
+    }
+}
+if ($msvc_major -gt 14 -or ($msvc_major -eq 14 -and $msvc_minor -ge 50)) {
+    $nvccCompat += "-allow-unsupported-compiler"
+}
+
 $nvcc = (Get-Command nvcc.exe -ErrorAction SilentlyContinue).Source
 if (-not $nvcc -and $env:CUDA_PATH) {
     $cand = Join-Path $env:CUDA_PATH "bin\nvcc.exe"
@@ -87,7 +102,15 @@ $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 $target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
 Write-Host "gpu2exe build: $Arch, $nvcc"
 
-$common = $target + @("-std=c++17",
+# Each split ptxas job needs roughly 1-2 GB; several units already compile in parallel,
+# so avoid a nested split-compile storm when free RAM is limited.
+$freeGb = 0
+try {
+    $freeGb = [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB)
+} catch { $freeGb = 0 }
+if ($freeGb -gt 0 -and $freeGb -lt 16 -and $Jobs -gt 1) { $Jobs = 1 }
+
+$common = $target + $nvccCompat + @("-std=c++17",
             "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",
             "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
             "-diag-suppress=177,550")
@@ -111,9 +134,38 @@ $units = @(
     @{ name = "host_info"; ext = ".cpp"; flags = @("-O2", "-DGPU2EXE_BUILT_FOR=$($Arch -join '/')") }
 )
 
-# Any header change rebuilds every unit.
-$hdrTime = (Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", ".hpp" } |
-            Measure-Object -Property LastWriteTime -Maximum).Maximum
+# Per-unit recursive local #include "..." dependency graph (only affected units rebuild).
+function Get-LocalIncludeSet {
+    param([string]$SourcePath, [string]$SrcDir)
+    $seen = @{}
+    $deps = New-Object System.Collections.Generic.List[string]
+    $sourceFull = (Resolve-Path -LiteralPath $SourcePath).Path
+    $seen[$sourceFull] = $true
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($sourceFull)
+    while ($stack.Count -gt 0) {
+        $file = $stack.Pop()
+        if (-not (Test-Path -LiteralPath $file)) { continue }
+        $lines = [System.IO.File]::ReadAllLines($file, [System.Text.UTF8Encoding]::new($false))
+        foreach ($line in $lines) {
+            if ($line -match '^\s*#\s*include\s*"([^"]+)"') {
+                $inc = $Matches[1]
+                $dir = Split-Path -Parent $file
+                $cand = Join-Path $dir $inc
+                if (-not (Test-Path -LiteralPath $cand)) { $cand = Join-Path $SrcDir $inc }
+                if (Test-Path -LiteralPath $cand) {
+                    $full = (Resolve-Path -LiteralPath $cand).Path
+                    if (-not $seen.ContainsKey($full)) {
+                        $seen[$full] = $true
+                        $deps.Add($full)
+                        $stack.Push($full)
+                    }
+                }
+            }
+        }
+    }
+    return $deps
+}
 
 $procs = @()
 foreach ($u in $units) {
@@ -123,7 +175,12 @@ foreach ($u in $units) {
     if ($Only) { if ($Only -notcontains $u.name) { continue } }
     elseif (-not $Clean -and (Test-Path $obj)) {
         $ot = (Get-Item $obj).LastWriteTime
-        if ($ot -gt (Get-Item $cu).LastWriteTime -and $ot -gt $hdrTime) { Write-Host "  up to date: $($u.name)"; continue }
+        $newestDep = (Get-Item -LiteralPath $cu).LastWriteTime
+        foreach ($dep in @(Get-LocalIncludeSet -SourcePath $cu -SrcDir $src)) {
+            $dt = (Get-Item -LiteralPath $dep).LastWriteTime
+            if ($dt -gt $newestDep) { $newestDep = $dt }
+        }
+        if ($ot -gt $newestDep) { Write-Host "  up to date: $($u.name)"; continue }
     }
     # Only the file name, not its path: it ends up in error messages, and nobody else needs the folders of this computer.
     $nvArgs = @($common + $u.flags + @("-c", (Split-Path -Leaf $cu), "-o", "`"$obj`""))

@@ -20,3 +20,7 @@ demo/work/
 .env*
 *.key
 *.pem
+
+.agents/
+.projectmem/
+.codegraph/

@@ -274,13 +274,16 @@ struct IdxDevBuf {
         size_t bytes = count * sizeof(T);
         if (bytes == 0) bytes = 16;
         if (bytes > cap) {
-            if (ptr) CUDA_CHECK(cudaFree(ptr));
+            size_t extra = bytes - cap;
+            gpu_vram_grow_check(extra, "GpuIdxCache");
+            if (ptr) { CUDA_CHECK(cudaFree(ptr)); gpu_vram_track_release(cap); }
             CUDA_CHECK(cudaMalloc(&ptr, bytes));
+            gpu_vram_track_alloc(bytes);
             cap = bytes;
         }
         return (T*)ptr;
     }
-    void release() { if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; } }
+    void release() { if (ptr) { cudaFree(ptr); gpu_vram_track_release(cap); ptr = nullptr; cap = 0; } }
 };
 
 struct GpuIdxCache {

@@ -6875,10 +6875,12 @@ struct FuncCompilerT {
         }
 
         // 5. Save any callee-saved registers used or clobbered by this asm block into [rbp - slot] (RSP untouched!)
-        static const uint8_t CALLEE_R[5] = {RBX, R12, R13, R14, R15};
+        // Win64 also makes RSI and RDI non-volatile; SysV treats them as caller-saved.
+        static const uint8_t CALLEE_R[7] = {RBX, R12, R13, R14, R15, RSI, RDI};
+        const int n_callee = WIN64_ABI ? 7 : 5;
         uint32_t touch_mask = used_regs | clobber_mask;
-        int32_t csave_slot[5] = {0, 0, 0, 0, 0};
-        for (int r = 0; r < 5; r++) {
+        int32_t csave_slot[7] = {0, 0, 0, 0, 0, 0, 0};
+        for (int r = 0; r < n_callee; r++) {
             if (touch_mask & (1u << CALLEE_R[r])) {
                 csave_slot[r] = alloc_stack(8, 8);
                 a.mov_mr64(RBP, csave_slot[r], CALLEE_R[r]);
@@ -7370,7 +7372,7 @@ struct FuncCompilerT {
         }
 
         // 10. Restore callee-saved registers!
-        for (int r = 0; r < 5; r++) {
+        for (int r = 0; r < n_callee; r++) {
             if (touch_mask & (1u << CALLEE_R[r])) {
                 a.mov_rm64(CALLEE_R[r], RBP, csave_slot[r]);
             }

@@ -151,6 +151,7 @@ struct GpuPchContext {
     void*    d_slab_cdata  = nullptr;
     void*    d_slab_asmtxt = nullptr;
     std::vector<char> h_pch_src;      // Host copy of pch_ts.d_src for rare FullGAS fallback
+    size_t   slab_bytes = 0;          // tracked VRAM size of the Multi-PCH slab
 };
 
 void gpu_arch_d_release_pool();

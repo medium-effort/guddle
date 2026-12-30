@@ -2258,7 +2258,6 @@ __device__ __noinline__ void optimize_function(const FuncJob& fj, const TuEnv* e
     uint32_t has_asm = 0u, has_setjmp = 0u;
     for (uint32_t i = lane; i < n; i += W) {
         const uint8_t op = ops[i].op;
-        ops[i].flags &= SEGMENT;
         if (op == IR_RET) ops[i].r1 = returns;
         if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) has_asm = 1u;
         else if (op == IR_CALL_SYM && (uint32_t)ops[i].imm < env.num_syms) {
@@ -2268,14 +2267,18 @@ __device__ __noinline__ void optimize_function(const FuncJob& fj, const TuEnv* e
     }
     const bool any_asm = T::any(has_asm != 0u), any_setjmp = T::any(has_setjmp != 0u);
     T::sync();
-    if (any_asm) return;
-    for (uint32_t i = lane; i < n; i += W) {
-        if (ops[i].op == IR_CLABEL) ops[i].op = IR_NOP; // only inline assembly needs the names of labels
-    }
+    for (uint32_t i = lane; i < n; i += W) ops[i].flags &= SEGMENT;
     T::sync();
+    if (!any_asm) {
+        for (uint32_t i = lane; i < n; i += W) {
+            if (ops[i].op == IR_CLABEL) ops[i].op = IR_NOP; // only inline assembly needs the names of labels
+        }
+        T::sync();
+    }
 
     T z{ops, scratch, blocks, n, lane, n, passes, 0u, 0u, false, false, 0u, 0u, ws, tab};
     z.mark_targets();
+    if (any_asm) return; // keep inline asm and recomputed branch-target labels
     z.split_work();
     auto round = [&]() {
         z.find_live();
