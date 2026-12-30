@@ -264,8 +264,58 @@ private:
     std::vector<PendingThunk> pending_thunks_;
     std::unordered_map<uint64_t, uint32_t> thunk_index_;
 
-    std::string decode_string_tokens(uint32_t first_tok, uint32_t count) const {
+    int string_unit_bytes(u32 t) {
+        u32 k = ty(nocv(t)).k;
+        if (k != K_ARR && k != K_UARR) return 1;
+        u32 el = nocv(ty(nocv(t)).a);
+        u32 ek = ty(el).k;
+        if (ek == K_WCHAR || ek == K_CHAR16) return 2;
+        if (ek == K_CHAR32) return 4;
+        return 1;
+    }
+    std::string decode_string_tokens(uint32_t first_tok, uint32_t count, int unit_bytes = 1) const {
         std::string out;
+        auto put_unit = [&](uint32_t v) {
+            for (int b = 0; b < unit_bytes; b++) out.push_back((char)((v >> (8 * b)) & 0xFF));
+        };
+        auto put_cp = [&](uint32_t v) {
+            if (unit_bytes == 1) {
+                if (v < 0x80u) out.push_back((char)v);
+                else if (v < 0x800u) {
+                    out.push_back((char)(0xC0u | (v >> 6)));
+                    out.push_back((char)(0x80u | (v & 0x3Fu)));
+                } else if (v < 0x10000u) {
+                    out.push_back((char)(0xE0u | (v >> 12)));
+                    out.push_back((char)(0x80u | ((v >> 6) & 0x3Fu)));
+                    out.push_back((char)(0x80u | (v & 0x3Fu)));
+                } else {
+                    out.push_back((char)(0xF0u | (v >> 18)));
+                    out.push_back((char)(0x80u | ((v >> 12) & 0x3Fu)));
+                    out.push_back((char)(0x80u | ((v >> 6) & 0x3Fu)));
+                    out.push_back((char)(0x80u | (v & 0x3Fu)));
+                }
+                return;
+            }
+            if (unit_bytes == 2) {
+                if (v < 0x10000u) { put_unit(v); return; }
+                v -= 0x10000u;
+                put_unit(0xD800u | (v >> 10));
+                put_unit(0xDC00u | (v & 0x3FFu));
+                return;
+            }
+            put_unit(v);
+        };
+        auto put_utf8 = [&](const char* s, uint32_t& p, uint32_t n) {
+            unsigned char c = (unsigned char)s[p++];
+            if (c < 0x80u) { put_cp(c); return; }
+            uint32_t v = 0; int need = 0;
+            if ((c & 0xE0u) == 0xC0u) { v = c & 0x1Fu; need = 1; }
+            else if ((c & 0xF0u) == 0xE0u) { v = c & 0x0Fu; need = 2; }
+            else if ((c & 0xF8u) == 0xF0u) { v = c & 0x07u; need = 3; }
+            else { put_cp(c); return; }
+            while (need-- > 0 && p < n && ((unsigned char)s[p] & 0xC0u) == 0x80u) v = (v << 6) | ((unsigned char)s[p++] & 0x3Fu);
+            put_cp(v);
+        };
         for (uint32_t i = 0; i < count && first_tok + i < D->ntok; i++) {
             const Tok& t = tk(first_tok + i);
             const char* s = D->src + t.off;
@@ -279,28 +329,36 @@ private:
                 std::string delim(s + d0, d1 - d0), closer = ")" + delim + "\"";
                 uint32_t c0 = d1 + 1;
                 size_t epos = std::string(s + c0, n - c0).find(closer);
-                out.append(s + c0, epos == std::string::npos ? n - c0 : epos);
+                uint32_t end = (uint32_t)(epos == std::string::npos ? n : c0 + epos);
+                while (c0 < end) {
+                    if (unit_bytes == 1) out.push_back(s[c0++]);
+                    else put_utf8(s, c0, end);
+                }
                 continue;
             }
             p++;
             while (p < n) {
                 unsigned char c = (unsigned char)s[p++];
                 if (c == '"') break;
-                if (c != '\\') { out.push_back((char)c); continue; }
+                if (c != '\\') {
+                    if (unit_bytes == 1) out.push_back((char)c);
+                    else { --p; put_utf8(s, p, n); }
+                    continue;
+                }
                 if (p >= n) break;
                 char e = s[p++];
                 switch (e) {
-                case 'n': out.push_back('\n'); break;
-                case 't': out.push_back('\t'); break;
-                case 'r': out.push_back('\r'); break;
-                case 'a': out.push_back('\a'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'v': out.push_back('\v'); break;
-                case '\\': out.push_back('\\'); break;
-                case '\'': out.push_back('\''); break;
-                case '"': out.push_back('"'); break;
-                case '?': out.push_back('?'); break;
+                case 'n': put_cp('\n'); break;
+                case 't': put_cp('\t'); break;
+                case 'r': put_cp('\r'); break;
+                case 'a': put_cp('\a'); break;
+                case 'b': put_cp('\b'); break;
+                case 'f': put_cp('\f'); break;
+                case 'v': put_cp('\v'); break;
+                case '\\': put_cp('\\'); break;
+                case '\'': put_cp('\''); break;
+                case '"': put_cp('"'); break;
+                case '?': put_cp('?'); break;
                 case 'x': {
                     unsigned v = 0; int k = 0;
                     while (p < n) {
@@ -311,7 +369,7 @@ private:
                         else break;
                         v = v * 16u + d; p++; k++;
                     }
-                    if (k) out.push_back((char)(v & 0xFF));
+                    if (k) { if (unit_bytes == 1) out.push_back((char)(v & 0xFF)); else put_unit(v); }
                     break;
                 }
                 case 'u':
@@ -326,20 +384,7 @@ private:
                         else break;
                         v = v * 16u + d; p++; k++;
                     }
-                    if (v < 0x80u) out.push_back((char)v);
-                    else if (v < 0x800u) {
-                        out.push_back((char)(0xC0u | (v >> 6)));
-                        out.push_back((char)(0x80u | (v & 0x3Fu)));
-                    } else if (v < 0x10000u) {
-                        out.push_back((char)(0xE0u | (v >> 12)));
-                        out.push_back((char)(0x80u | ((v >> 6) & 0x3Fu)));
-                        out.push_back((char)(0x80u | (v & 0x3Fu)));
-                    } else {
-                        out.push_back((char)(0xF0u | (v >> 18)));
-                        out.push_back((char)(0x80u | ((v >> 12) & 0x3Fu)));
-                        out.push_back((char)(0x80u | ((v >> 6) & 0x3Fu)));
-                        out.push_back((char)(0x80u | (v & 0x3Fu)));
-                    }
+                    put_cp(v);
                     break;
                 }
                 default:
@@ -348,15 +393,15 @@ private:
                         while (k < 3 && p < n && s[p] >= '0' && s[p] <= '7') {
                             v = v * 8u + (unsigned)(s[p++] - '0'); k++;
                         }
-                        out.push_back((char)(v & 0xFF));
+                        if (unit_bytes == 1) out.push_back((char)(v & 0xFF)); else put_unit(v);
                     } else {
-                        out.push_back(e);
+                        put_cp((unsigned char)e);
                     }
                     break;
                 }
             }
         }
-        out.push_back('\0');
+        for (int b = 0; b < unit_bytes; b++) out.push_back('\0');
         return out;
     }
 
@@ -1505,7 +1550,7 @@ private:
             break;
         case X_STR: {
             if (!x.a || x.a >= D->ntok) { ok = gap(f, "X_STR", "bad string token"); break; }
-            std::string bytes = decode_string_tokens(x.a, x.b);
+            std::string bytes = decode_string_tokens(x.a, x.b, string_unit_bytes(x.t));
             uint32_t sid = sym_string(n, bytes);
             emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sid, 0);
             ok = true;
@@ -1533,9 +1578,10 @@ private:
     bool load_address_value(FnCtx& f, u32 t) {
         if (!t) return true; // vptr-ish access, leave address in RAX
         if (ty(nocv(t)).k == K_FUNC) return true; // function designator decays to its address
-        if (is_float(t) || is_class(t) || is_arr(t) || ty(nocv(t)).k == K_LREF || ty(nocv(t)).k == K_RREF) {
+        if (isref(t)) { emit(f, IR_MOV_RM64, RAX, RAX, 0, 0); return true; } // reference value is the stored referent address
+        if (is_float(t) || is_class(t) || is_arr(t)) {
             if (is_float(t)) return load_scalar_from(f, t, RAX, 0);
-            return true; // class/array/reference value is its address
+            return true; // class/array value is its address
         }
         return load_scalar_from(f, t, RAX, 0);
     }
@@ -1590,7 +1636,7 @@ private:
             break;
         }
         case X_STR: {
-            std::string bytes = decode_string_tokens(x.a, x.b);
+            std::string bytes = decode_string_tokens(x.a, x.b, string_unit_bytes(x.t));
             uint32_t sid = sym_string(n, bytes);
             emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sid, 0);
             ok = true;
@@ -1666,7 +1712,7 @@ private:
             break;
         case X_VPTR:
             ok = lower_addr(f, x.a);
-            if (ok) ok = load_scalar_from(f, K_PTR, RAX, 0);
+            if (ok) { emit(f, IR_MOV_RM64, RAX, RAX, 0, 0); ok = true; }
             break;
         case X_UN:
             ok = lower_unary(f, n);
@@ -2368,9 +2414,9 @@ private:
             u32 at = nd(q).t;
             if (nd(q).op == X_CAST && at == 0 && nd(q).a) {
                 at = nd(nd(q).a).t;
-                if (!at && nd(nd(q).a).op == X_FN) at = K_PTR;
+                if (!at && nd(nd(q).a).op == X_FN) at = K_ULLONG; // pointer-sized value; K_PTR is a kind, not a type id
             }
-            if (!at && nd(q).op == X_FN) at = K_PTR;
+            if (!at && nd(q).op == X_FN) at = K_ULLONG;
             if (!at) return gap(f, "X_CALL", "call argument has no type (node " + op_name(nd(q).op) +
                 (nd(q).a ? ", inner " + op_name(nd(nd(q).a).op) : std::string()) + ")");
             if (is_float(at) && base_kind(at) == K_LDOUBLE) return gap(f, "long-double", "long double argument is not supported");
@@ -2408,7 +2454,10 @@ private:
                 if (base_kind(at) == K_FLOAT) emit(f, IR_MOVSS_MX, RBP, XMM0, (uint64_t)off, 0);
                 else emit(f, IR_MOVSD_MX, RBP, XMM0, (uint64_t)off, 0);
             } else if (is_class(at) || is_arr(at)) {
-                if (arg_large[i]) {
+                if (is_class(at) && by_ptr(at)) {
+                    // Non-trivial classes travel by hidden pointer to the object built by the caller.
+                    emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)off, 0);
+                } else if (arg_large[i]) {
                     int64_t toff = alloc_calltemp(f, arg_sizes[i], 16);
                     emit_mov_rr64(f, RDX, RAX); // source object address
                     emit_lea(f, RCX, RBP, toff);
@@ -2900,7 +2949,7 @@ private:
                 }
                 emit(f, IR_MOV_MR64, RBP, GP_ARG[pos], (uint64_t)slot_off, 0);
             } else {
-                int64_t src = 16 + 8 * (pos - 4);
+                int64_t src = 16 + 8 * pos; // return address + saved rbp, 32-byte home area, then stack args
                 emit(f, IR_MOV_RM64, RAX, RBP, (uint64_t)src, 0);
                 emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)slot_off, 0);
             }
@@ -2915,7 +2964,7 @@ private:
             if (pos < 4) {
                 emit(f, IR_MOV_MR64, RBP, GP_ARG[pos], (uint64_t)f.self_off, 0);
             } else {
-                emit(f, IR_MOV_RM64, RAX, RBP, (uint64_t)(16 + 8 * (pos - 4)), 0);
+                emit(f, IR_MOV_RM64, RAX, RBP, (uint64_t)(16 + 8 * pos), 0);
                 emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)f.self_off, 0);
             }
             pos++;
@@ -2948,7 +2997,7 @@ private:
                     if (base_kind(v.t) == K_FLOAT) emit(f, IR_MOVSS_MX, RBP, xr, (uint64_t)slot_off, 0);
                     else emit(f, IR_MOVSD_MX, RBP, xr, (uint64_t)slot_off, 0);
                 } else {
-                    int64_t src = 16 + 8 * (pos - 4);
+                    int64_t src = 16 + 8 * pos;
                     emit(f, IR_MOV_RM64, RAX, RBP, (uint64_t)src, 0);
                     emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)slot_off, 0);
                 }
@@ -3331,8 +3380,8 @@ private:
             const int64_t disp = (int64_t)imm;
             if (disp < 0) {
                 if (-disp > frame) add_err(r, "op " + std::to_string(i) + ": RBP displacement outside frame");
-            } else if (disp >= 16 && disp <= 16 + STACK_ARG_BYTES) {
-                // incoming stack arguments live above the return address and saved RBP
+            } else if (disp >= 16 && disp <= 16 + 8 * (int64_t)ARGSTAGE_SLOTS) {
+                // incoming stack arguments live above the return address, saved RBP and 32-byte home area
             } else {
                 add_err(r, "op " + std::to_string(i) + ": unexpected positive RBP displacement");
             }

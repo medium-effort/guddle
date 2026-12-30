@@ -8,6 +8,7 @@ Uses build/front.cpu.exe --ir-bundle and build/gpu2exe.exe --from-ir. No C text 
 """
 import argparse
 import concurrent.futures as cf
+import ctypes
 import hashlib
 import os
 import subprocess
@@ -101,6 +102,8 @@ def main():
             print("missing %s" % f, file=sys.stderr)
             return 2
     WORK.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)  # no crash dialog for failing test exes
     env = msvc_env()
     os.environ["PATH"] = env.get("Path", env.get("PATH", ""))
     tests = [t for t in sorted((HERE / "tests").glob("*.cpp")) if not t.stem.startswith("x_")]
