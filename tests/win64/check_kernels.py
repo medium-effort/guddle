@@ -11,10 +11,50 @@ import os
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def info_archs(file):
+    try:
+        out = subprocess.run([file, "--info"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"built with CUDA \S+ for (\S+)", out)
+    if not found or not re.fullmatch(r"sm_\d+(?:/sm_\d+)*", found[1]):
+        return None
+    return [int(x) for x in re.findall(r"\d+", found[1])]
+
+
+def cubin_archs(data):
+    archs, i = [], data.find(b"\x50\xed\x55\xba")
+    while i >= 0:
+        version, hsize, size = struct.unpack_from("<HHQ", data, i + 4) if i + 16 <= len(data) else (0, 0, 0)
+        end = i + hsize + size
+        if version == 1 and hsize == 16 and end <= len(data):
+            pos = i + hsize
+            while pos < end:
+                if pos + 0x20 > end:
+                    return None
+                kind, _, hdr = struct.unpack_from("<HHI", data, pos)
+                padded = struct.unpack_from("<Q", data, pos + 8)[0]
+                if kind not in (1, 2) or hdr < 0x20 or hdr > end - pos or padded > end - pos - hdr:
+                    return None
+                if kind == 2:
+                    archs.append(struct.unpack_from("<I", data, pos + 0x1c)[0])
+                pos += hdr + padded
+            i = data.find(b"\x50\xed\x55\xba", end)
+        else:
+            i = data.find(b"\x50\xed\x55\xba", i + 1)
+    j = data.find(b"\x7fELF")
+    while j >= 0:
+        if j + 52 <= len(data) and data[j + 4] == 2 and data[j + 5] == 1 and struct.unpack_from("<H", data, j + 18)[0] == 190:
+            archs.append((struct.unpack_from("<I", data, j + 48)[0] >> 16) & 0xFF)
+        j = data.find(b"\x7fELF", j + 4)
+    return archs or None
 
 
 def cuobjdump():
@@ -47,6 +87,16 @@ def borrowed(code):
 
 def main():
     file = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "build" / "gpu2exe.exe")
+    default = pathlib.Path(file).resolve() == (ROOT / "build" / "gpu2exe.exe").resolve()
+    archs = info_archs(file) if default else None
+    if archs is None:
+        try:
+            archs = cubin_archs(pathlib.Path(file).read_bytes())
+        except OSError:
+            archs = None
+    if archs and all(0 < a < 70 for a in archs):
+        print(f"SKIP {file}: cubins are {', '.join(f'sm_{a}' for a in sorted(set(archs)))}; BMOV/BSYNC check applies to sm_70+")
+        return 0
     run = subprocess.Popen([cuobjdump(), "-sass", file], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
     count = bad = 0
     for name, code in kernels(run.stdout):
