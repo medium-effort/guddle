@@ -1,9 +1,12 @@
 <#
 .SYNOPSIS
-  Builds gpu2exe for several generations of graphics cards and packs it into a zip that works without the CUDA Toolkit.
+  Packs gpu2exe into a zip that works without the CUDA Toolkit.
 .DESCRIPTION
-  Output: build\release\gpu2exe-<Version>-windows-x64.zip. Takes much longer than a normal build.
-  sm_75 is for RTX 20 and GTX 16 cards, sm_86 for RTX 30 and 40, sm_120 for RTX 50.
+  Builds everything for several generations of graphics cards first, which takes much longer than a normal build:
+  sm_75 is for RTX 20 and GTX 16 cards, sm_86 for RTX 30 and 40, sm_120 for RTX 50. The zip has the same folders as the
+  repository, so all commands in the README work in it. Output: build\gpu2exe-<Version>-windows-x64.zip
+.PARAMETER SkipBuild
+  Packs what is in build now, for example after running the tests on it.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.0
 #>
@@ -15,24 +18,30 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$work = Join-Path $root "build\release"
-$name = "gpu2exe-$Version-windows-x64"
-$out = Join-Path $work $name
-New-Item -ItemType Directory -Force $work | Out-Null
-# The program expects its headers next to itself or one folder up.
-foreach ($d in "include", "mingw") {
-    if (Test-Path "$work\$d") { Remove-Item -Recurse -Force "$work\$d" }
-    Copy-Item -Recurse (Join-Path $root $d) "$work\$d"
+$build = Join-Path $root "build"
+if (-not $SkipBuild) {
+    & (Join-Path $PSScriptRoot "build_windows.ps1") -Arch $Arch -Jobs $Jobs -Clean
+    & (Join-Path $root "cxx\build.ps1") -Arch $Arch
+    if ($LASTEXITCODE -ne 0) { throw "The C++ front end was not built" }
 }
-if (-not $SkipBuild) { & (Join-Path $PSScriptRoot "build_windows.ps1") -Arch $Arch -Jobs $Jobs -BuildDir "build\release" }
-
-if (Test-Path $out) { Remove-Item -Recurse -Force $out }
-New-Item -ItemType Directory $out | Out-Null
-Copy-Item "$work\gpu2exe.exe", "$work\gpu2exe_rt.lib", (Join-Path $root "LICENSE") $out
-Copy-Item -Recurse "$work\include", "$work\mingw" $out
-Copy-Item -Recurse (Join-Path $root "packaging\*") $out
+$programs = "gpu2exe.exe", "gpu2exe_rt.lib", "front.exe" | ForEach-Object { Join-Path $build $_ }
+# The folders of this computer do not belong in a public file.
+foreach ($f in $programs) {
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)).IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw "$f contains the path of your user folder"
+    }
+}
+$name = "gpu2exe-$Version-windows-x64"
+$out = Join-Path $build $name
 $zip = "$out.zip"
+if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 if (Test-Path $zip) { Remove-Item $zip }
+New-Item -ItemType Directory "$out\build", "$out\cxx" | Out-Null
+Copy-Item $programs "$out\build"
+Copy-Item (Join-Path $root "LICENSE") $out
+Copy-Item (Join-Path $root "cxx\cpp2exe.ps1") "$out\cxx"
+Copy-Item -Recurse (Join-Path $root "include"), (Join-Path $root "mingw") $out
+Copy-Item -Recurse (Join-Path $root "packaging\*") $out
 Compress-Archive -Path $out -DestinationPath $zip -CompressionLevel Optimal
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-Write-Host ("{0}: {1:N1} MB, SHA-256 {2}" -f $zip, ((Get-Item $zip).Length / 1MB), $hash)
+Remove-Item -Recurse -Force $out
+Write-Host ("{0}: {1:N1} MB, SHA-256 {2}" -f $zip, ((Get-Item $zip).Length / 1MB), (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())

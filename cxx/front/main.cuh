@@ -15,7 +15,7 @@ static constexpr u32 ROOMS = 4096, ROOM = 65536; // how many threads read expres
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/scan.h>
 #include <thrust/sort.h>
-#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); fflush(stderr); _Exit(9); } } while (0)
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "CUDA error in %s, line %d: %s\n", __func__, __LINE__, cudaGetErrorString(e_)); fflush(stderr); _Exit(9); } } while (0)
 template <class F> __global__ void k_run(F f, u32 from, u32 n) { const u32 i = from + blockIdx.x * blockDim.x + threadIdx.x; if (i < n) f(i); }
 #endif
 

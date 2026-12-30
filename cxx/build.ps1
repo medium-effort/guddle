@@ -1,10 +1,12 @@
 <#
 .SYNOPSIS
   Builds the C++ front end: cxx\front.cu -> build\front.exe. -Name prototype builds the first, small one.
+.PARAMETER Arch
+  Several, separated by commas, make a program for more than one generation of cards: sm_75,sm_86,sm_120.
 .PARAMETER HostOnly
   Builds only the CPU version with cl. Takes seconds, for finding mistakes.
 #>
-param([string]$Name = "front", [string]$Arch = "sm_86", [switch]$HostOnly)
+param([string]$Name = "front", [string[]]$Arch = "sm_86", [switch]$HostOnly)
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUDE) {
@@ -25,6 +27,10 @@ if ($HostOnly) {
                 Sort-Object { [version]($_.Name.TrimStart('v')) } -Descending | Select-Object -First 1 -ExpandProperty FullName }
         $nvcc = Join-Path $tk "bin\nvcc.exe"
     }
-    & $nvcc -O2 -std=c++17 "-arch=$Arch" --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$PSScriptRoot\$Name.cu"
+    $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
+    $target = @(if ($Arch.Count -eq 1) { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_', 'compute_'),code=$_" } })
+    Push-Location $PSScriptRoot # only the file name: the program should not contain the folders of this computer
+    try { & $nvcc -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$Name.cu"; $code = $LASTEXITCODE } finally { Pop-Location }
+    exit $code
 }
 exit $LASTEXITCODE

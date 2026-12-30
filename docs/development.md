@@ -22,6 +22,9 @@ The parts compile at the same time, so a full build takes about 2 minutes. To re
 powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only optimize,main"
 ```
 
+`-Arch sm_75,sm_86,sm_120` makes one program for RTX 20 to 50 cards. `scripts/package_release.ps1` does that and packs a zip
+that works without the CUDA Toolkit.
+
 `-Only` does not notice changed headers. `gpu_ir.cuh` and `gpu_x86_enc.cuh` are used by `arch_d`, `inline_calls` and `optimize`,
 `common.cuh` by all.
 
