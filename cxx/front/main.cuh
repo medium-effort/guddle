@@ -162,6 +162,7 @@ struct NotZero { const u32* p; HD bool operator()(u32 i) const { return p[i] != 
 
 struct Front {
     u32 waves = 0, show = 12, stack = 0; // show: most messages to print; stack: for tests, how much of the stack may be used
+    bool export_all = false; // library/TU mode: also emit out-of-line class member definitions and static member variables
     Machine m; Db h{}; Db* d = nullptr; std::string text, file; u32 items = 0;
     bool open(const char* path) {
         FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", path); return false; }
@@ -295,7 +296,7 @@ struct Front {
             if (x.flags & F_LAMBDA) continue; if (x.kind == E_FUNC && x.body && !(x.flags & F_STATIC)) n.ent = (i32)i; else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) n.ent = (i32)i | EMIT; else continue; if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size(); seed.push_back(n);
         }
         const bool lib = !mn; // library/TU mode: emit all externally visible definitions without main
-        if (lib) { // also emit out-of-line member definitions and static member variables defined in this TU
+        if (lib && export_all) { // also emit out-of-line member definitions and static member variables defined in this TU
             Core cx; cx.D = d;
             auto outer_is_name = [&](u32 name, u64 h) -> bool {
                 u32 q = name; if (cx.isp(q - 1, '~')) q--; if (!cx.isp(q - 1, COLONS)) return false; q -= 2;

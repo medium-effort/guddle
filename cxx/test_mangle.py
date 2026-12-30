@@ -73,7 +73,7 @@ def our_names(src, env):
     if p.returncode != 0 or not p.stdout:
         return None, "cl /E failed: " + p.stderr.decode("utf-8", "replace")[:200]
     pre.write_bytes(p.stdout)
-    code, log = run([BUILD / "front.cpu.exe", "--cpu", "--all", pre, out], env, 45)
+    code, log = run([BUILD / "front.cpu.exe", "--cpu", "--all", "--export-all", pre, out], env, 45)
     if code != 0 or not out.exists():
         return None, "front failed (%d): %s" % (code, log.strip()[:300])
     text = out.read_text(encoding="utf-8", errors="replace")

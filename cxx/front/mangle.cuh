@@ -45,6 +45,69 @@
         struct Op { u64 h; const char* n; }; const Op l[] = { { '=', "?4" }, { P2('>', '>'), "?5" }, { P2('<', '<'), "?6" }, { '!', "?7" }, { P2('=', '='), "?8" }, { P2('!', '='), "?9" }, { '[', "?A" }, { ARROW, "?C" }, { '*', "?D" }, { P2('+', '+'), "?E" }, { P2('-', '-'), "?F" }, { '-', "?G" }, { '+', "?H" }, { '&', "?I" }, { '/', "?K" }, { '%', "?L" }, { '<', "?M" }, { P2('<', '='), "?N" }, { '>', "?O" }, { P2('>', '='), "?P" }, { '(', "?R" }, { '~', "?S" }, { '^', "?T" }, { '|', "?U" }, { P2('+', '='), "?Y" }, { P2('-', '='), "?Z" } };
         for (const Op& o : l) if (h_oper(o.h) == x.h) { s(o.n); return; } err(x.name, "this operator has no name outside this file yet");
     }
+    HD bool m_ok_args(u32 l) const {
+        for (u32 i = 0; i < ln(l); i++) {
+            const u32 t = li(l, i); const Type x = ty(t);
+            if (x.k == K_PACK) { if (ln(x.list) && !m_ok_args(x.list)) return false; continue; }
+            if (x.k == K_VALUE) continue;
+            if (x.k == K_TMPL) { if (!m_ok_cls((i32)x.a, x.own, 0)) return false; continue; }
+            if (x.k == K_CV) { if (!m_ok_type(x.a)) return false; continue; }
+            if (x.k == K_FUNC) { if (!m_ok_func(t)) return false; continue; }
+            if (is_arr(t)) { if (!m_ok_type(t)) return false; continue; }
+            if (!m_ok_type(t)) return false;
+        }
+        return true;
+    }
+    HD bool m_ok_cls(i32 e, u32 own, u32 list) const {
+        if (e < 0 || (en(e).flags & F_LAMBDA)) return false;
+        if (list && !m_ok_args(list)) return false;
+        if (own) { const Type o = ty(nocv(own)); return o.k == K_CLASS && m_ok_cls((i32)o.a, o.own, o.list); }
+        if (en(e).parent >= 0) return m_ok_cls(en(e).parent, 0, 0);
+        return true;
+    }
+    HD bool m_ok_type(u32 t) const {
+        const Type x = ty(t);
+        switch (x.k) {
+        case K_VOID: case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: case K_CHAR8: case K_WCHAR: case K_CHAR16: case K_CHAR32:
+        case K_SHORT: case K_USHORT: case K_INT: case K_UINT: case K_LONG: case K_ULONG: case K_LLONG: case K_ULLONG:
+        case K_FLOAT: case K_DOUBLE: case K_LDOUBLE: case K_NULLPTR: return true;
+        case K_CV: if ((x.n & 1) && ty(x.a).k == K_PTR) return m_ok_ptr(x.a); return m_ok_type(x.a);
+        case K_PTR: case K_LREF: case K_RREF: return m_ok_ptr(t);
+        case K_ENUM: return m_ok_cls((i32)x.a, x.own, 0);
+        case K_CLASS: return !(en((i32)x.a).flags & F_LAMBDA) && m_ok_cls((i32)x.a, x.own, x.list);
+        case K_ARR: return m_ok_type(x.a);
+        default: return false;
+        }
+    }
+    HD bool m_ok_ptr(u32 t) const {
+        const u32 a = ty(t).a;
+        if (ty(nocv(a)).k == K_FUNC) return m_ok_func(nocv(a));
+        if (is_arr(a)) return m_ok_type(nocv(a));
+        return m_ok_type(a);
+    }
+    HD bool m_ok_func(u32 f) const {
+        const Type x = ty(f);
+        if (!m_ok_type(nocv(x.a))) return false;
+        for (u32 i = 0; i < ln(x.list); i++) if (!m_ok_type(nocv(li(x.list, i)))) return false;
+        return true;
+    }
+    HD bool m_ok_operator(const Ent& x) const {
+        const u64 hs[] = { '=', P2('>', '>'), P2('<', '<'), '!', P2('=', '='), P2('!', '='), '[', ARROW, '*', P2('+', '+'), P2('-', '-'), '-', '+', '&', '/', '%', '<', P2('<', '='), '>', P2('>', '='), '(', '~', '^', '|', P2('+', '='), P2('-', '=') };
+        for (u64 h : hs) if (h_oper(h) == x.h) return true;
+        return false;
+    }
+    HD bool m_ok_symbol(const Ent& x, u32 cls, u32 args, u32 ret, u32 sig_, u32 type_) const {
+        if (x.flags & F_LAMBDA) return false;
+        const bool fn = x.kind == E_FUNC, ctor_ = fn && (x.flags & F_CTOR), dtor_ = fn && (x.flags & F_DTOR);
+        if (args && !ctor_ && !dtor_ && !m_ok_args(args)) return false;
+        if (fn && isk(x.name, h_operator) && !(x.flags & F_CONV) && !m_ok_operator(x)) return false;
+        if (cls) { const Type o = ty(cls); if (!m_ok_cls((i32)o.a, o.own, o.list)) return false; }
+        if (fn) {
+            if (!ctor_ && !dtor_ && !m_ok_type(nocv(ret))) return false;
+            for (u32 i = 0; i < ln(sig_); i++) if (!m_ok_type(nocv(li(sig_, i)))) return false;
+        } else if (!m_ok_type(nocv(type_))) return false;
+        return true;
+    }
     NI void m_symbol(const Ent& x, u32 cls, u32 args, u32 ret, u32 sig_, u32 type_, u32 at) { // the whole name of a function or variable
         Names m{}; c('?'); const bool fn = x.kind == E_FUNC, ctor_ = fn && (x.flags & F_CTOR), dtor_ = fn && (x.flags & F_DTOR);
         if (args && !ctor_ && !dtor_) { s("?$"); again_first(m, x); m_args(args, m); c('@'); }

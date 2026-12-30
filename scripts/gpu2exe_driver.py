@@ -1031,6 +1031,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                 cmd = tool_command(front_path) + [
                     "--cpu",
                     "--all",
+                    "--export-all",
                     pre_path,
                     c_path,
                 ]

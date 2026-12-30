@@ -249,6 +249,7 @@ struct Print : Sema {
         if ((x.flags & F_TEMPLATE) && !I.args) return false;
         const bool member = I.cls != 0 || x.parent >= 0;
         if (!member && (x.flags & F_STATIC)) return false;
+        if (!m_ok_symbol(x, I.cls, I.args, I.ret, I.sig, 0)) return false;
         return true;
     }
     HD bool export_var(const Inst& I) const {
@@ -257,11 +258,16 @@ struct Print : Sema {
         if (x.kind != E_VAR || internal_scope(x) || (x.flags & F_TEMPLATE)) return false;
         const bool member = I.cls != 0 || x.parent >= 0;
         if (!member && (x.flags & F_STATIC)) return false;
+        if (!m_ok_symbol(x, I.cls, I.args, 0, 0, I.sig)) return false;
         return true;
     }
 #include "mangle.cuh"
     NI void extern_name(const Ent& x, const Inst& I) { // what a function or variable that is defined elsewhere is called there
-        const u64 nw = h_oper(h_new), dl = h_oper(h_delete); s(" __asm__(\""); if (x.h == nw || x.h == h_oper(mix(h_new, '['))) s("malloc"); else if (x.h == dl || x.h == h_oper(mix(h_delete, '['))) s("free"); else if (x.flags & F_EXTC) src(tk(x.name).off, tk(x.name).len); else m_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0, x.name); s("\")");
+        const u64 nw = h_oper(h_new), dl = h_oper(h_delete);
+        if (x.h == nw || x.h == h_oper(mix(h_new, '['))) { s(" __asm__(\"malloc\")"); return; }
+        if (x.h == dl || x.h == h_oper(mix(h_delete, '['))) { s(" __asm__(\"free\")"); return; }
+        if (!(x.flags & F_EXTC) && !m_ok_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0)) return;
+        s(" __asm__(\""); if (x.flags & F_EXTC) src(tk(x.name).off, tk(x.name).len); else m_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0, x.name); s("\")");
     }
     // The name of a type as Microsoft's typeid(T).name() gives it.
     NI void words(const Tok& t) { src(t.off, t.len); }

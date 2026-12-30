@@ -3,8 +3,8 @@
 #include "front/to_ir.cuh"
 int main(int ac, char** av) {
     Front f{}; std::vector<const char*> a; bool tokens = false, ir = false, ir_bundle = false; const char* bundle_path = nullptr;
-    for (int i = 1; i < ac; i++) if (!strcmp(av[i], "--cpu")) f.m.cpu = true; else if (!strcmp(av[i], "--stack") && i + 1 < ac) f.stack = (u32)atoi(av[++i]); else if (!strcmp(av[i], "--order") && i + 1 < ac) f.m.order = atoi(av[++i]); else if (!strcmp(av[i], "--all")) f.show = ~0u; else if (!strcmp(av[i], "--tokens")) tokens = true; else if (!strcmp(av[i], "--ir")) ir = true; else if (!strcmp(av[i], "--ir-bundle") && i + 1 < ac) { ir_bundle = true; bundle_path = av[++i]; } else a.push_back(av[i]);
-    if (a.empty()) { fprintf(stderr, "front [--cpu] [--all] in.cpp out.c     translates\nfront [--cpu] [--all] in.cpp           only checks the static_asserts\nfront [--cpu] --ir in.cpp             checks direct Node[] -> IrOp lowering (CPU prototype)\nfront [--cpu] --ir-bundle out.bin in.cpp  writes a direct IrOp bundle\n"); return 2; }
+    for (int i = 1; i < ac; i++) if (!strcmp(av[i], "--cpu")) f.m.cpu = true; else if (!strcmp(av[i], "--stack") && i + 1 < ac) f.stack = (u32)atoi(av[++i]); else if (!strcmp(av[i], "--order") && i + 1 < ac) f.m.order = atoi(av[++i]); else if (!strcmp(av[i], "--all")) f.show = ~0u; else if (!strcmp(av[i], "--export-all")) f.export_all = true; else if (!strcmp(av[i], "--tokens")) tokens = true; else if (!strcmp(av[i], "--ir")) ir = true; else if (!strcmp(av[i], "--ir-bundle") && i + 1 < ac) { ir_bundle = true; bundle_path = av[++i]; } else a.push_back(av[i]);
+    if (a.empty()) { fprintf(stderr, "front [--cpu] [--all] [--export-all] in.cpp out.c     translates\nfront [--cpu] [--all] in.cpp           only checks the static_asserts\nfront [--cpu] --ir in.cpp             checks direct Node[] -> IrOp lowering (CPU prototype)\nfront [--cpu] --ir-bundle out.bin in.cpp  writes a direct IrOp bundle\n"); return 2; }
 #ifdef __CUDACC__
     if (!f.m.cpu) CK(cudaDeviceSetLimit(cudaLimitStackSize, STACK));
 #else
