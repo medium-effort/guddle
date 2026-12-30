@@ -29,12 +29,12 @@
     HD bool has_auto(u32 t) const { for (;;) { const Type& x = ty(t); if (t == K_AUTO || t == K_DAUTO) return true; if (x.k != K_CV && x.k != K_PTR && x.k != K_LREF && x.k != K_RREF) return false; t = x.a; } }
     NI u32 result(i32 e, u32 cls, u32 a, bool body = true) { // what the function returns; `auto` is known after its body was read
         const Ent& x = en(e); if (x.flags & (F_CTOR | F_DTOR)) return K_VOID; u32 t; 
-        if (const Memo* m = recall(e | 0x40000000, cls, a)) t = m->t;
+        if (const Memo* m = recall(e | RESULT, cls, a)) t = m->t;
         else {
-            if (low()) return err(x.name, "nested too deeply"); const u32 l = x.flags & F_TRAILING ? sig(e, cls, a) : 0; if (bad) return 0;
+            if (later(e | RESULT, cls, a, x.name)) return 0; if (low()) return err(x.name, "nested too deeply"); const u32 l = x.flags & F_TRAILING ? sig(e, cls, a) : 0; if (bad) return 0;
             const Keep k = outside(false); const Scope s = scope_of(e, cls, a); u32 p = x.type;
             if (x.flags & F_TRAILING) { push_params(e, l); if (cls && !(x.flags & F_FRIEND)) self = mkcv(cls, x.flags & F_CONST ? 1 : 0); t = ptype(p, s); } else if (x.flags & F_LAMBDA) t = K_AUTO; else { t = specs(p, s); if (t) t = declarator_result(p, t, s); }
-            back(k); if (!t || bad) return 0; if (!stopped()) remember({ e | 0x40000000, cls, a, t, 0, 0, 0 });
+            back(k); if (!t || bad) return 0; if (!stopped()) remember({ e | RESULT, cls, a, t, 0, 0, 0 });
         }
         if (!body || !has_auto(t)) return t; const u32 id = mkinst(e, cls, a); const Inst& i = D->inst[id]; const u32 st = a_load(&i.status); a_fence();
         if (st == I_DONE) return i.ret; if (st == I_DEEP) { full = true; return err(x.name, "nested too deeply"); } if (st == I_ERROR) return err(i.errtok, i.msg); waiting = true; on = id; return err(x.name, "waiting");

@@ -94,6 +94,7 @@ enum TypeKind : u32 {
 };
 enum FuncFlags : u32 { FF_ELLIPSIS = 1, FF_NOEXCEPT = 2, FF_CONST = 4, FF_VOLATILE = 8, FF_LREF = 16, FF_RREF = 32 };
 struct Type { u32 k, a, n, own, list, dep; i64 val; };
+static constexpr i32 RESULT = 0x40000000, PICK = 0x10000000; // added to the number of a function: only its return type; of a template: only which specialization fits
 static constexpr i32 EMIT = 0x20000000; // added to the number of a variable: the variable itself, not only its value
 struct Inst { i32 ent; u32 cls, args, ret, status, errtok, on, root, vars, params, sig, fini; const char* msg; }; // one function or variable to write
 enum InstStatus : u32 { I_NEW, I_DONE, I_ERROR, I_DEEP /* no thread has enough room for it */ };

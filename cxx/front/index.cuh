@@ -6,13 +6,14 @@
 HD bool c_digit(char c) { return c >= '0' && c <= '9'; }
 HD bool c_name(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c_digit(c); }
 
+struct LexState { u32 pos, end, al; }; // between two pieces of text: where to go on, where the last token ended, and Tok::adj for the next one
 struct Lexer : Core {
-    // Returns 0, or the number of the token with a bracket that has no partner.
-    NI u32 run() {
-        const char* s = D->src; const u32 n = D->nsrc; u32 i = 0, k = 0, sp = 0, end = 0, st[512]; u8 al = 0;
-        auto put = [&](u8 kind, u32 off, u32 len, u64 h) { Tok& t = D->tok[k]; t.kind = kind; t.off = off; t.len = len; t.h = h; t.match = 0; t.encl = sp ? st[sp - 1] : 0; t.adj = (u8)((off == end) | al); al = 0; end = off + len; };
-        put(T_EOF, 0, 0, 0); k = 1; end = 1u << 31; // token 0 is unused, so 0 can mean "none"
-        while (i < n && k + 2 < D->cap_tok) {
+    // Reads the text from in.pos to `to` and returns how many tokens it has. They are written from tok[k] on if `write`.
+    // The last one may go on after `to`; `out` says where the next piece really begins.
+    NI u32 piece(const LexState& in, u32 to, LexState& out, u32 k, bool write) const {
+        const char* s = D->src; const u32 n = D->nsrc, k0 = k; u32 i = in.pos, end = in.end; u8 al = (u8)in.al;
+        auto put = [&](u8 kind, u32 off, u32 len, u64 h) { if (write) { Tok& t = D->tok[k]; t.kind = kind; t.off = off; t.len = len; t.h = h; t.match = t.encl = 0; t.adj = (u8)((off == end) | al); } al = 0; end = off + len; };
+        while (i < to) {
             char c = s[i];
             if (c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { i++; continue; }
             if (c == '/' && s[i + 1] == '/') { while (i < n && s[i] != '\n') i++; continue; }
@@ -53,18 +54,10 @@ struct Lexer : Core {
             else if (c == '<' && d == '<' && s[i + 2] == '=') { h = P3('<', '<', '='); l = 3; }
             else if ((d == '=' && (c == '=' || c == '!' || c == '<' || c == '>' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^')) ||
                      (d == c && (c == '+' || c == '-' || c == '&' || c == '|' || c == '<' || c == ':')) || (c == '-' && d == '>') || (c == '.' && d == '*')) { h = P2(c, d); l = 2; }
-            i += l;
-            if (l == 1 && (c == ')' || c == '}' || c == ']')) {
-                if (!sp) return k;
-                const u32 m = st[--sp]; put(T_P, b, l, h); D->tok[m].match = k; D->tok[k].match = m;
-            } else {
-                put(T_P, b, l, h);
-                if (l == 1 && (c == '(' || c == '{' || c == '[')) { if (sp >= 512) return k; st[sp++] = k; }
-            }
+            i += l; put(T_P, b, l, h);
             k++;
         }
-        if (sp) return st[sp - 1];
-        put(T_EOF, n, 0, 0); D->ntok = k; return 0;
+        out = LexState{ i, end, al }; return k - k0;
     }
 };
 

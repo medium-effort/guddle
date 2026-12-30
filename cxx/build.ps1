@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Builds a C++ front end: cxx\<Name>.cu -> build\<Name>.exe
+  Builds the C++ front end: cxx\front.cu -> build\front.exe. -Name prototype builds the first, small one.
 .PARAMETER HostOnly
   Builds only the CPU version with cl. Takes seconds, for finding mistakes.
 #>
-param([string]$Name = "prototype", [string]$Arch = "sm_86", [switch]$HostOnly)
+param([string]$Name = "front", [string]$Arch = "sm_86", [switch]$HostOnly)
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUDE) {

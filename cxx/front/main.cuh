@@ -14,6 +14,7 @@ static constexpr u32 ROOMS = 4096, ROOM = 65536; // how many threads read expres
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/scan.h>
+#include <thrust/sort.h>
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); fflush(stderr); _Exit(9); } } while (0)
 template <class F> __global__ void k_run(F f, u32 from, u32 n) { const u32 i = from + blockIdx.x * blockDim.x + threadIdx.x; if (i < n) f(i); }
 #endif
@@ -56,6 +57,13 @@ struct Machine { // memory and parallel loops on either processor
 #endif
         u32 s = 0; for (u32 i = 0; i <= n; i++) { const u32 v = p[i]; p[i] = s; s += v; } return p[n];
     }
+    void sort(u32* key, u32* val, u32 n) const { // by key; what has the same key stays in order
+        if (!n) return;
+#ifdef __CUDACC__
+        if (!cpu) { auto k = thrust::device_pointer_cast(key); thrust::stable_sort_by_key(thrust::device, k, k + n, thrust::device_pointer_cast(val)); return; }
+#endif
+        std::vector<std::pair<u32, u32>> v(n); for (u32 i = 0; i < n; i++) v[i] = { key[i], val[i] }; std::stable_sort(v.begin(), v.end(), [](const std::pair<u32, u32>& a, const std::pair<u32, u32>& b) { return a.first < b.first; }); for (u32 i = 0; i < n; i++) { key[i] = v[i].first; val[i] = v[i].second; }
+    }
     template <class P> u32 pick(u32 n, u32* out, P pred) const { // numbers below n for which pred holds, in order
 #ifdef __CUDACC__
         if (!cpu) { auto c = thrust::make_counting_iterator<u32>(0); auto o = thrust::device_pointer_cast(out); return (u32)(thrust::copy_if(thrust::device, c, c + n, o, pred) - o); }
@@ -65,7 +73,19 @@ struct Machine { // memory and parallel loops on either processor
 };
 static double now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-struct LexJob { Db* D; HD void operator()(u32) const { Lexer x; x.D = D; const u32 b = x.run(); if (b) a_cas(D->cnt + C_ERR, 0, b); } };
+struct LexJob { // one thread per piece of text
+    Db* D; const u32 *which, *start; const LexState* in; LexState* out; u32* cnt; bool write;
+    HD void operator()(u32 i) const { Lexer x; x.D = D; const u32 p = write ? i : which[i]; LexState o; const u32 n = x.piece(in[p], start[p + 1], o, cnt[p], write); if (!write) { cnt[p] = n; out[p] = o; } }
+};
+HD int bracket(const Tok& t) { return t.kind != T_P ? 0 : t.h == '(' || t.h == '{' || t.h == '[' ? 1 : t.h == ')' || t.h == '}' || t.h == ']' ? -1 : 0; }
+struct DepthOf { Db* D; u32* depth; HD void operator()(u32 i) const { depth[i] = (u32)bracket(D->tok[i]); } };
+struct IsBracket { Db* D; int b; HD bool operator()(u32 i) const { return bracket(D->tok[i]) == b; } };
+struct KeyOf { const u32 *depth, *at; u32* key; u32 less; HD void operator()(u32 i) const { key[i] = depth[at[i]] - less; } };
+struct PairUp { Db* D; const u32 *open, *shut; HD void operator()(u32 i) const { D->tok[open[i]].match = shut[i]; D->tok[shut[i]].match = open[i]; } };
+struct Around { // the bracket around token i: the last one before it that is one level less deep. key, open: all of them, sorted by depth
+    Db* D; const u32 *depth, *key, *open; u32 n;
+    HD void operator()(u32 i) const { Tok& t = D->tok[i]; u32 d = depth[i] - (bracket(t) < 0); if (!d) return; d--; u32 a = 0, b = n; while (a < b) { const u32 m = (a + b) / 2; if (key[m] < d || (key[m] == d && open[m] < i)) a = m + 1; else b = m; } t.encl = open[a - 1]; }
+};
 struct Range { u32 body; Where w; }; // a namespace whose declarations must be read
 struct StartTest { Db* D; const u32* range_of; HD bool operator()(u32 i) const { Index x; x.D = D; return i && range_of[x.tk(i).encl] && x.starts(i); } };
 struct IndexJob { // reads one declaration
@@ -102,13 +122,13 @@ struct AssertJob { // one thread per static_assert
 struct InstJob { // one thread per function to write, and per constant or alias that another thread had no room for
     Db* D; const u32* which;
     HD void operator()(u32 i) const {
-        Sema x; x.start(D, i); Inst& n = D->inst[which[i]]; const Ent& e = x.en(n.ent & ~EMIT); const bool special = n.args >= Sema::SPECIAL;
-        if (n.ent & EMIT) x.run_var(n); else if (special || e.kind == E_FUNC) x.run_fn(n); else if (e.kind == E_TYPEDEF) x.typedef_type(n.ent, n.cls, n.args); else if (e.kind == E_CLASS) { u32 b[8]; x.bases(n.cls, b); } else x.var_value(Name{ N_ENT, 0, n.ent, n.cls, n.args }, e.name);
+        Sema x; x.start(D, i); Inst& n = D->inst[which[i]]; const Ent& e = x.en(n.ent & ~(EMIT | RESULT | PICK)); const bool special = n.args >= Sema::SPECIAL;
+        if (n.ent & RESULT) x.result(n.ent & ~RESULT, n.cls, n.args, false); else if (n.ent & PICK) { u32 a = 0; x.specialize(n.ent & ~PICK, n.args, n.cls, a); } else if (n.ent & EMIT) x.run_var(n); else if (special || e.kind == E_FUNC) x.run_fn(n); else if (e.kind == E_TYPEDEF) x.typedef_type(n.ent, n.cls, n.args); else if (e.kind == E_CLASS) { u32 b[8]; x.bases(n.cls, b); } else x.var_value(Name{ N_ENT, 0, n.ent, n.cls, n.args }, e.name);
         n.on = x.on; if (x.waiting) return; if (x.full) { if (n.errtok < 20) { n.errtok++; n.on = 0; return; } x.bad = 0; x.err(e.name, "nested too deeply"); } // tries again: what it has worked out is remembered, so it does not go as deep the next time
         n.errtok = x.bad > 1 ? x.bad : e.name; n.msg = x.msg; a_store(&n.status, x.full ? I_DEEP : x.bad ? I_ERROR : I_DONE);
     }
 };
-struct ErrJob { Db* D; const u32* which; Note* out; HD void operator()(u32 i) const { const Inst& n = D->inst[which[i]]; Note& o = out[i]; o.state = 3; o.tok = n.errtok; o.of = D->ent[n.ent & ~EMIT].name; for (int j = 0; j < 55 && n.msg && n.msg[j]; j++) o.msg[j] = n.msg[j]; } };
+struct ErrJob { Db* D; const u32* which; Note* out; HD void operator()(u32 i) const { const Inst& n = D->inst[which[i]]; Note& o = out[i]; o.state = 3; o.tok = n.errtok; o.of = D->ent[n.ent & ~(EMIT | RESULT | PICK)].name; for (int j = 0; j < 55 && n.msg && n.msg[j]; j++) o.msg[j] = n.msg[j]; } };
 struct PrintJob { // one thread per piece of the output
     Db* D; Out O; const u32 *kind, *which; u32* at; Note* err; // at: the length while counting, then the place
     HD void operator()(u32 i) const {
@@ -134,26 +154,55 @@ struct Front {
         if (text.find(" _Raise_handler;") != std::string::npos) stops += "_Prhand _Raise_handler = nullptr;\n";
         if (text.find("_Xbad_function_call(") != std::string::npos) stops += "[[noreturn]] void _Xbad_function_call() { ::__gpu2exe_stop(\"bad function call\"); }\n";
         if (!stops.empty()) text += "extern \"C\" int _write(int, const void*, unsigned int); extern \"C\" void abort(); inline void __gpu2exe_stop(const char* m) { unsigned int n = 0; while (m[n]) n++; _write(2, m, n); _write(2, \"\\n\", 1); ::abort(); }\nnamespace std { " + stops + "}\n";
-        h.nsrc = (u32)text.size(); text.append(16, '\0'); h.cap_tok = h.nsrc / 2 + 64; const u32 u = h.nsrc / 16 + 4096;
+        h.nsrc = (u32)text.size(); text.append(16, '\0'); const u32 u = h.nsrc / 16 + 4096;
         h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u + 65536; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1 << 18; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1; h.stack = stack ? stack : m.cpu ? 4 * STACK : STACK; h.cap_memo = s / 2 + 100000; // room for every thread to add one more after the table is half full
         char* src = m.alloc<char>(text.size()); m.put(src, text.data(), text.size()); h.src = src;
-        h.tok = m.alloc<Tok>(h.cap_tok); h.ent = m.alloc<Ent>(h.cap_ent); h.tpar = m.alloc<TPar>(h.cap_tpar); h.par = m.alloc<Par>(h.cap_par); h.names = m.alloc<u32>(s);
+        h.ent = m.alloc<Ent>(h.cap_ent); h.tpar = m.alloc<TPar>(h.cap_tpar); h.par = m.alloc<Par>(h.cap_par); h.names = m.alloc<u32>(s);
         h.type = m.alloc<Type>(h.cap_type); h.memo = m.alloc<Memo>(h.cap_memo); h.memos = m.alloc<u32>(s); h.sel = m.alloc<u32>(h.cap_type); h.selargs = m.alloc<u32>(h.cap_type); h.types = m.alloc<u32>(s); h.list = m.alloc<u32>(h.cap_list); h.lists = m.alloc<u32>(s); h.inst = m.alloc<Inst>(h.cap_inst); h.cap_node = m.cpu ? 1u << 24 : 1u << 23; h.node = m.alloc<Node>(h.cap_node); h.insts = m.alloc<u32>(s);
         h.rooms = m.cpu ? 1 : ROOMS; h.room_size = m.cpu ? 4 * ROOM : ROOM; h.room = m.alloc<char>((size_t)h.rooms * h.room_size);
         h.cnt = m.alloc<u32>(C_N); d = m.alloc<Db>(1); m.put(d, &h, 1); return true;
     }
     u32 count(u32 c) const { u32 v; m.get(&v, h.cnt + c, 1); return v; }
     void set(u32 c, u32 v) const { m.put(h.cnt + c, &v, 1); }
-    std::string at(u32 tok) const {
-        Tok t; m.get(&t, h.tok + tok, 1); int l = 1; for (u32 i = 0; i < t.off; i++) l += text[i] == '\n';
-        std::string line = text.substr(t.off, 60); for (char& c : line) if (c == '\n' || c == '\r') c = ' ';
-        return file + ":" + std::to_string(l) + ": near `" + line.c_str() + "`";
+    std::string at(u32 tok) const { // file:line of a token. `#line 12 "a.h"` from the preprocessor says where the text comes from
+        Tok t; m.get(&t, h.tok + tok, 1); int l = 1; std::string f = file;
+        for (size_t i = 0; i < t.off;) {
+            size_t e = text.find('\n', i); if (e == std::string::npos || e >= t.off) break; l++;
+            if (!text.compare(i, 6, "#line ")) { l = atoi(text.c_str() + i + 6); const size_t q = text.find('"', i), z = text.rfind('"', e); if (q < z && z > i) { f.clear(); for (size_t k = q + 1; k < z; k++) { f += text[k]; if (text[k] == '\\' && text[k + 1] == '\\') k++; } } }
+            i = e + 1;
+        }
+        std::string line = text.substr(t.off, 60); line = line.substr(0, line.find_first_of("\r\n")); return f + ":" + std::to_string(l) + ": near `" + line + "`";
     }
     bool ok(const char* what) const {
         if (u32 e = count(C_ERR)) { fprintf(stderr, "%s: %s\n", at(e).c_str(), what); return false; }
         if (u32 f = count(C_FULL)) { fprintf(stderr, "table %u is full\n", f - 1); return false; } return true;
     }
-    bool tokens() { m.each(1, LexJob{ d }); m.get(&h, d, 1); return ok("this bracket has no partner"); }
+    // The text is cut at ends of lines, and each piece is read by its own thread. If something goes on after the end of its piece,
+    // such as a long string, the pieces after it are read again from the right place.
+    bool tokens() {
+        const u32 PIECE = 256; std::vector<u32> start{ 0 }; for (u32 p = PIECE; p < h.nsrc; p += PIECE) { if (start.back() >= p) continue; const size_t e = text.find('\n', p - 1); if (e == std::string::npos || e + 1 >= h.nsrc) break; start.push_back((u32)e + 1); }
+        const u32 n = (u32)start.size(); start.push_back(h.nsrc); std::vector<LexState> in(n), out; std::vector<u32> todo(n), cnt; for (u32 i = 0; i < n; i++) { in[i] = { start[i], ~0u, 0 }; todo[i] = i; }
+        u32 *ds = m.alloc<u32>(n + 1), *dw = m.alloc<u32>(n), *dc = m.alloc<u32>(n); LexState *di = m.alloc<LexState>(n), *dout = m.alloc<LexState>(n); m.put(ds, start.data(), n + 1);
+        while (!todo.empty()) {
+            m.put(di, in.data(), n); m.put(dw, todo.data(), todo.size()); m.each((u32)todo.size(), LexJob{ d, dw, ds, di, dout, dc, false }); out = m.read(dout, n); cnt = m.read(dc, n); todo.clear();
+            for (u32 i = 1; i < n; i++) {
+                LexState w = out[i - 1]; if (w.pos < start[i]) w.pos = start[i]; if (w.end != w.pos) w.end = ~0u; if (w.pos == in[i].pos && w.end == in[i].end && w.al == in[i].al) continue;
+                in[i] = w; if (w.pos >= start[i + 1]) { out[i] = w; cnt[i] = 0; } else todo.push_back(i);
+            }
+            m.put(dout, out.data(), n); m.put(dc, cnt.data(), n);
+        }
+        u32 k = 1; for (u32 i = 0; i < n; i++) { const u32 c = cnt[i]; cnt[i] = k; k += c; } m.put(dc, cnt.data(), n); m.put(di, in.data(), n); // token 0 is unused, so 0 can mean "none"
+        h.ntok = k; h.cap_tok = k + 1; h.tok = m.alloc<Tok>(h.cap_tok); m.put(d, &h, 1); Tok z{}; z.kind = T_EOF; m.put(h.tok, &z, 1); z.off = h.nsrc; m.put(h.tok + k, &z, 1); m.each(n, LexJob{ d, dw, ds, di, dout, dc, true });
+        return brackets();
+    }
+    bool brackets() {
+        const u32 n = h.ntok; u32 *depth = m.alloc<u32>(n + 1), *open = m.alloc<u32>(n), *shut = m.alloc<u32>(n); m.each(n, DepthOf{ d, depth }); const u32 left = m.sum(depth, n), no = m.pick(n, open, IsBracket{ d, 1 }), ns = m.pick(n, shut, IsBracket{ d, -1 });
+        u32 *ko = m.alloc<u32>(no), *ks = m.alloc<u32>(ns); m.each(no, KeyOf{ depth, open, ko, 0 }); m.each(ns, KeyOf{ depth, shut, ks, 1 }); m.sort(ko, open, no); m.sort(ks, shut, ns);
+        const u32 most = ns ? m.read(ks + ns - 1, 1)[0] : 0; // more than 2^31: a ')' without a '('
+        if (left || most >> 31) { std::vector<u32> st; const std::vector<Tok> t = m.read(h.tok, n); for (u32 i = 0; i < n; i++) { const int b = bracket(t[i]); if (b > 0) st.push_back(i); else if (b < 0) { if (st.empty()) { set(C_ERR, i); break; } st.pop_back(); } } if (!count(C_ERR)) set(C_ERR, st.back()); return ok("this bracket has no partner"); }
+        m.each(no, PairUp{ d, open, shut }); m.each(n, Around{ d, depth, ko, open, no }); return true;
+    }
+    u64 checksum() const { u64 c = FNV0; for (const Tok& t : m.read(h.tok, h.ntok + 1)) for (u64 v : { t.h, (u64)t.off << 32 | t.len, (u64)t.match << 32 | t.encl, (u64)t.kind << 8 | t.adj }) c = mix(c, v); return c; } // of all tokens, to compare the GPU with the CPU
     // One wave per nesting level of namespaces; one thread per declaration.
     bool declarations() {
         std::vector<Range> todo{ { 0, { GLOBAL, -1, -1, 0, 0, -1 } } }; u32* range_of = m.alloc<u32>(h.ntok); u32* start = m.alloc<u32>(h.ntok);

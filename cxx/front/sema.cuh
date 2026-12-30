@@ -41,7 +41,8 @@ struct Sema : Index {
     NI bool later(i32 e, u32 cls, u32 args, u32 at) { // true: stop, the answer comes later or not at all
         if (stopped()) { err(at, "stopped"); return true; } if (used() < D->stack / 8 * 3) return false;
         const u32 id = mkinst(e, cls, args); const Inst& i = D->inst[id]; const u32 st = a_load(&i.status); a_fence();
-        if (st == I_DEEP) { full = true; err(at, "nested too deeply"); } else if (st == I_ERROR) err(i.errtok, i.msg); else if (st == I_DONE) err(at, "too many different templates"); else { waiting = true; on = id; err(at, "waiting"); }
+        if (st == I_DEEP) { full = true; err(at, "nested too deeply"); } else if (st == I_ERROR) err(i.errtok, i.msg); else { waiting = true; // also if it was finished just now: the next wave finds the answer
+            on = id; err(at, "waiting"); }
         return true;
     }
     HD u32 err(u32 p, const char* m) { if (!bad) { bad = p ? p : 1; msg = m; } return 0; }
@@ -291,7 +292,8 @@ struct Sema : Index {
 
     // Of the specializations of template e that fit `args`, the most specialized one, or e itself. `out`: its own arguments.
     NI i32 specialize(i32 e, u32 args_, u32 cls, u32& out) {
-        i32 best = -1; u32 bestp = 0; out = args_; const u32 kind = en(e).kind == E_CLASS ? E_SPEC : E_VARSPEC; const Keep k = outside(true);
+        i32 best = -1; u32 bestp = 0; out = args_; const u32 kind = en(e).kind == E_CLASS ? E_SPEC : E_VARSPEC; const i32 key = e | PICK | EMIT; i32 any = find(en(e).scope, en(e).h); while (any >= 0 && (en(any).kind != kind || !spec_args(any))) any = en(any).next; if (any < 0) return e;
+        if (const Memo* m = recall(key, cls, args_)) { out = m->cat; return (i32)m->t; } if (later(e | PICK, cls, args_, en(e).name)) return e; const Keep k = outside(true);
         for (i32 i = find(en(e).scope, en(e).h); i >= 0; i = en(i).next) {
             if (en(i).kind != kind || !spec_args(i)) continue;
             const u32 sb = bad; const char* sm = msg; bad = 0; const Ent& x = en(i); u32 p = spec_args(i); Scope s{ x.ntp ? i : -1, x.ntp ? holes(i) : 0, cls, x.ns };
@@ -307,7 +309,7 @@ struct Sema : Index {
             else if (best >= 0) { List32 c(*this, true); if (en(best).ntp == 0) continue; if (x.ntp && !unify_list(bestp, P, c)) continue; }
             best = i; bestp = P; out = a;
         }
-        back(k); return best < 0 ? e : best;
+        back(k); if (best < 0) best = e; if (!stopped()) remember({ key, cls, args_, (u32)best, out, 0, 0 }); return best;
     }
     NI bool define(u32 t) { // finds the definition of a class type; false if there is none
         if (D->sel[t]) return true; const Type x = ty(t); if (x.k != K_CLASS || x.dep) return false;

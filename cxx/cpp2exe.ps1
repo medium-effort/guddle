@@ -23,8 +23,8 @@ if (-not $env:INCLUDE -or -not (Get-Command cl.exe -ErrorAction SilentlyContinue
 }
 $pre = [IO.Path]::ChangeExtension($Out, ".gpu.i"); $c = [IO.Path]::ChangeExtension($Out, ".gpu.c")
 try {
-    & cl.exe /nologo /std:c++17 /D_HAS_EXCEPTIONS=0 /P "/Fi$pre" /EP $Source | Out-Null
-    if ($LASTEXITCODE -or -not (Test-Path $pre)) { Write-Host "Microsoft's preprocessor could not read $Source"; exit 1 }
+    $said = & cl.exe /nologo /std:c++17 /D_HAS_EXCEPTIONS=0 /P "/Fi$pre" $Source 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -or -not (Test-Path $pre)) { $said | Select-Object -Skip 1 | Write-Host; exit 1 }
     & $front $pre $c | Out-Null
     if ($LASTEXITCODE -eq 1 -or $LASTEXITCODE -eq 2) { exit 1 } # it said why
     if ($LASTEXITCODE) { Write-Host "The translator stopped working on ${Source}: it uses C++ that is not supported yet."; exit 1 }

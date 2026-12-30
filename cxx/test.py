@@ -2,7 +2,7 @@
 
     python cxx/test.py                    all tests on the GPU
     python cxx/test.py --cpu templates    tests with "templates" in the name, front end on the CPU
-    python cxx/test.py --front front --cpu --order 1    the CPU does the work backwards (2: mixed), as a GPU might
+    python cxx/test.py --cpu --order 1    the CPU does the work backwards (2: mixed), as a GPU might
 
 Files named x_* are not valid C++: both compilers must reject them.
 """
@@ -63,7 +63,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("names", nargs="*")
     ap.add_argument("--cpu", action="store_true", help="run the front end on the CPU")
-    ap.add_argument("--front", default="prototype")
+    ap.add_argument("--front", default="front", help="prototype: the first, small front end")
     ap.add_argument("--order", default="0", choices=["0", "1", "2"], help="with --cpu: 1 does the work backwards, 2 mixed")
     a = ap.parse_args()
     flags = (["--cpu"] if a.cpu else []) + (["--order", a.order] if a.order != "0" else [])
@@ -73,10 +73,8 @@ def main():
         front = BUILD / f"{a.front}.cpu.exe"
     print(f"testing {front.name}{' --cpu' if a.cpu and not front.stem.endswith('.cpu') else ''}")
     tests = [t for t in sorted((HERE / "tests").glob("*.cpp")) if not a.names or any(n in t.stem for n in a.names)]
-    if a.front == "prototype" and not a.names:  # h_* and later are for the new front end, which is not finished
-        later = [t for t in tests if t.stem[0] >= "h" and not t.stem.startswith("x_")]
-        tests = [t for t in tests if t not in later]
-        print(f"left out: {len(later)} tests for the unfinished new front end")
+    if a.front == "prototype" and not a.names:  # it can only do a_* to g_*
+        tests = [t for t in tests if t.stem[1] == "_" and (t.stem[0] < "h" or t.stem[0] == "x")]
     env = msvc_env()
     os.environ["PATH"] = env.get("Path", env.get("PATH", ""))
     # Two at a time on the GPU: each run reserves over a gigabyte of its memory.
