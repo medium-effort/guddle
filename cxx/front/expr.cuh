@@ -238,6 +238,9 @@
         if (im && jf) { bool x = false, y = false; const int c0 = m.cost[nb - 1]; if (c0 < f.cost[0]) x = true; if (c0 > f.cost[0]) y = true; for (int i = 1; i < nb; i++) { if (m.cost[i - 1] < f.cost[i]) x = true; if (m.cost[i - 1] > f.cost[i]) y = true; } if (x == y) { const bool tm = en(m.e).flags & F_TEMPLATE, tf = en(f.e).flags & F_TEMPLATE; if (tm != tf) { x = !tm; y = tm; } else { x = true; y = false; } } if (x) jf = false; else im = false; }
         if (im) { if (m.amb) { err(at, "ambiguous operator"); return true; } out = call_fn(m, &a[0], b + 1, nb - 1, at, false); return true; }
         if (jf) { if (f.amb) { err(at, "ambiguous operator"); return true; } out = call_fn(f, nullptr, b, nb, at, false); return true; }
+        if (!bad && !stopped() && op == P2('!', '=')) { // C++20 rewritten candidate: a != b uses operator==
+            Val z; if (overloaded(P2('=', '='), a, n, s, at, z)) { if (bad) return true; const Val t = truth(z, at); if (bad) return true; out = val(K_BOOL, !t.v, t.known); if (emit && !t.known) out.n = node(X_UN, K_BOOL, value(t), 0, '!'); return true; }
+        }
         return false;
     }
     NI Val scalar(const Val& v, u32 at) { // a class used where only a number or pointer fits: its one conversion function

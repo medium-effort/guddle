@@ -65,8 +65,8 @@
     }
     NI u32 infer(i32 e, u32 cls, u32 given, const Val* a, int n) { // all template arguments of function e for this call, or 0
         const Ent& x = en(e); if (x.ntp > MAXT) return 0; List32 b(*this, true), h(*this); const u32 ng = given ? ln(given) : 0; u32 g = 0; bool open = false; // open: explicit arguments for a pack, more may follow
-        for (u32 i = 0; i < x.ntp && g < ng; i++) { if (tp(e, i).pack) { List32 c(*this); u32 k = 0; while (g < ng) c[k++] = li(given, g++); b[i] = mk(K_PACK, 0, 0, mklist(c, k)); open = true; } else { b[i] = li(given, g++); const TPar& P = tp(e, i); const u32 k = ty(b[i]).k; if (P.kind == 0 ? k == K_VALUE || k == K_TMPL : P.kind == 1 ? k < K_VALUE : k != K_TMPL && k < K_TPARAM) return 0; } } if (g < ng) return 0;
-        for (u32 i = 0; i < x.ntp; i++) if (b[i] && tp(e, i).kind == 1 && ty(b[i]).k == K_VALUE) { b[i] = to_param(e, i, b, cls); if (!b[i]) return 0; }
+        for (u32 i = 0; i < x.ntp && g < ng; i++) { if (tp(e, i).pack) { List32 c(*this); u32 k = 0; while (g < ng) c[k++] = li(given, g++); b[i] = mk(K_PACK, 0, 0, mklist(c, k)); open = true; } else { b[i] = li(given, g++); const u32 pk = tp_kind(e, i); const u32 k = ty(b[i]).k; if (pk == 0 ? k == K_VALUE || k == K_TMPL : pk == 1 ? k < K_VALUE : k != K_TMPL && k < K_TPARAM) return 0; } } if (g < ng) return 0;
+        for (u32 i = 0; i < x.ntp; i++) if (b[i] && tp_kind(e, i) == 1 && ty(b[i]).k == K_VALUE) { b[i] = to_param(e, i, b, cls); if (!b[i]) return 0; }
         for (u32 i = 0; i < x.ntp; i++) h[i] = b[i] ? b[i] : mk(K_TPARAM, i, tp(e, i).pack);
         const u32 P = sig(e, cls, mklist(h, x.ntp)); if (!P) return 0; int k = 0; (void)open;
         for (u32 i = 0; i < ln(P); i++) {
@@ -77,15 +77,20 @@
             for (int j = 0; j < w.n; j++) if (!b[w.at[j]]) b[w.at[j]] = mk(K_PACK, 0, 0, mklist(w.got + j * MAXT, c));
         }
         for (u32 i = 0; i < x.ntp; i++) {
-            const TPar& T = tp(e, i); if (b[i]) { if (T.kind == 1 && ty(b[i]).k == K_VALUE) { b[i] = to_param(e, i, b, cls); if (!b[i]) return 0; } continue; } if (T.pack) { b[i] = mk(K_PACK, 0, 0, mklist(b, 0)); continue; }
+            const TPar& T = tp(e, i); const u32 pk = tp_kind(e, i); if (b[i]) { if (pk == 1 && ty(b[i]).k == K_VALUE) { b[i] = to_param(e, i, b, cls); if (!b[i]) return 0; } continue; } if (T.pack) { b[i] = mk(K_PACK, 0, 0, mklist(b, 0)); continue; }
             u32 d = T.def; i32 de = e; if (!d) for (i32 o = find(x.scope, x.h); o >= 0; o = en(o).next) if (o != e && en(o).kind == E_FUNC && en(o).ntp == x.ntp && en(o).npar == x.npar && tp(o, i).def) { d = tp(o, i).def; de = o; break; }
-            if (!d) return 0; const Keep k2 = outside(true); const u32 v = one_arg(d, def_end(d), Scope{ de, mklist(b, x.ntp), cls, x.ns }); back(k2); if (!v || bad) return 0; b[i] = v; if (T.kind == 1) { b[i] = to_param(e, i, b, cls); if (!b[i]) return 0; }
+            if (!d) return 0; const Keep k2 = outside(true); const u32 v = one_arg(d, def_end(d), Scope{ de, mklist(b, x.ntp), cls, x.ns }); back(k2); if (!v || bad) return 0; b[i] = v; if (pk == 1) { b[i] = to_param(e, i, b, cls); if (!b[i]) return 0; }
+        }
+        for (u32 i = 0; i < x.ntp; i++) {
+            const i32 c = tp_concept(e, i); if (c < 0 || !b[i]) continue;
+            if (ty(b[i]).k == K_PACK) { const u32 l = ty(b[i]).list; for (u32 j = 0; j < ln(l); j++) if (!concept_ok(c, li(l, j))) return 0; }
+            else if (!concept_ok(c, b[i])) return 0;
         }
         // `enable_if_t<..., int> = 0` and the like: the type of an unnamed value parameter must be valid too
         for (u32 i = 0; i < x.ntp; i++) if (T_is_value(e, i) && ty(b[i]).k == K_VALUE && !to_param(e, i, b, cls)) return 0;
         return mklist(b, x.ntp);
     }
-    HD bool T_is_value(i32 e, u32 i) const { return tp(e, i).kind == 1 && !tp(e, i).pack; }
+    HD bool T_is_value(i32 e, u32 i) const { return tp_kind(e, i) == 1 && !tp(e, i).pack; }
 
     // ------------------------------------------------------------ conversions. The result is a cost: smaller is better, NO if impossible.
     NI int base_depth(u32 d, u32 b) { d = nocv(d); b = nocv(b); if (d == b) return 0; if (ty(d).k != K_CLASS || ty(b).k != K_CLASS || !define(d)) return -1; u32 x[8]; const u32 n = bases(d, x); for (u32 i = 0; i < n; i++) { const int k = base_depth(x[i], b); if (k >= 0) return k + 1; } return -1; }

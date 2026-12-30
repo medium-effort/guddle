@@ -159,12 +159,34 @@ struct Sema : Index {
     }
     // ------------------------------------------------------------ template parameters and arguments
     HD const TPar& tp(i32 e, u32 i) const { return D->tpar[en(e).tp0 + i]; }
+    // C++20 constrained template parameters (`template <Concept T>`) are recorded as value parameters whose
+    // type token names the concept. Resolve that here, after every declaration has been read.
+    NI i32 tp_concept(i32 e, u32 i) const {
+        const TPar& P = tp(e, i);
+        if (P.kind != 1 || !P.type || !isid(P.type) || is_builtin_type(P.type)) return -1;
+        const u64 h = tk(P.type).h;
+        for (i32 j = find(en(e).scope, h); j >= 0; j = en(j).next) if (en(j).kind == E_CONCEPT) return j;
+        for (i32 ns = out_ns(e); ; ns = en(ns).ns) {
+            for (i32 j = find(ns_scope(ns), h); j >= 0; j = en(j).next) if (en(j).kind == E_CONCEPT) return j;
+            if (ns < 0) break;
+        }
+        return -1;
+    }
+    NI u32 tp_kind(i32 e, u32 i) const { return tp_concept(e, i) >= 0 ? 0 : tp(e, i).kind; }
+    NI bool concept_ok(i32 c, u32 arg) { // check a single-parameter concept-id; unsupported constraints stay satisfied
+        const Ent& ce = en(c); if (!ce.init || ce.ntp > 1) return true;
+        List32 a(*this, true); u32 na = 0;
+        if (ce.ntp == 1) { const TPar& cp = tp(c, 0); if (cp.kind != 0 || cp.pack) return true; a[0] = arg; na = 1; }
+        const u32 sb = bad; const char* sm = msg; bad = 0; const Keep k = outside(true);
+        u32 p = ce.init; const Val v = constant(p, Scope{ ce.ntp ? c : -1, na ? mklist(a, na) : 0, 0, ce.ns }, 1);
+        back(k); const bool ok = !bad && v.known ? v.v != 0 : true; bad = sb; msg = sm; return ok;
+    }
     NI bool param(i32 e, u32 args, u64 h, Name& n) { // is h a template parameter of e?
         if (e < 0 || !args || !h) return false;
         for (u32 i = 0; i < en(e).ntp && i < ln(args); i++) if (tp(e, i).h == h) {
             u32 t = li(args, i); n = { N_TYPE, t, -1, 0, 0 }; if (!t) { n.kind = N_NONE; return true; }
             if (ty(t).k == K_PACK && packi >= 0) { if ((u32)packi >= ln(ty(t).list)) { n.kind = N_NONE; return true; } n.t = t = li(ty(t).list, packi); }
-            if (ty(t).k == K_VALUE) n.kind = N_VAL; else if (ty(t).k == K_TMPL) { n.kind = N_TMPL; n.e = (i32)ty(t).a; n.cls = ty(t).own; } else if (ty(t).k == K_TPARAM || ty(t).k == K_DEP) n.kind = tp(e, i).kind == 0 ? N_TYPE : tp(e, i).kind == 1 ? N_VAL : N_TMPL;
+            if (ty(t).k == K_VALUE) n.kind = N_VAL; else if (ty(t).k == K_TMPL) { n.kind = N_TMPL; n.e = (i32)ty(t).a; n.cls = ty(t).own; } else if (ty(t).k == K_TPARAM || ty(t).k == K_DEP) { const u32 k = tp_kind(e, i); n.kind = k == 0 ? N_TYPE : k == 1 ? N_VAL : N_TMPL; }
             return true;
         }
         return false;
@@ -254,10 +276,11 @@ struct Sema : Index {
                 if (d < 0) return err(at, "too few template arguments");
                 Scope s{ d, mklist(a, x.ntp), cls, x.ns }; const u32 b0 = tp(d, i).def; const Keep k = outside(true); a[i] = one_arg(b0, def_end(b0), s); back(k); if (!a[i]) return 0;
             }
-            if (P.kind == 1 && a[i] && ty(a[i]).k == K_VALUE) { // a value takes the type of its parameter
+            const u32 k = tp_kind(e, i);
+            if (k == 1 && a[i] && ty(a[i]).k == K_VALUE) { // a value takes the type of its parameter
                 a[i] = to_param(e, i, a, cls); if (!a[i]) return 0;
-            } else if (P.kind == 0 && ty(a[i]).k == K_VALUE) return err(at, "value where a type is expected");
-            else if (P.kind == 1 && ty(a[i]).k < K_VALUE) return err(at, "type where a value is expected");
+            } else if (k == 0 && ty(a[i]).k == K_VALUE) return err(at, "value where a type is expected");
+            else if (k == 1 && ty(a[i]).k < K_VALUE) return err(at, "type where a value is expected");
         }
         if (g < ng) return err(at, "too many template arguments");
         return mklist(a, x.ntp);
@@ -327,7 +350,7 @@ struct Sema : Index {
             if (ok && !x.ntp) ok = P == args_;
             else if (ok) {
                 ok = unify_list(P, args_, b); for (u32 j = 0; j < x.ntp && ok; j++) if (!b[j]) { if (tp(i, j).pack) b[j] = mk(K_PACK, 0, 0, mklist(b, 0)); else ok = false; }
-                for (u32 j = 0; j < x.ntp && ok; j++) if (tp(i, j).kind == 1) { b[j] = to_param(i, j, b, cls); ok = b[j] != 0; }
+                for (u32 j = 0; j < x.ntp && ok; j++) if (tp_kind(i, j) == 1) { b[j] = to_param(i, j, b, cls); ok = b[j] != 0; }
                 if (ok) { a = mklist(b, x.ntp); s.ta = a; p = spec_args(i); u32 Q = args(p, s); if (Q) Q = bind(e, Q, cls, p); ok = Q == args_ && !bad; } // fill in and compare: this is where SFINAE happens
             }
             bad = sb; msg = sm; if (!ok) continue;
