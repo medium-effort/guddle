@@ -27,7 +27,7 @@ KW(continue) KW(decltype) KW(default) KW(delete) KW(do) KW(double) KW(else) KW(e
 KW(friend) KW(goto) KW(if) KW(inline) KW(int) KW(long) KW(mutable) KW(namespace) KW(new) KW(noexcept) KW(nullptr) KW(operator) KW(override)
 KW(private) KW(protected) KW(public) KW(register) KW(reinterpret_cast) KW(return) KW(short) KW(signed) KW(sizeof) KW(static) KW(static_assert)
 KW(static_cast) KW(struct) KW(switch) KW(template) KW(this) KW(thread_local) KW(true) KW(typedef) KW(typename) KW(union) KW(unsigned) KW(using)
-KW(virtual) KW(void) KW(volatile) KW(wchar_t) KW(while) KW(main) KW(__int64) KW(__alignof) KW(__pragma) KW(__declspec) KW(__attribute__)
+KW(virtual) KW(void) KW(volatile) KW(wchar_t) KW(while) KW(main) KW(__int8) KW(__int16) KW(__int32) KW(__int64) KW(__alignof) KW(__pragma) KW(__declspec) KW(__attribute__)
 KW(__forceinline) KW(__inline) KW(_Pragma) KW(__cdecl) KW(__stdcall) KW(__fastcall) KW(__vectorcall) KW(__thiscall) KW(__clrcall) KW(__ptr64)
 KW(__ptr32) KW(__unaligned) KW(__restrict) KW(__w64) KW(__extension__) KW(R) KW(LR) KW(u8R) KW(uR) KW(UR) KW(L) KW(u8) KW(u) KW(U) KW(typeid) KW(throw) KW(__underlying_type)
 #undef KW

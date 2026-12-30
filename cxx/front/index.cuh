@@ -162,7 +162,13 @@ struct Index : Core {
             if (isp(p, '<')) { const u32 a = angles(p); if (!a) return key; c.kind = E_SPEC; c.decl = p; p = a; }
             if (isk(p, h_final) && !isp(p + 1, ';')) { c.flags |= F_FINAL; p++; }
         }
-        if (!isp(p, '{') && !isp(p, ':') && !isp(p, ';')) return key; // `struct X* p`: only names a type
+        if (!isp(p, '{') && !isp(p, ':') && !isp(p, ';')) {
+            if (c.name) { // an elaborated type specifier is an implicit forward declaration of its tag
+                bool have = false; for (i32 i = find(w.scope, c.h); i >= 0; i = en(i).next) if (en(i).kind == E_CLASS || en(i).kind == E_ENUM || en(i).kind == E_TYPEDEF) { have = true; break; }
+                if (!have) { Ent t{}; t.kind = E_CLASS; t.name = c.name; t.h = c.h; t.type = key; t.flags = c.flags & (F_UNION | F_TEMPLATE); ent(t, w); }
+            }
+            return key; // `struct X* p`: only names a type
+        }
         if (isp(p, ';') && c.flags & F_FRIEND) return key;
         defined = true;
         if (isp(p, ':')) { c.init = p + 1; for (p++; tk(p).kind != T_EOF && !isp(p, '{');) { const u32 a = isp(p, '<') ? angles(p) : 0; p = a ? a : skip(p); } }
@@ -190,7 +196,7 @@ struct Index : Core {
         return end + 1;
     }
     HD bool is_spec(u32 p) const { return isk(p, h_static) || isk(p, h_extern) || isk(p, h_inline) || isk(p, h_virtual) || isk(p, h_explicit) || isk(p, h_constexpr) || isk(p, h_mutable) || isk(p, h_thread_local) || isk(p, h_register); }
-    HD bool is_builtin_type(u32 p) const { const u64 h = tk(p).h; return isid(p) && (h == h_int || h == h_char || h == h_void || h == h_bool || h == h_long || h == h_short || h == h_unsigned || h == h_signed || h == h_float || h == h_double || h == h_auto || h == h_wchar_t || h == h_char16_t || h == h_char32_t || h == h___int64 || h == h_const || h == h_volatile); }
+    HD bool is_builtin_type(u32 p) const { const u64 h = tk(p).h; return isid(p) && (h == h_int || h == h_char || h == h_void || h == h_bool || h == h_long || h == h_short || h == h_unsigned || h == h_signed || h == h_float || h == h_double || h == h_auto || h == h_wchar_t || h == h_char16_t || h == h_char32_t || h == h___int8 || h == h___int16 || h == h___int32 || h == h___int64 || h == h_const || h == h_volatile); }
 
     // One declaration. Returns the token after it.
     NI u32 item(u32 p, Where& w) {
@@ -257,7 +263,7 @@ struct Index : Core {
         // constructor, destructor, conversion
         if (w.parent >= 0 && !td) {
             u32 n = p; if (isp(n, '~')) { Ent f = e; f.name = n + 1; f.h = h_dtor; f.flags |= F_DTOR; return function(n + 2, f, w); }
-            if (isid(n) && tk(n).h == w.cls && isp(n + 1, '(')) { Ent f = e; f.name = n; f.h = h_ctor; f.flags |= F_CTOR; f.type = 0; return function(n + 1, f, w); }
+            if (isid(n) && tk(n).h == w.cls && isp(n + 1, '(') && !isp(tk(n + 1).match + 1, '(')) { Ent f = e; f.name = n; f.h = h_ctor; f.flags |= F_CTOR; f.type = 0; return function(n + 1, f, w); } // T(min)() is a method, not a constructor
         }
         if (!defined) e.decl = 0;
         return declarators(p, e, w, td, first);
@@ -294,10 +300,18 @@ struct Index : Core {
                 }
                 if (isp(q, '(')) {
                     if (isid(q + 1) && isp(q + 2, ')') && isp(q + 3, '(')) { name = q + 1; q += 3; break; } // (max)(a, b)
+                    // T (*name)(...), T (&name)[N], T (C::*name)(...) and typedefs with arbitrary return types
+                    bool ptr = false; u32 z = q + 1;
+                    if (isp(z, '*') || isp(z, '&') || isp(z, ANDAND)) ptr = true;
+                    else while (isid(z) || isp(z, COLONS)) {
+                        if (isp(z, COLONS)) { z++; if (isp(z, '*')) { ptr = true; break; } continue; }
+                        z++; if (isp(z, '<')) { const u32 a = angles(z); if (!a) break; z = a; } if (!isp(z, COLONS)) break;
+                    }
+                    if (ptr) {
+                        u32 r = q + 1; while (isp(r, '*') || isp(r, '&') || isp(r, ANDAND) || isk(r, h_const) || isp(r, '(') || (isid(r) && isp(r + 1, COLONS)) || isp(r, COLONS)) r++;
+                        if (isid(r)) { name = r; inner = true; q = skip(q); for (;;) { if (isp(q, '(') || isp(q, '[')) { q = skip(q); continue; } if (isk(q, h_const) || isk(q, h_volatile) || isp(q, '&') || isp(q, ANDAND) || isk(q, h_override) || isk(q, h_final)) { q++; continue; } if (isk(q, h_noexcept)) { q++; if (isp(q, '(')) q = skip(q); continue; } if (isk(q, h_throw) && isp(q + 1, '(')) { q = skip(q + 1); continue; } break; } break; }
+                    }
                     if (name && (name + 1 == q || isp(q - 1, '>')) && !is_builtin_type(name)) break;
-                    // int (*name)(...) or T (&name)[N]
-                    u32 r = q + 1; while (isp(r, '*') || isp(r, '&') || isp(r, ANDAND) || isk(r, h_const) || isp(r, '(') || (isid(r) && isp(r + 1, COLONS)) || isp(r, COLONS)) r++;
-                    if (isid(r)) { name = r; inner = true; q = skip(q); while (isp(q, '(') || isp(q, '[')) q = skip(q); break; }
                     fail(q); return past(q, ';') + 1;
                 }
                 if (isp(q, '~') && isp(q - 1, COLONS) && isid(q + 1)) { e.flags |= F_DTOR; name = ++q; continue; } // A::~A()
@@ -361,7 +375,7 @@ struct Index : Core {
     }
     // Can token i be the start of a declaration? Decided from the tokens around it, so all tokens can be tested at once.
     NI bool starts(u32 i) const {
-        if (tk(i).kind == T_EOF || isp(i, ';') || isp(i, '}')) return false;
+        if (tk(i).kind == T_EOF || isp(i, ';') || isp(i, ',') || isp(i, ')') || isp(i, ']') || isp(i, '}')) return false;
         const u32 e = tk(i).encl; if (i == e + 1 || i == 1) return true;
         if (isp(i - 1, ';')) return true;
         if (!isp(i - 1, '}')) return false;

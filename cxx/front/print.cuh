@@ -160,6 +160,9 @@ struct Print : Sema {
     HD bool is_vtable(const Inst& I) const { return I.args >= SPECIAL && (I.args & 15) == SP_VTABLE; }
     HD u32 self_of(const Inst& I) const { if (I.args >= SPECIAL) return (I.args & 15) == SP_STATIC ? 0 : I.cls; return I.cls && !(en(I.ent).flags & (F_STATIC | F_FRIEND)) ? I.cls : 0; }
     HD bool is_main(const Inst& I) const { return I.args < SPECIAL && !(I.ent & EMIT) && en(I.ent).h == h_main && en(I.ent).scope == GLOBAL; }
+    HD bool lib_mode() const { return find(GLOBAL, h_main) < 0; }
+    HD bool export_fn(const Inst& I) const { if (!lib_mode() || I.args >= SPECIAL || I.cls || (I.ent & EMIT)) return false; const Ent& x = en(I.ent); return x.kind == E_FUNC && !(x.flags & (F_STATIC | F_INLINE | F_CONSTEXPR)) && !helper(I); }
+    HD bool export_var(const Inst& I) const { return lib_mode() && I.args < SPECIAL && (I.ent & EMIT) && !(en(I.ent & ~EMIT).flags & F_STATIC) && I.params != 2; }
 #include "mangle.cuh"
     NI void extern_name(const Ent& x, const Inst& I) { // what a function or variable that is defined elsewhere is called there
         const u64 nw = h_oper(h_new), dl = h_oper(h_delete); s(" __asm__(\""); if (x.h == nw || x.h == h_oper(mix(h_new, '['))) s("malloc"); else if (x.h == dl || x.h == h_oper(mix(h_delete, '['))) s("free"); else if (x.flags & F_EXTC) src(tk(x.name).off, tk(x.name).len); else m_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0, x.name); s("\")");
@@ -197,14 +200,14 @@ struct Print : Sema {
     NI void proto(u32 i) {
         const Inst& I = D->inst[i]; cur = i; statics(I.vars); if (is_main(I) || helper(I)) return;
         if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k); s("];\n"); return; }
-        if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); s(I.params == 2 ? "extern " : "static "); type(I.sig); s(" "); id('g', i); if (I.params == 2) extern_name(x, I); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
-        const Ent& x = en(I.ent); const bool ext = !I.root; s(ext ? "extern " : "static "); rtype_(I.ret); c(' '); id('f', i); signature(I.ret, self_of(I), I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext) extern_name(x, I); s(";\n");
+        if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); if (I.params == 2) s("extern "); else if (!export_var(I)) s("static "); type(I.sig); s(" "); id('g', i); if (I.params == 2) extern_name(x, I); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
+        const Ent& x = en(I.ent); const bool ext = !I.root; const bool exp = export_fn(I); s(ext || exp ? "extern " : "static "); rtype_(I.ret); c(' '); id('f', i); signature(I.ret, self_of(I), I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext) extern_name(x, I); s(";\n");
     }
     NI void body(u32 i) {
         const Inst& I = D->inst[i]; cur = i; static_ends(I.vars);
         if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k); s("] = { "); for (u32 n = I.root; n; n = nd(n).next) { s("(void*)"); expr_(n); s(", "); } s("0 };\n"); return; }
         if (is_var(I)) { if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void) {\n"); locals_(I.vars); stmts(I.root); s("}\n"); } if (I.fini) { s("static void d"); num_(i); s("(void) {\n"); stmts(I.fini); s("}\n"); } return; }
-        if (!I.root) return; const bool mn = is_main(I); if (!mn) s("static "); rtype_(I.ret); c(' '); fname(i); c('('); bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; const u32 sf = self_of(I); u32 p = I.params;
+        if (!I.root) return; const bool mn = is_main(I); if (!mn && !export_fn(I)) s("static "); rtype_(I.ret); c(' '); fname(i); c('('); bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; const u32 sf = self_of(I); u32 p = I.params;
         if (p && !isref(I.ret) && by_ptr(I.ret)) { sep(); var_decl(nd(p).a); p = nd(p).next; } if (sf) { sep(); type(sf); s("* self"); } for (; p; p = nd(p).next) { sep(); var_decl(nd(p).a); } if (I.args < SPECIAL && (en(I.ent).flags & F_ELLIPSIS)) s(", ..."); else if (!any) s("void"); s(") {\n");
         locals_(I.vars); if (mn) s("start_();\n"); stmts(I.root); if (mn) s("return 0;\n"); s("}\n");
     }

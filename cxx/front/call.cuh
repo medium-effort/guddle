@@ -168,6 +168,7 @@
         if (!t) { if (a.pt == b.pt) { if (a.cls != b.cls) { if (derives(a.cls, b.cls)) return 1; if (derives(b.cls, a.cls)) return -1; } return 2; } return 0; }
         const u32 sb = bad; bad = 0; const u32 P = sig(a.e, a.cls, holes(a.e)), Q = sig(b.e, b.cls, holes(b.e)); bad = sb; if (!P || !Q) return 0; if (P == Q && p.ntp == q.ntp && p.scope == q.scope) return 2;
         const u32 pb = bare(P), qb = bare(Q); List32 m(*this, true), w(*this, true); const bool ab = unify_list(qb, pb, m), ba = unify_list(pb, qb, w); if (ab != ba) return ab ? 1 : -1; // more specialized
+        if (ln(P) == ln(Q)) { int pc = 0, qc = 0; for (u32 i = 0; i < ln(P); i++) { const Type& p = ty(li(P, i)), q = ty(li(Q, i)); if (p.k == K_LREF || p.k == K_RREF) pc += (int)cvof(p.a); if (q.k == K_LREF || q.k == K_RREF) qc += (int)cvof(q.a); } if (pc != qc) return pc > qc ? 1 : -1; } // const T& is more specialized than T& for const arguments
         if (ln(P) && ln(Q)) { const u32 c = ty(li(P, ln(P) - 1)).k, d = ty(li(Q, ln(Q) - 1)).k; if ((c == K_EXPAND) != (d == K_EXPAND)) return c == K_EXPAND ? -1 : 1; } return 0;
     }
     NI bool choose_fn(const Set& s, u32 given, const Val* a, int n, const Val* obj, Pick& best, bool noexpl = false, bool user = true) {
