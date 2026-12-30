@@ -1330,6 +1330,10 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
     // 2. Process line by line
     bool in_extable_macro = false;
     uint8_t pending_pfx = 0;
+    struct CondFrame { bool parent_active; bool active; bool seen_else; };
+    std::vector<CondFrame> cond_stack;
+    cond_stack.reserve(4);
+    bool active = true;
     size_t pos = 0;
     while (pos < src.size()) {
         size_t nl = src.find('\n', pos);
@@ -1400,10 +1404,44 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
                     ls.is_str_label = true;
                     ls.label_str = lbl;
                 }
-                stmts.push_back(ls);
+                if (active) stmts.push_back(ls);
                 part = trim_sv(part.substr(col + 1));
             }
             if (part.empty()) continue;
+
+            // GAS conditional assembly directives: `.ifc`/`.ifnc` compare two strings
+            // (e.g. libdeflate cpuid() uses `.ifnc %%ebx, %1; ... .endif` to elide the
+            // ebx save/restore when both operands resolve to the same register).
+            {
+                size_t tws = 0;
+                while (tws < part.size() && part[tws] != ' ' && part[tws] != '\t') tws++;
+                std::string_view tok = part.substr(0, tws);
+                if (tok == ".ifc" || tok == ".ifnc") {
+                    std::vector<std::string_view> cargs;
+                    if (!split_operands(trim_sv(part.substr(tws)), cargs) || cargs.size() != 2) return false;
+                    bool eq = (cargs[0] == cargs[1]);
+                    bool cond = (tok == ".ifc") ? eq : !eq;
+                    cond_stack.push_back({active, active && cond, false});
+                    active = cond_stack.back().active;
+                    continue;
+                }
+                if (tok == ".else") {
+                    if (cond_stack.empty() || cond_stack.back().seen_else ||
+                        !trim_sv(part.substr(tws)).empty()) return false;
+                    CondFrame& cf = cond_stack.back();
+                    cf.seen_else = true;
+                    cf.active = cf.parent_active && !cf.active;
+                    active = cf.active;
+                    continue;
+                }
+                if (tok == ".endif") {
+                    if (cond_stack.empty() || !trim_sv(part.substr(tws)).empty()) return false;
+                    cond_stack.pop_back();
+                    active = cond_stack.empty() ? true : cond_stack.back().active;
+                    continue;
+                }
+            }
+            if (!active) continue;
 
             // Peel standalone or inline prefixes `lock`, `rep`, `repz`/`repe`, `repnz`/`repne`
             while (!part.empty()) {
@@ -1431,7 +1469,7 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
             stmts.push_back(st);
         }
     }
-    if (in_extable_macro || pending_pfx != 0) return false;
+    if (in_extable_macro || pending_pfx != 0 || !cond_stack.empty()) return false;
     return true;
 }
 
