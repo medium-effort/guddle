@@ -59,6 +59,7 @@ enum Opcode : uint8_t {
     IR_ADD_RI32, IR_OR_RI32,  IR_AND_RI32, IR_SUB_RI32, IR_XOR_RI32, IR_CMP_RI32,
     IR_IMUL_RR64, IR_IMUL_RR32, IR_IMUL_RRI64,
     IR_CQO, IR_CDQ, IR_IDIV64, IR_DIV64, IR_MUL64, IR_IDIV32, IR_DIV32,
+    IR_DIV_CONST,
     IR_NEG64, IR_NOT64, IR_NEG32, IR_NOT32,
     IR_SHL_CL64, IR_SHR_CL64, IR_SAR_CL64,
     IR_SHL_CL32, IR_SHR_CL32, IR_SAR_CL32,
@@ -106,7 +107,7 @@ static const char* const OPCODE_NAMES[] = {
     "IR_ADD_RI32", "IR_OR_RI32", "IR_AND_RI32", "IR_SUB_RI32", "IR_XOR_RI32",
     "IR_CMP_RI32", "IR_IMUL_RR64", "IR_IMUL_RR32", "IR_IMUL_RRI64", "IR_CQO",
     "IR_CDQ", "IR_IDIV64", "IR_DIV64", "IR_MUL64", "IR_IDIV32", "IR_DIV32",
-    "IR_NEG64", "IR_NOT64", "IR_NEG32", "IR_NOT32", "IR_SHL_CL64", "IR_SHR_CL64",
+    "IR_DIV_CONST", "IR_NEG64", "IR_NOT64", "IR_NEG32", "IR_NOT32", "IR_SHL_CL64", "IR_SHR_CL64",
     "IR_SAR_CL64", "IR_SHL_CL32", "IR_SHR_CL32", "IR_SAR_CL32", "IR_SHL_I64",
     "IR_SHR_I64", "IR_SAR_I64", "IR_SHL_I32", "IR_SHR_I32", "IR_SAR_I32",
     "IR_ROR_I32", "IR_ROR_I64", "IR_SETCC", "IR_JMP", "IR_JCC", "IR_JMP_TABLE",
@@ -152,7 +153,10 @@ struct Symbol {
     SymbolKind kind;
     std::string name;
     uint32_t inst;
-    std::string bytes; // raw literal text for string symbols
+    std::string bytes; // raw data bytes for string/guid symbols
+    uint32_t size = 0;
+    uint32_t align = 1;
+    uint32_t flags = 0; // bit 0: defined in this object, bit 1: external linkage
 };
 
 struct OpHistogram {
@@ -165,11 +169,15 @@ struct FnReport {
     std::string name;
     bool lowered = false;
     bool valid = false;
+    bool synthetic = false;
+    uint32_t sym = UINT32_MAX;
     uint32_t ops = 0;
     uint32_t frame = 0;
+    uint8_t ret_kind = 0;
     std::string gap_kind;
     std::string gap;
     std::vector<std::string> errors;
+    std::vector<IrOp> code;
 };
 
 struct JsonReport {
@@ -189,6 +197,7 @@ class ToIr : public Sema {
 public:
     JsonReport lower_all(Db* db);
     static std::string to_json(const JsonReport& r);
+    static std::string to_bundle(const JsonReport& r);
 private:
     static constexpr u32 SCRATCH_SLOTS = 64;
     static constexpr u32 ARGSTAGE_SLOTS = 32;
@@ -236,8 +245,150 @@ private:
         bool is_main = false;
     };
 
+    struct PendingThunk {
+        uint32_t owner_inst = 0;
+        uint32_t lid = 0;
+        uint32_t sym = 0;
+    };
     FnCtx* fn_ = nullptr;
     std::unordered_map<std::string, uint32_t> sym_index_;
+    std::vector<PendingThunk> pending_thunks_;
+    std::unordered_map<uint64_t, uint32_t> thunk_index_;
+
+    std::string decode_string_tokens(uint32_t first_tok, uint32_t count) const {
+        std::string out;
+        for (uint32_t i = 0; i < count && first_tok + i < D->ntok; i++) {
+            const Tok& t = tk(first_tok + i);
+            const char* s = D->src + t.off;
+            uint32_t n = t.len, p = 0;
+            while (p < n && s[p] != '"') p++;
+            if (p >= n) continue;
+            p++;
+            while (p < n) {
+                unsigned char c = (unsigned char)s[p++];
+                if (c == '"') break;
+                if (c != '\\') { out.push_back((char)c); continue; }
+                if (p >= n) break;
+                char e = s[p++];
+                switch (e) {
+                case 'n': out.push_back('\n'); break;
+                case 't': out.push_back('\t'); break;
+                case 'r': out.push_back('\r'); break;
+                case 'a': out.push_back('\a'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'v': out.push_back('\v'); break;
+                case '\\': out.push_back('\\'); break;
+                case '\'': out.push_back('\''); break;
+                case '"': out.push_back('"'); break;
+                case '?': out.push_back('?'); break;
+                case 'x': {
+                    unsigned v = 0; int k = 0;
+                    while (p < n) {
+                        char h = s[p]; unsigned d;
+                        if (h >= '0' && h <= '9') d = (unsigned)(h - '0');
+                        else if (h >= 'a' && h <= 'f') d = (unsigned)(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') d = (unsigned)(h - 'A' + 10);
+                        else break;
+                        v = v * 16u + d; p++; k++;
+                    }
+                    if (k) out.push_back((char)(v & 0xFF));
+                    break;
+                }
+                case 'u':
+                case 'U': {
+                    int want = (e == 'u') ? 4 : 8;
+                    unsigned v = 0; int k = 0;
+                    while (k < want && p < n) {
+                        char h = s[p]; unsigned d;
+                        if (h >= '0' && h <= '9') d = (unsigned)(h - '0');
+                        else if (h >= 'a' && h <= 'f') d = (unsigned)(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') d = (unsigned)(h - 'A' + 10);
+                        else break;
+                        v = v * 16u + d; p++; k++;
+                    }
+                    if (v < 0x80u) out.push_back((char)v);
+                    else if (v < 0x800u) {
+                        out.push_back((char)(0xC0u | (v >> 6)));
+                        out.push_back((char)(0x80u | (v & 0x3Fu)));
+                    } else if (v < 0x10000u) {
+                        out.push_back((char)(0xE0u | (v >> 12)));
+                        out.push_back((char)(0x80u | ((v >> 6) & 0x3Fu)));
+                        out.push_back((char)(0x80u | (v & 0x3Fu)));
+                    } else {
+                        out.push_back((char)(0xF0u | (v >> 18)));
+                        out.push_back((char)(0x80u | ((v >> 12) & 0x3Fu)));
+                        out.push_back((char)(0x80u | ((v >> 6) & 0x3Fu)));
+                        out.push_back((char)(0x80u | (v & 0x3Fu)));
+                    }
+                    break;
+                }
+                default:
+                    if (e >= '0' && e <= '7') {
+                        unsigned v = (unsigned)(e - '0'); int k = 1;
+                        while (k < 3 && p < n && s[p] >= '0' && s[p] <= '7') {
+                            v = v * 8u + (unsigned)(s[p++] - '0'); k++;
+                        }
+                        out.push_back((char)(v & 0xFF));
+                    } else {
+                        out.push_back(e);
+                    }
+                    break;
+                }
+            }
+        }
+        out.push_back('\0');
+        return out;
+    }
+
+    std::string raw_inst_name(uint32_t inst) const {
+        const Inst& I = D->inst[inst];
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        if (ent < D->cnt[C_ENT] && ent < 0x7fffffffu) {
+            const Ent& e = D->ent[ent];
+            if (e.name && e.name < D->ntok) {
+                std::string n = ntext(e.name);
+                if (!n.empty()) return n;
+            }
+        }
+        std::string n = inst_name(inst);
+        size_t at = n.rfind('@');
+        return at == std::string::npos ? n : n.substr(0, at);
+    }
+
+    void finalize_symbols() {
+        for (Symbol& s : symbols_) {
+            if (s.kind == SYM_LIBRARY) {
+                s.flags = 2; s.size = 0; s.align = 1;
+            } else if (s.kind == SYM_STRING) {
+                s.flags = 1; s.size = (uint32_t)s.bytes.size(); s.align = 1;
+            } else if (s.kind == SYM_DATA) {
+                if (s.bytes.empty() && s.size == 0) { s.size = 8; s.align = 8; }
+                if (!s.flags) s.flags = 1;
+            } else if (s.kind == SYM_FUNC) {
+                bool has_body = s.inst < D->cnt[C_INST] && D->inst[s.inst].root != 0;
+                if (has_body) {
+                    bool is_main_fn = false;
+                    const Inst& I = D->inst[s.inst];
+                    if (I.args < Sema::SPECIAL && !((u32)I.ent & (u32)EMIT)) {
+                        u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
+                        if (ent < D->cnt[C_ENT]) {
+                            const Ent& e = D->ent[ent];
+                            if (e.h == h_main && e.scope == GLOBAL && s.name.rfind("main@", 0) == 0) is_main_fn = true;
+                        }
+                    }
+                    if (is_main_fn) { s.name = "main"; s.flags = 3; }
+                    else { s.flags = 1; }
+                } else {
+                    s.name = raw_inst_name(s.inst);
+                    s.flags = 2;
+                }
+            }
+        }
+    }
+
+    static void bundle_u32(std::string& o, uint32_t v) { o.append((const char*)&v, 4); }
+    static void bundle_u64(std::string& o, uint64_t v) { o.append((const char*)&v, 8); }
     std::vector<Symbol> symbols_;
     std::string cur_file_;
 
@@ -321,17 +472,25 @@ private:
     uint32_t sym_guid(uint32_t off, const uint8_t g[16]) {
         std::string k = "G:" + std::to_string(off);
         std::string bytes((const char*)g, 16);
-        return intern_symbol(SYM_DATA, k, "guid@" + std::to_string(off), 0, bytes);
+        uint32_t id = intern_symbol(SYM_DATA, k, "guid@" + std::to_string(off), 0, bytes);
+        symbols_[id].size = 16; symbols_[id].align = 1; symbols_[id].flags = 1;
+        return id;
     }
     uint32_t sym_static_local(uint32_t inst, uint32_t lid, const char* prefix, uint32_t d) {
         std::string k = std::string(prefix) + ":" + std::to_string(inst) + ":" + std::to_string(lid);
         std::string name = std::string(prefix == "LS" ? "static" : "guard") + "_" + std::to_string(inst) + "_" + std::to_string(d);
         return intern_symbol(SYM_DATA, k, name, inst, "");
     }
+    uint32_t sym_static_dtor(uint32_t inst, uint32_t lid, uint32_t d) {
+        std::string k = "DD:" + std::to_string(inst) + ":" + std::to_string(lid);
+        std::string name = "d_" + std::to_string(inst) + "_" + std::to_string(d);
+        return intern_symbol(SYM_FUNC, k, name, inst);
+    }
     uint32_t sym_library(uint32_t rt_index) {
         static const char* const names[] = {
             "malloc", "free", "memcpy", "memset", "strlen", "gx_wcslen", "memcmp", "memchr",
-            "gx_wmemchr", "gx_wmemcmp", "gx_inf", "gx_inff", "gx_nan", "gx_nanf", "gx_nans", "gx_nansf"
+            "gx_wmemchr", "gx_wmemcmp", "gx_inf", "gx_inff", "gx_nan", "gx_nanf", "gx_nans", "gx_nansf",
+            "atexit"
         };
         if (rt_index >= sizeof(names) / sizeof(names[0])) return UINT32_MAX;
         return intern_symbol(SYM_LIBRARY, "L:" + std::to_string(rt_index), names[rt_index], UINT32_MAX);
@@ -866,11 +1025,7 @@ private:
             break;
         case X_STR: {
             if (!x.a || x.a >= D->ntok) { ok = gap(f, "X_STR", "bad string token"); break; }
-            std::string bytes;
-            for (uint32_t i = 0; i < x.b && x.a + i < D->ntok; i++) {
-                const Tok& t = tk(x.a + i);
-                bytes.append(D->src + t.off, t.len);
-            }
+            std::string bytes = decode_string_tokens(x.a, x.b);
             uint32_t sid = sym_string(n, bytes);
             emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sid, 0);
             ok = true;
@@ -955,12 +1110,7 @@ private:
             break;
         }
         case X_STR: {
-            std::string bytes;
-            uint32_t p = x.a, cnt = x.b;
-            for (uint32_t i = 0; i < cnt && p + i < D->ntok; i++) {
-                const Tok& t = tk(p + i);
-                bytes.append(D->src + t.off, t.len);
-            }
+            std::string bytes = decode_string_tokens(x.a, x.b);
             uint32_t sid = sym_string(n, bytes);
             emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sid, 0);
             ok = true;
@@ -1772,11 +1922,16 @@ private:
         }
         int64_t ret_temp_off = 0;
         if (ret_hidden) ret_temp_off = alloc_calltemp(f, ret_sz, 16);
+        std::vector<int64_t> arg_offs(arg_nodes.size(), 0);
+        for (size_t i = 0; i < arg_nodes.size(); i++) {
+            int64_t asz = (is_class(arg_types[i]) || is_arr(arg_types[i])) ? (arg_sizes[i] > 8 ? arg_sizes[i] : 8) : 8;
+            arg_offs[i] = alloc_calltemp(f, asz, 8);
+        }
         for (size_t i = 0; i < arg_nodes.size(); i++) {
             u32 q = arg_nodes[i];
             u32 at = arg_types[i];
             if (!lower_value(f, q)) return false;
-            int64_t off = argstage_off(f, (uint32_t)i);
+            int64_t off = arg_offs[i];
             if (is_float(at)) {
                 if (base_kind(at) == K_FLOAT) emit(f, IR_MOVSS_MX, RBP, XMM0, (uint64_t)off, 0);
                 else emit(f, IR_MOVSD_MX, RBP, XMM0, (uint64_t)off, 0);
@@ -1798,14 +1953,24 @@ private:
             }
         }
         uint32_t mask = 0;
+        // Win64: dynamically reserve 32-byte home space plus any stack arguments below RSP so the
+        // optimizer's frame shrink cannot make outgoing calls overlap locals/call temps/callee saves.
+        size_t nslots = arg_nodes.size() + (size_t)shift;
+        size_t extra_stack = nslots > 4 ? nslots - 4 : 0;
+        int64_t stack_bytes = 32 + (int64_t)(((extra_stack * 8 + 15) & ~(size_t)15));
+        emit_mov_rr64(f, R11, RSP);
+        emit_sub_ri64(f, RSP, 16);
+        emit(f, IR_AND_RI64, RSP, 0, (uint64_t)(int64_t)-16);
+        emit(f, IR_MOV_MR64, RSP, R11, 0, 0);
+        emit_sub_ri64(f, RSP, stack_bytes);
         // stack arguments (positions 4..31)
         for (size_t i = 0; i < arg_nodes.size(); i++) {
             size_t pos = i + (size_t)shift;
             if (pos < 4) continue;
-            int64_t off = argstage_off(f, (uint32_t)i);
+            int64_t off = arg_offs[i];
             int64_t stackdisp = 32 + 8 * (int64_t)(pos - 4);
-            emit(f, IR_MOV_RM64, R10, RBP, (uint64_t)off, 0);
-            emit(f, IR_MOV_MR64, RSP, R10, (uint64_t)stackdisp, 0);
+            emit(f, IR_MOV_RM64, RAX, RBP, (uint64_t)off, 0);
+            emit(f, IR_MOV_MR64, RSP, RAX, (uint64_t)stackdisp, 0);
         }
         if (ret_hidden) {
             emit_lea(f, GP_ARG[0], RBP, ret_temp_off);
@@ -1814,7 +1979,7 @@ private:
         for (size_t i = 0; i < arg_nodes.size(); i++) {
             size_t pos = i + (size_t)shift;
             if (pos >= 4) break;
-            int64_t off = argstage_off(f, (uint32_t)i);
+            int64_t off = arg_offs[i];
             if (is_float(arg_types[i])) {
                 if (base_kind(arg_types[i]) == K_FLOAT) {
                     emit(f, IR_MOVSS_XM, (uint8_t)XMM_ARG[pos], RBP, (uint64_t)off, 0);
@@ -1838,6 +2003,8 @@ private:
             emit(f, IR_CALL_R64, RAX, 0, 0, aux);
             free_scratch(f); // target_slot
         }
+        emit_add_ri64(f, RSP, stack_bytes);
+        emit(f, IR_MOV_RM64, RSP, RSP, 0, 0);
         if (ret_hidden) {
             emit_lea(f, RAX, RBP, ret_temp_off);
             return true;
@@ -1971,8 +2138,8 @@ private:
         case S_ONCE: {
             const Node y = nd(x.a);
             if (y.op != L_VAR || !(y.c & LF_STATIC)) { ok = gap_node(f, "S_ONCE without static local", n); break; }
-            if (y.c & LF_DTOR) { ok = gap(f, "static-local", "static local destructor registration is not supported"); break; }
             uint32_t gid = sym_static_local(f.inst, x.a, "LG", y.d);
+            symbols_[gid].size = 1; symbols_[gid].align = 1; symbols_[gid].flags = 1;
             uint32_t skip = new_label(f);
             emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, gid, 0);
             emit(f, IR_MOVZX_RM8, RAX, RAX, 0, 0);
@@ -1982,6 +2149,22 @@ private:
             emit_mov_ri64(f, RCX, 1);
             emit(f, IR_MOV_MR8, RAX, RCX, 0, 0);
             if (x.b && !lower_stmt(f, x.b)) { ok = false; break; }
+            if (y.c & LF_DTOR) {
+                uint64_t tk = ((uint64_t)f.inst << 32) | (uint64_t)x.a;
+                auto ti = thunk_index_.find(tk);
+                uint32_t dsym = UINT32_MAX;
+                if (ti == thunk_index_.end()) {
+                    dsym = sym_static_dtor(f.inst, x.a, y.d);
+                    thunk_index_[tk] = dsym;
+                    pending_thunks_.push_back({ f.inst, x.a, dsym });
+                } else {
+                    dsym = ti->second;
+                }
+                emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, dsym, 0);
+                emit_mov_rr64(f, RCX, RAX);
+                uint32_t at_exit = sym_library(16);
+                emit(f, IR_CALL_SYM, 0, 0, at_exit, CALL_ARGS | 1u);
+            }
             bind_label(f, skip);
             ok = true;
             break;
@@ -2160,9 +2343,16 @@ private:
             if (nd(l).op != L_VAR) continue;
             const Node& v = nd(l);
             if (v.c & LF_STATIC) {
-                if (v.c & LF_DTOR)
-                    return gap(f, "static-local", "static local with non-trivial destructor registration is not supported");
-                f.local_static_sym[l] = sym_static_local(f.inst, l, "LS", v.d);
+                uint32_t sid = sym_static_local(f.inst, l, "LS", v.d);
+                f.local_static_sym[l] = sid;
+                bool sb = bad; bad = false; u32 al = 1; u32 z = sizeof_type(v.t, 1, al); bool failed = bad != 0; bad = sb;
+                if (failed) {
+                    if (is_class(v.t) && is_empty(v.t)) { z = 1; al = 1; }
+                    else { z = 8; al = 8; }
+                }
+                symbols_[sid].size = z ? z : 1;
+                symbols_[sid].align = al ? al : 1;
+                symbols_[sid].flags = 1;
                 continue;
             }
             bool byptr = (v.c & LF_BYPTR) != 0 || isref(v.t);
@@ -2318,6 +2508,33 @@ private:
         return true;
     }
 
+    bool lower_thunk(FnCtx& f, u32 owner_inst, u32 lid) {
+        const Node& v = nd(lid);
+        f.inst = owner_inst;
+        f.ret_type = K_VOID;
+        f.ret_void = true;
+        f.ret_kind = RET_VOID;
+        f.local_static_sym[lid] = sym_static_local(owner_inst, lid, "LS", v.d);
+        f.local_bytes = 0;
+        f.frame_size = align16(calltemp_base_mag(f) + 32 + STACK_ARG_BYTES);
+        emit_push(f, RBP);
+        emit_mov_rr64(f, RBP, RSP);
+        emit(f, IR_PROLOGUE_SUB_RSP, RSP, 0, (uint64_t)f.frame_size);
+        if (!lower_stmts(f, nd(lid).next)) return false;
+        emit_leave(f);
+        emit_ret(f);
+        for (auto& fx : f.fixups) {
+            int64_t target = f.labels[(size_t)fx.second];
+            if (target < 0) return gap(f, "branch", "internal label was never bound");
+            if (target >= (int64_t)f.ops.size()) return gap(f, "branch", "branch target out of range");
+            f.ops[fx.first].imm = (uint64_t)target;
+            if (!(f.ops[(size_t)target].flags & 1)) f.ops[(size_t)target].flags |= 1;
+        }
+        f.frame_size = align16(calltemp_base_mag(f) + f.calltemp_used + 32 + STACK_ARG_BYTES);
+        if (f.ops.size() > 2 && f.ops[2].op == IR_PROLOGUE_SUB_RSP) f.ops[2].imm = (uint64_t)f.frame_size;
+        return true;
+    }
+
     // ------------------------------------------------------------ validation
     void add_err(FnReport& r, const std::string& e) { r.errors.push_back(e); }
     bool is_mem_op(uint8_t op) {
@@ -2421,6 +2638,8 @@ inline JsonReport ToIr::lower_all(Db* db) {
     start(db, 0);
     symbols_.clear();
     sym_index_.clear();
+    pending_thunks_.clear();
+    thunk_index_.clear();
     uint32_t ni = D->cnt[C_INST];
     for (uint32_t id = 1; id < ni; id++) {
         const Inst& I = D->inst[id];
@@ -2446,12 +2665,14 @@ inline JsonReport ToIr::lower_all(Db* db) {
         fr.inst = id;
         fr.name = inst_name(id);
         // make sure symbols used by lowered functions exist even if a call target was not lowered yet
-        if (I.args < Sema::SPECIAL) sym_func(id);
+        fr.sym = sym_func(id);
         bool lowered = lower_one(f);
         if (lowered && !f.gap_flag) {
             fr.lowered = true;
             fr.ops = (uint32_t)f.ops.size();
             fr.frame = (uint32_t)f.frame_size;
+            fr.ret_kind = f.ret_kind;
+            fr.code = f.ops;
             validate_fn(f, fr);
             rep.functions_lowered++;
             rep.total_ops += fr.ops;
@@ -2466,6 +2687,46 @@ inline JsonReport ToIr::lower_all(Db* db) {
         }
         rep.functions.push_back(fr);
     }
+    // Static-local destructor thunks (synthetic functions referenced by atexit in S_ONCE).
+    for (const PendingThunk& pt : pending_thunks_) {
+        FnCtx tf;
+        tf.I = &D->inst[pt.owner_inst];
+        FnReport tr;
+        tr.inst = pt.owner_inst;
+        tr.name = symbols_[(size_t)pt.sym].name;
+        tr.synthetic = true;
+        tr.sym = pt.sym;
+        bool ok = lower_thunk(tf, pt.owner_inst, pt.lid);
+        if (ok && !tf.gap_flag) {
+            tr.lowered = true;
+            tr.ops = (uint32_t)tf.ops.size();
+            tr.frame = (uint32_t)tf.frame_size;
+            tr.ret_kind = tf.ret_kind;
+            tr.code = tf.ops;
+            validate_fn(tf, tr);
+            rep.total_ops += tr.ops;
+            for (const IrOp& o : tf.ops) if (o.op < IR__COUNT) rep.hist.counts[o.op]++;
+            if (!tr.errors.empty()) rep.validation_errors += (uint32_t)tr.errors.size();
+        } else {
+            tr.lowered = false;
+            tr.valid = false;
+            tr.gap_kind = tf.gap_kind.empty() ? "static-local-dtor" : tf.gap_kind;
+            tr.gap = tf.gapmsg.empty() ? "static local destructor thunk lowering failed" : tf.gapmsg;
+            for (FnReport& owner : rep.functions) {
+                if (owner.inst == pt.owner_inst && !owner.synthetic && owner.lowered) {
+                    owner.lowered = false;
+                    owner.valid = false;
+                    owner.gap_kind = tr.gap_kind;
+                    owner.gap = tr.gap;
+                    rep.functions_lowered--;
+                    rep.functions_with_gap++;
+                    break;
+                }
+            }
+        }
+        rep.functions.push_back(tr);
+    }
+    finalize_symbols();
     rep.symbols = symbols_;
     return rep;
 }
@@ -2484,6 +2745,46 @@ inline std::string json_escape(const std::string& s) {
             if (c < 32 || c >= 127) { char b[8]; snprintf(b, sizeof b, "\\u%04x", (unsigned)c); o += b; }
             else o += (char)c;
             break;
+        }
+    }
+    return o;
+}
+
+inline std::string ToIr::to_bundle(const JsonReport& r) {
+    std::string o;
+    uint32_t nf = 0, no = 0;
+    for (const FnReport& f : r.functions) if (f.lowered && f.valid) { nf++; no += (uint32_t)f.code.size(); }
+    o.append("GXIRBND1", 8);
+    bundle_u32(o, 1u);
+    bundle_u32(o, (uint32_t)r.symbols.size());
+    bundle_u32(o, nf);
+    bundle_u32(o, no);
+    bundle_u32(o, 0u);
+    for (const Symbol& s : r.symbols) {
+        bundle_u32(o, (uint32_t)s.kind);
+        bundle_u32(o, (uint32_t)s.name.size());
+        bundle_u32(o, (uint32_t)s.bytes.size());
+        bundle_u32(o, s.inst);
+        bundle_u32(o, s.size);
+        bundle_u32(o, s.align);
+        bundle_u32(o, s.flags);
+        bundle_u32(o, 0u);
+        o.append(s.name);
+        o.append(s.bytes);
+    }
+    for (const FnReport& f : r.functions) {
+        if (!(f.lowered && f.valid)) continue;
+        bundle_u32(o, f.sym);
+        bundle_u32(o, (f.synthetic ? 1u : 0u));
+        bundle_u32(o, (uint32_t)f.code.size());
+        bundle_u32(o, f.frame);
+        bundle_u32(o, (uint32_t)f.ret_kind);
+        bundle_u32(o, f.inst);
+        for (const IrOp& op : f.code) {
+            uint64_t lo = (uint64_t)op.op | ((uint64_t)op.r1 << 8) | ((uint64_t)op.r2 << 16) |
+                          ((uint64_t)op.flags << 24) | ((uint64_t)op.aux << 32);
+            bundle_u64(o, lo);
+            bundle_u64(o, op.imm);
         }
     }
     return o;

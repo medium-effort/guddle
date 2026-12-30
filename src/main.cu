@@ -3,6 +3,7 @@
 #include "host_info.hpp"
 #include "host_link.hpp"
 #include "host_server.hpp"
+#include "ir_bundle.hpp"
 #include <future>
 #include <chrono>
 #include <filesystem>
@@ -75,6 +76,7 @@ struct CliOpts {
     std::string out_file;
     std::string out_dir;
     std::string emit_archive;
+    std::string from_ir;
     std::string builtin_inc = resolve_builtin_inc();
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
@@ -136,6 +138,7 @@ static void print_usage(FILE* fp) {
         "  -o <file>              Output file (default: the first source file's name with .exe)\n"
         "  -c                     Only compile to object files, do not link\n"
         "  --outdir <dir>         Only compile, and write the object files into <dir>\n"
+"  --from-ir <bundle>     Compile a direct C++ IrOp bundle (opt-in)\n"
         "  -I<dir>, -isystem <d>  Add a header folder\n"
         "  -idirafter <dir>       Add a header folder that is searched last\n"
         "  -D<name[=value]>       Define a macro\n"
@@ -175,6 +178,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
         else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
+        else if (a == "--from-ir" && i + 1 < argc) { opt.from_ir = argv[++i]; }
         else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
         else if (a == "--profile") { opt.profile = true; }
 #ifndef GPU2EXE_ARCH_D_ONLY
@@ -224,8 +228,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     plat_fwd_slashes(opt.out_file);
     plat_fwd_slashes(opt.out_dir);
     plat_fwd_slashes(opt.emit_archive);
+    plat_fwd_slashes(opt.from_ir);
 #endif
-    return !opt.inputs.empty() || (!opt.link_inputs.empty() && !opt.compile_only);
+    return !opt.from_ir.empty() || !opt.inputs.empty() || (!opt.link_inputs.empty() && !opt.compile_only);
 }
 
 // ============================================================
@@ -1305,6 +1310,76 @@ static int run_compile_and_link(const CliOpts& opt) {
     return rc;
 }
 
+static bool write_bin_file(const std::string& path, const std::vector<uint8_t>& data) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.write((const char*)data.data(), (std::streamsize)data.size());
+    return (bool)f;
+}
+
+// Opt-in direct C++ IR bundle path: front --ir-bundle -> GPU optimize/lower -> host ELF -> COFF.
+static int run_from_ir(const CliOpts& opt) {
+    std::vector<uint8_t> elf;
+    std::string err;
+    if (!ir_bundle_compile_file(opt.from_ir, elf, err)) {
+        fprintf(stderr, "gpu2exe: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<uint8_t> coff;
+    if (!host_coff::elf_to_coff(elf.data(), elf.size(), coff, err)) {
+        fprintf(stderr, "gpu2exe: %s\n", err.c_str());
+        return 1;
+    }
+    bool compile_only = opt.compile_only || !opt.out_dir.empty() || !opt.emit_archive.empty() ||
+                        has_suffix(opt.out_file, ".o") || has_suffix(opt.out_file, ".obj");
+    if (compile_only) {
+        if (!opt.emit_archive.empty()) {
+            fprintf(stderr, "gpu2exe: --from-ir does not support --emit-archive yet\n");
+            return 1;
+        }
+        std::string out;
+        if (!opt.out_file.empty()) out = opt.out_file;
+        else {
+            std::string rel = fast_stem(opt.from_ir) + ".o";
+            if (!opt.out_dir.empty()) {
+                out = opt.out_dir;
+                if (!out.empty() && out.back() != '/') out.push_back('/');
+                out += rel;
+            } else {
+                out = rel;
+            }
+        }
+        if (!write_bin_file(out, coff)) {
+            fprintf(stderr, "gpu2exe: cannot write %s\n", out.c_str());
+            return 1;
+        }
+        return 0;
+    }
+    std::error_code ec;
+    std::string tmp_dir = plat_temp_dir() + "/gpu2exe_ir_" + std::to_string(::getpid());
+    std::filesystem::create_directories(tmp_dir, ec);
+    std::string obj = tmp_dir + "/" + fast_stem(opt.from_ir) + ".o";
+    if (!write_bin_file(obj, coff)) {
+        fprintf(stderr, "gpu2exe: cannot write %s\n", obj.c_str());
+        std::filesystem::remove_all(tmp_dir, ec);
+        return 1;
+    }
+    host_link::Toolchain toolchain = host_link::find_toolchain();
+    host_link::Options lo;
+    lo.inputs.push_back(obj);
+    lo.inputs.insert(lo.inputs.end(), opt.link_inputs.begin(), opt.link_inputs.end());
+    lo.flags = opt.link_flags;
+    const bool dll = std::find(opt.link_flags.begin(), opt.link_flags.end(), "-shared") != opt.link_flags.end();
+    lo.output = !opt.out_file.empty() ? opt.out_file : fast_stem(opt.from_ir);
+    if (opt.out_file.empty() || !std::filesystem::path(lo.output).has_extension()) lo.output += dll ? ".dll" : ".exe";
+    lo.runtime_lib = (std::filesystem::path(self_exe_path()).parent_path() / "gpu2exe_rt.lib").string();
+    if (!std::filesystem::exists(lo.runtime_lib, ec)) lo.runtime_lib.clear();
+    lo.response_file = tmp_dir + "/link.rsp";
+    int rc = host_link::link(toolchain, lo);
+    std::filesystem::remove_all(tmp_dir, ec);
+    return rc;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2) { // no CUDA needed, except in the background process itself
         const std::string a = argv[1];
@@ -1334,7 +1409,7 @@ int main(int argc, char** argv) {
         const std::string h = bundled_headers(resolve_builtin_inc());
         if (!h.empty()) opt.after_inc_dirs.push_back(h);
     }
-    const int rc = run_compile_and_link(opt);
+    const int rc = !opt.from_ir.empty() ? run_from_ir(opt) : run_compile_and_link(opt);
     fflush(stdout);
     fflush(stderr);
     _exit(rc); // skips the slow shutdown of CUDA

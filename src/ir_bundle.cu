@@ -1,0 +1,429 @@
+// Binary IR-bundle loader and GPU pipeline runner for direct C++ lowering.
+// Bundle format (little-endian, version 1):
+//   header: "GXIRBND1", version=1, num_symbols, num_functions, total_ops, reserved
+//   symbol: 8 x u32 (kind, name_len, data_len, inst, size, align, flags, reserved)
+//           followed by name bytes and data bytes
+//   function: 6 x u32 (sym, flags, num_ops, frame, ret_kind, inst)
+//             followed by num_ops x (u64 lo, u64 imm) IrOp records
+#include "ir_bundle.hpp"
+#include "compiler_api.hpp"
+#include "optimize.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <vector>
+
+namespace {
+
+struct Buf {
+    std::vector<uint8_t> b;
+    size_t p = 0;
+    bool u32(uint32_t& v) { if (p + 4 > b.size()) return false; memcpy(&v, &b[p], 4); p += 4; return true; }
+    bool u64(uint64_t& v) { if (p + 8 > b.size()) return false; memcpy(&v, &b[p], 8); p += 8; return true; }
+    bool bytes(void* d, size_t n) { if (p + n > b.size()) return false; memcpy(d, &b[p], n); p += n; return true; }
+    bool str(std::string& s, size_t n) {
+        if (p + n > b.size()) return false;
+        s.assign((const char*)&b[p], n); p += n; return true;
+    }
+};
+
+struct BSymbol {
+    uint32_t kind = 0, inst = 0, size = 0, align = 1, flags = 0;
+    std::string name;
+    std::vector<uint8_t> bytes;
+};
+
+struct BFunc {
+    uint32_t sym = 0, flags = 0, num_ops = 0, frame = 0, ret_kind = 0, inst = 0;
+    std::vector<IrOp> ops;
+};
+
+struct DevArena {
+    std::vector<void*> ptrs;
+    ~DevArena() { for (void* p : ptrs) if (p) cudaFree(p); }
+    cudaError_t alloc(void** out, size_t bytes) {
+        if (bytes == 0) bytes = 1;
+        cudaError_t e = cudaMalloc(out, bytes);
+        if (e == cudaSuccess) ptrs.push_back(*out);
+        return e;
+    }
+};
+
+struct ElfSym {
+    std::string name;
+    uint8_t bind = 0, type = 0;
+    uint16_t shndx = 0;
+    uint64_t value = 0, size = 0;
+    uint32_t orig = 0xFFFFFFFFu;
+};
+
+struct RelocEntry {
+    uint32_t offset = 0, sym = 0;
+    uint8_t type = 0;
+    int64_t addend = 0;
+};
+
+void put8(std::vector<uint8_t>& o, uint8_t v) { o.push_back(v); }
+void put16(std::vector<uint8_t>& o, uint16_t v) { o.insert(o.end(), (uint8_t*)&v, (uint8_t*)&v + 2); }
+void put32(std::vector<uint8_t>& o, uint32_t v) { o.insert(o.end(), (uint8_t*)&v, (uint8_t*)&v + 4); }
+void put64(std::vector<uint8_t>& o, uint64_t v) { o.insert(o.end(), (uint8_t*)&v, (uint8_t*)&v + 8); }
+void put64_at(uint8_t* p, size_t off, uint64_t v) { memcpy(p + off, &v, 8); }
+void putstr(std::vector<uint8_t>& o, const std::string& s) { o.insert(o.end(), s.begin(), s.end()); }
+void align_vec(std::vector<uint8_t>& o, size_t a) { while (o.size() % a) o.push_back(0); }
+
+struct Shdr {
+    uint32_t name = 0, type = 0;
+    uint64_t flags = 0, off = 0, size = 0;
+    uint32_t link = 0, info = 0;
+    uint64_t align = 1, entsize = 0;
+};
+
+uint32_t add_shname(std::vector<uint8_t>& tab, const std::string& s) {
+    uint32_t at = (uint32_t)tab.size();
+    tab.insert(tab.end(), s.begin(), s.end());
+    tab.push_back(0);
+    return at;
+}
+
+bool build_elf(const std::vector<BSymbol>& syms,
+               const std::vector<BFunc>& funcs,
+               const std::vector<FuncJob>& jobs,
+               const std::vector<uint8_t>& code_arena,
+               const std::vector<RelocRec>& relocs,
+               std::vector<uint8_t>& elf_out,
+               std::string& err) {
+    // Section contents and data-symbol placement.
+    std::vector<uint8_t> rodata, data;
+    uint64_t bss_size = 0;
+    struct Place { uint16_t shndx = 0; uint64_t value = 0; };
+    std::vector<Place> place(syms.size());
+    auto align_up = [](uint64_t v, uint64_t a) -> uint64_t {
+        if (a <= 1) return v;
+        return (v + a - 1) / a * a;
+    };
+    for (size_t i = 0; i < syms.size(); i++) {
+        const BSymbol& s = syms[i];
+        if (s.kind == 2) { // SYM_STRING
+            uint64_t a = s.align ? s.align : 1;
+            rodata.resize((size_t)align_up(rodata.size(), a), 0);
+            place[i] = { 2, rodata.size() };
+            rodata.insert(rodata.end(), s.bytes.begin(), s.bytes.end());
+            if (s.bytes.empty()) rodata.push_back(0);
+        } else if (s.kind == 1) { // SYM_DATA
+            if (!s.bytes.empty()) {
+                uint64_t a = s.align ? s.align : 1;
+                rodata.resize((size_t)align_up(rodata.size(), a), 0);
+                place[i] = { 2, rodata.size() };
+                rodata.insert(rodata.end(), s.bytes.begin(), s.bytes.end());
+            } else {
+                uint64_t a = s.align ? s.align : 1;
+                uint64_t sz = s.size ? s.size : 1;
+                bss_size = align_up(bss_size, a);
+                place[i] = { 4, bss_size };
+                bss_size += sz;
+            }
+        }
+    }
+    align_vec(rodata, 16);
+
+    // Function symbols map to lowered code offsets.
+    std::vector<int> func_of_sym(syms.size(), -1);
+    for (size_t j = 0; j < funcs.size(); j++) {
+        if (funcs[j].sym < syms.size()) func_of_sym[funcs[j].sym] = (int)j;
+    }
+    std::vector<ElfSym> local_syms, global_syms;
+    for (size_t i = 0; i < syms.size(); i++) {
+        const BSymbol& s = syms[i];
+        ElfSym e; e.name = s.name; e.orig = (uint32_t)i;
+        if (s.kind == 0) { // SYM_FUNC
+            e.type = 2; // STT_FUNC
+            if (s.flags & 1) {
+                int fj = func_of_sym[i];
+                if (fj < 0) { err = "ir-bundle: defined function symbol has no lowered code: " + s.name; return false; }
+                e.shndx = 1; e.value = jobs[(size_t)fj].code_off; e.size = jobs[(size_t)fj].code_len;
+                e.bind = (s.flags & 2) ? 1 : 0;
+            } else {
+                e.shndx = 0; e.bind = 1;
+            }
+        } else if (s.kind == 2 || s.kind == 1) {
+            e.type = 1; // STT_OBJECT
+            e.shndx = place[i].shndx; e.value = place[i].value;
+            e.size = s.kind == 2 ? s.bytes.size() : (s.size ? s.size : 1);
+            if (s.kind == 2 && s.bytes.empty()) e.size = 1;
+            e.bind = (s.flags & 2) ? 1 : 0;
+        } else if (s.kind == 3) { // SYM_LIBRARY
+            e.type = 2; e.shndx = 0; e.bind = 1;
+        } else {
+            continue;
+        }
+        if (e.bind == 0) local_syms.push_back(e); else global_syms.push_back(e);
+    }
+    std::vector<ElfSym> all_syms;
+    all_syms.push_back(ElfSym{ "", 0, 0, 0, 0, 0, 0xFFFFFFFFu });
+    for (auto& e : local_syms) all_syms.push_back(e);
+    uint32_t first_global = (uint32_t)all_syms.size();
+    for (auto& e : global_syms) all_syms.push_back(e);
+    std::vector<uint32_t> elf_index(syms.size(), 0);
+    for (uint32_t i = 1; i < all_syms.size(); i++) {
+        if (all_syms[i].orig < syms.size()) elf_index[all_syms[i].orig] = i;
+    }
+
+    // Relocations for .text.
+    std::vector<RelocEntry> rel_entries;
+    for (size_t j = 0; j < funcs.size(); j++) {
+        const FuncJob& fj = jobs[j];
+        if (fj.error_code != 0) {
+            err = "ir-bundle: lowering failed for function in symbol " + std::to_string(funcs[j].sym);
+            return false;
+        }
+        for (uint32_t k = 0; k < fj.reloc_count; k++) {
+            size_t idx = (size_t)fj.reloc_off + k;
+            if (idx >= relocs.size()) { err = "ir-bundle: relocation index out of range"; return false; }
+            const RelocRec& r = relocs[idx];
+            if (r.target_kind != REL_SYM) { err = "ir-bundle: unsupported non-symbol relocation target kind"; return false; }
+            if (r.target_id >= syms.size()) { err = "ir-bundle: relocation target symbol out of range"; return false; }
+            RelocEntry re;
+            re.offset = fj.code_off + r.offset;
+            re.sym = elf_index[r.target_id];
+            re.type = r.type;
+            re.addend = r.addend;
+            rel_entries.push_back(re);
+        }
+    }
+
+    // String tables.
+    std::vector<uint8_t> strtab(1, 0), shstrtab(1, 0);
+    std::vector<uint32_t> sym_name_off(all_syms.size(), 0);
+    for (size_t i = 1; i < all_syms.size(); i++) {
+        sym_name_off[i] = (uint32_t)strtab.size();
+        strtab.insert(strtab.end(), all_syms[i].name.begin(), all_syms[i].name.end());
+        strtab.push_back(0);
+    }
+    uint32_t n_text = add_shname(shstrtab, ".text");
+    uint32_t n_rodata = add_shname(shstrtab, ".rodata");
+    uint32_t n_data = add_shname(shstrtab, ".data");
+    uint32_t n_bss = add_shname(shstrtab, ".bss");
+    uint32_t n_symtab = add_shname(shstrtab, ".symtab");
+    uint32_t n_strtab = add_shname(shstrtab, ".strtab");
+    uint32_t n_shstrtab = add_shname(shstrtab, ".shstrtab");
+    uint32_t n_rela = add_shname(shstrtab, ".rela.text");
+
+    // Assemble file layout.
+    std::vector<uint8_t> img(64, 0);
+    auto place_sec = [&](const std::vector<uint8_t>& src, size_t align) -> Shdr {
+        align_vec(img, align);
+        Shdr sh; sh.off = img.size(); sh.size = src.size(); sh.align = align;
+        img.insert(img.end(), src.begin(), src.end());
+        return sh;
+    };
+    std::vector<uint8_t> text = code_arena;
+    Shdr sh_text = place_sec(text, 16); sh_text.name = n_text; sh_text.type = 1; sh_text.flags = 0x6;
+    Shdr sh_rodata = place_sec(rodata, 16); sh_rodata.name = n_rodata; sh_rodata.type = 1; sh_rodata.flags = 0x2;
+    Shdr sh_data = place_sec(data, 16); sh_data.name = n_data; sh_data.type = 1; sh_data.flags = 0x3;
+    Shdr sh_bss; sh_bss.name = n_bss; sh_bss.type = 8; sh_bss.flags = 0x3; sh_bss.off = img.size(); sh_bss.size = bss_size; sh_bss.align = 16;
+
+    std::vector<uint8_t> symtab_bytes;
+    for (size_t i = 0; i < all_syms.size(); i++) {
+        const ElfSym& s = all_syms[i];
+        put32(symtab_bytes, sym_name_off[i]);
+        put8(symtab_bytes, (uint8_t)((s.bind << 4) | (s.type & 15)));
+        put8(symtab_bytes, 0);
+        put16(symtab_bytes, s.shndx);
+        put64(symtab_bytes, s.value);
+        put64(symtab_bytes, s.size);
+    }
+    Shdr sh_symtab = place_sec(symtab_bytes, 8);
+    sh_symtab.name = n_symtab; sh_symtab.type = 2; sh_symtab.link = 6; sh_symtab.info = first_global; sh_symtab.entsize = 24;
+    Shdr sh_strtab = place_sec(strtab, 1); sh_strtab.name = n_strtab; sh_strtab.type = 3;
+    Shdr sh_shstrtab = place_sec(shstrtab, 1); sh_shstrtab.name = n_shstrtab; sh_shstrtab.type = 3;
+
+    std::vector<uint8_t> rela_bytes;
+    for (const RelocEntry& r : rel_entries) {
+        put64(rela_bytes, r.offset);
+        put64(rela_bytes, ((uint64_t)r.sym << 32) | (uint64_t)r.type);
+        put64(rela_bytes, (uint64_t)r.addend);
+    }
+    Shdr sh_rela = place_sec(rela_bytes, 8);
+    sh_rela.name = n_rela; sh_rela.type = 4; sh_rela.link = 5; sh_rela.info = 1; sh_rela.entsize = 24;
+
+    std::vector<Shdr> shs;
+    shs.push_back(Shdr{});
+    shs.push_back(sh_text);
+    shs.push_back(sh_rodata);
+    shs.push_back(sh_data);
+    shs.push_back(sh_bss);
+    shs.push_back(sh_symtab);
+    shs.push_back(sh_strtab);
+    shs.push_back(sh_shstrtab);
+    shs.push_back(sh_rela);
+    align_vec(img, 8);
+    uint64_t shoff = img.size();
+    for (const Shdr& s : shs) {
+        put32(img, s.name); put32(img, s.type); put64(img, s.flags);
+        put64(img, 0); put64(img, s.off); put64(img, s.size);
+        put32(img, s.link); put32(img, s.info); put64(img, s.align); put64(img, s.entsize);
+    }
+    // ELF64 header.
+    uint8_t* h = img.data();
+    memset(h, 0, 64);
+    h[0] = 0x7f; h[1] = 'E'; h[2] = 'L'; h[3] = 'F';
+    h[4] = 2; h[5] = 1; h[6] = 1;
+    h[16] = 1; h[17] = 0;       // ET_REL
+    h[18] = 62; h[19] = 0;      // EM_X86_64
+    h[20] = 1; h[21] = 0;       // EV_CURRENT
+    put64_at(h, 40, shoff);
+    h[52] = 64; h[53] = 0;      // ehsize
+    h[58] = 64; h[59] = 0;      // shentsize
+    h[60] = (uint8_t)(shs.size() & 0xFF); h[61] = (uint8_t)(shs.size() >> 8);
+    h[62] = 7; h[63] = 0;       // shstrndx
+    elf_out.swap(img);
+    return true;
+}
+
+} // namespace
+
+bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_out, std::string& err) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { err = "ir-bundle: cannot open " + path; return false; }
+    Buf buf;
+    in.seekg(0, std::ios::end);
+    std::streamoff sz = in.tellg();
+    if (sz <= 0) { err = "ir-bundle: empty file " + path; return false; }
+    in.seekg(0, std::ios::beg);
+    buf.b.resize((size_t)sz);
+    if (!in.read((char*)buf.b.data(), sz)) { err = "ir-bundle: cannot read " + path; return false; }
+
+    char magic[8] = {};
+    if (!buf.bytes(magic, 8) || memcmp(magic, "GXIRBND1", 8) != 0) { err = "ir-bundle: bad magic"; return false; }
+    uint32_t version = 0, nsyms = 0, nfuncs = 0, total_ops = 0, reserved = 0;
+    if (!buf.u32(version) || version != 1) { err = "ir-bundle: unsupported version"; return false; }
+    if (!buf.u32(nsyms) || !buf.u32(nfuncs) || !buf.u32(total_ops) || !buf.u32(reserved)) { err = "ir-bundle: truncated header"; return false; }
+    if (nsyms > 1000000u || nfuncs > 1000000u || total_ops > 50000000u) { err = "ir-bundle: unreasonable sizes"; return false; }
+
+    std::vector<BSymbol> syms(nsyms);
+    for (uint32_t i = 0; i < nsyms; i++) {
+        uint32_t kind, name_len, data_len, inst, size, align, flags, res;
+        if (!buf.u32(kind) || !buf.u32(name_len) || !buf.u32(data_len) || !buf.u32(inst) ||
+            !buf.u32(size) || !buf.u32(align) || !buf.u32(flags) || !buf.u32(res)) {
+            err = "ir-bundle: truncated symbol record"; return false;
+        }
+        if (name_len > (1u << 20) || data_len > (1u << 26)) { err = "ir-bundle: symbol string too large"; return false; }
+        BSymbol& s = syms[i];
+        s.kind = kind; s.inst = inst; s.size = size; s.align = align; s.flags = flags;
+        if (!buf.str(s.name, name_len)) { err = "ir-bundle: truncated symbol name"; return false; }
+        s.bytes.resize(data_len);
+        if (data_len && !buf.bytes(s.bytes.data(), data_len)) { err = "ir-bundle: truncated symbol data"; return false; }
+    }
+    std::vector<BFunc> funcs(nfuncs);
+    for (uint32_t i = 0; i < nfuncs; i++) {
+        BFunc& f = funcs[i];
+        if (!buf.u32(f.sym) || !buf.u32(f.flags) || !buf.u32(f.num_ops) || !buf.u32(f.frame) ||
+            !buf.u32(f.ret_kind) || !buf.u32(f.inst)) {
+            err = "ir-bundle: truncated function record"; return false;
+        }
+        if (f.num_ops > total_ops) { err = "ir-bundle: function op count too large"; return false; }
+        f.ops.resize(f.num_ops);
+        for (uint32_t k = 0; k < f.num_ops; k++) {
+            uint64_t lo = 0, imm = 0;
+            if (!buf.u64(lo) || !buf.u64(imm)) { err = "ir-bundle: truncated op"; return false; }
+            IrOp& o = f.ops[k];
+            o.op = (uint8_t)(lo & 0xFF); o.r1 = (uint8_t)((lo >> 8) & 0xFF); o.r2 = (uint8_t)((lo >> 16) & 0xFF);
+            o.flags = (uint8_t)((lo >> 24) & 0xFF); o.aux = (uint32_t)(lo >> 32); o.imm = imm;
+        }
+    }
+    if (buf.p != buf.b.size()) { err = "ir-bundle: trailing bytes"; return false; }
+
+    // Flatten ops and build jobs/meta.
+    std::vector<IrOp> all_ops;
+    all_ops.reserve(total_ops);
+    std::vector<FuncJob> jobs(nfuncs);
+    std::vector<IrFuncMeta> metas(nfuncs);
+    memset(jobs.data(), 0, jobs.size() * sizeof(FuncJob));
+    memset(metas.data(), 0, metas.size() * sizeof(IrFuncMeta));
+    for (uint32_t j = 0; j < nfuncs; j++) {
+        const BFunc& f = funcs[j];
+        FuncJob& job = jobs[j];
+        job.tu_id = 0; job.sym_id = f.sym; job.func_flags = 0;
+        job.type_id = f.ret_kind == 1 ? 3u : (f.ret_kind == 3 ? 5u : 4u);
+        IrFuncMeta& fm = metas[j];
+        fm.ir_off = (uint32_t)all_ops.size();
+        fm.ir_len = (uint32_t)f.ops.size();
+        fm.used_callee_mask = 0; fm.used_xmm = 0; fm.callee_save_base = 0;
+        all_ops.insert(all_ops.end(), f.ops.begin(), f.ops.end());
+    }
+    uint32_t nuse = (uint32_t)all_ops.size();
+    if (nuse == 0) { err = "ir-bundle: no functions"; return false; }
+
+    cudaError_t ce = cudaFree(0);
+    if (ce != cudaSuccess) { err = std::string("ir-bundle: CUDA init failed: ") + cudaGetErrorString(ce); return false; }
+    DevArena dev;
+    IrOp* d_ops = nullptr; FuncJob* d_jobs = nullptr; IrFuncMeta* d_meta = nullptr;
+    uint32_t* d_scratch = nullptr; uint32_t* d_next = nullptr; uint32_t* d_ir2b = nullptr;
+    uint8_t* d_code = nullptr; uint32_t* d_code_bump = nullptr;
+    RelocRec* d_reloc = nullptr; uint32_t* d_reloc_bump = nullptr;
+    TuEnv* d_env = nullptr; TypeRec* d_types = nullptr;
+    uint32_t code_cap = (uint32_t)std::max<size_t>(1u << 20, all_ops.size() * 64u + 4096u);
+    uint32_t reloc_cap = (uint32_t)std::max<size_t>(4096u, all_ops.size() * 2u + 64u);
+    size_t scratch_words = (size_t)nuse + 32u;
+    auto ck = [&](cudaError_t e, const char* what) -> bool {
+        if (e == cudaSuccess) return true;
+        err = std::string("ir-bundle: CUDA ") + what + ": " + cudaGetErrorString(e);
+        return false;
+    };
+    if (!ck(dev.alloc((void**)&d_ops, all_ops.size() * sizeof(IrOp)), "alloc ops") ||
+        !ck(dev.alloc((void**)&d_jobs, jobs.size() * sizeof(FuncJob)), "alloc jobs") ||
+        !ck(dev.alloc((void**)&d_meta, metas.size() * sizeof(IrFuncMeta)), "alloc meta") ||
+        !ck(dev.alloc((void**)&d_scratch, scratch_words * sizeof(uint32_t)), "alloc scratch") ||
+        !ck(dev.alloc((void**)&d_next, sizeof(uint32_t)), "alloc next") ||
+        !ck(dev.alloc((void**)&d_ir2b, (size_t)nuse * sizeof(uint32_t)), "alloc ir2b") ||
+        !ck(dev.alloc((void**)&d_code, code_cap), "alloc code") ||
+        !ck(dev.alloc((void**)&d_code_bump, sizeof(uint32_t)), "alloc code bump") ||
+        !ck(dev.alloc((void**)&d_reloc, (size_t)reloc_cap * sizeof(RelocRec)), "alloc relocs") ||
+        !ck(dev.alloc((void**)&d_reloc_bump, sizeof(uint32_t)), "alloc reloc bump") ||
+        !ck(dev.alloc((void**)&d_types, 6 * sizeof(TypeRec)), "alloc types") ||
+        !ck(dev.alloc((void**)&d_env, sizeof(TuEnv)), "alloc env")) return false;
+
+    TypeRec htypes[6];
+    memset(htypes, 0, sizeof htypes);
+    htypes[0].kind = TY_VOID; htypes[1].kind = TY_I32; htypes[2].kind = TY_F64;
+    htypes[3].base = 0; htypes[4].base = 1; htypes[5].base = 2;
+    TuEnv henv; memset(&henv, 0, sizeof henv);
+    henv.types = d_types; henv.num_types = 6; henv.max_types = 6; henv.num_syms = 0;
+
+    if (!ck(cudaMemcpy(d_ops, all_ops.data(), all_ops.size() * sizeof(IrOp), cudaMemcpyHostToDevice), "copy ops") ||
+        !ck(cudaMemcpy(d_jobs, jobs.data(), jobs.size() * sizeof(FuncJob), cudaMemcpyHostToDevice), "copy jobs") ||
+        !ck(cudaMemcpy(d_meta, metas.data(), metas.size() * sizeof(IrFuncMeta), cudaMemcpyHostToDevice), "copy meta") ||
+        !ck(cudaMemcpy(d_types, htypes, sizeof htypes, cudaMemcpyHostToDevice), "copy types") ||
+        !ck(cudaMemcpy(d_env, &henv, sizeof henv, cudaMemcpyHostToDevice), "copy env")) return false;
+
+    uint32_t blocks = 4;
+    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next")) return false;
+    optimize_functions(d_jobs, nullptr, d_env, nfuncs, d_next, d_ops, d_meta, d_scratch, blocks);
+    if (!ck(cudaGetLastError(), "optimize launch") || !ck(cudaDeviceSynchronize(), "optimize sync")) return false;
+
+    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
+        !ck(cudaMemset(d_code_bump, 0, sizeof(uint32_t)), "memset code bump") ||
+        !ck(cudaMemset(d_reloc_bump, 0, sizeof(uint32_t)), "memset reloc bump")) return false;
+    lower_functions(d_jobs, nullptr, nfuncs, d_next, d_ops, d_meta, d_ir2b, d_code, d_code_bump,
+                    code_cap, d_reloc, d_reloc_bump, reloc_cap, blocks);
+    if (!ck(cudaGetLastError(), "lower launch") || !ck(cudaDeviceSynchronize(), "lower sync")) return false;
+
+    std::vector<FuncJob> out_jobs(nfuncs);
+    uint32_t code_used = 0, reloc_used = 0;
+    if (!ck(cudaMemcpy(out_jobs.data(), d_jobs, out_jobs.size() * sizeof(FuncJob), cudaMemcpyDeviceToHost), "copy jobs back") ||
+        !ck(cudaMemcpy(&code_used, d_code_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy code used") ||
+        !ck(cudaMemcpy(&reloc_used, d_reloc_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy reloc used")) return false;
+    if (code_used > code_cap || reloc_used > reloc_cap) { err = "ir-bundle: lowered output overflow"; return false; }
+    for (uint32_t j = 0; j < nfuncs; j++) {
+        if (out_jobs[j].error_code != 0) {
+            err = "ir-bundle: backend error " + std::to_string(out_jobs[j].error_code) + " in function " + std::to_string(j);
+            return false;
+        }
+    }
+    std::vector<uint8_t> code_arena(code_used);
+    std::vector<RelocRec> relocs(reloc_used);
+    if (code_used && !ck(cudaMemcpy(code_arena.data(), d_code, code_used, cudaMemcpyDeviceToHost), "copy code")) return false;
+    if (reloc_used && !ck(cudaMemcpy(relocs.data(), d_reloc, (size_t)reloc_used * sizeof(RelocRec), cudaMemcpyDeviceToHost), "copy relocs")) return false;
+    return build_elf(syms, funcs, out_jobs, code_arena, relocs, elf_out, err);
+}
