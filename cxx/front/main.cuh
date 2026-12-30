@@ -309,6 +309,24 @@ struct Front {
                 u32 own = cx.en(cc).parent >= 0 ? self(self, cx.en(cc).parent) : 0;
                 u32 t = cx.mk(K_CLASS, (u32)cc, 0, 0, own); ctype[cc] = t; return t;
             };
+            struct FileMark { size_t pos; std::string name; };
+            std::vector<FileMark> marks;
+            for (size_t i = 0; i < text.size();) {
+                size_t z = text.find('\n', i); if (z == std::string::npos) z = text.size();
+                if (text.compare(i, 6, "#line ") == 0) {
+                    const size_t q = text.find('"', i), r = text.rfind('"', z);
+                    if (q != std::string::npos && r != std::string::npos && r < z && q < r) marks.push_back({ i, text.substr(q + 1, r - q - 1) });
+                }
+                i = z + 1;
+            }
+            const std::string main_file = marks.empty() ? std::string() : (marks[0].pos == 0 ? marks[0].name : file);
+            auto in_main_file = [&](u32 tok) -> bool {
+                if (marks.empty()) return true;
+                Tok t; m.get(&t, h.tok + tok, 1);
+                auto it = std::upper_bound(marks.begin(), marks.end(), (size_t)t.off, [](size_t off, const FileMark& a) { return off < a.pos; });
+                if (it == marks.begin()) return true;
+                --it; return it->name == main_file;
+            };
             std::vector<u8> seeded(e.size(), 0); for (u32 k = 1; k < seed.size(); k++) if (seed[k].ent >= 0 && (u32)seed[k].ent < e.size()) seeded[(u32)seed[k].ent] = 1;
             for (u32 ci = 0; ci < e.size(); ci++) {
                 const Ent& cl = e[ci]; if (cl.kind != E_CLASS || !cl.body || (cl.flags & (F_TEMPLATE | F_LAMBDA))) continue;
@@ -321,6 +339,7 @@ struct Front {
                     for (u32 oi = 0; oi < e.size() && !has; oi++) {
                         const Ent& o = e[oi]; if (o.kind != E_OUTDEF || o.npar != mem.npar) continue;
                         if (isfn ? !o.body : (u32)o.body) continue;
+                        if (!in_main_file(isfn ? o.body : o.name)) continue;
                         if (isfn && ((o.flags ^ mem.flags) & (F_CONST | F_DTOR | F_LREF | F_RREF))) continue;
                         if (!outer_is_name(o.name, cl.h)) continue;
                         has = true;
