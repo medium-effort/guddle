@@ -98,10 +98,6 @@ struct VfsMacroParam {
 
 enum VmdIfKind : uint8_t {
     IFK_NONE         = 0,
-    IFK_IS_ENABLED   = 1, // Linux kconfig.h IS_ENABLED(opt)
-    IFK_IS_BUILTIN   = 2, // Linux kconfig.h IS_BUILTIN(opt)
-    IFK_IS_MODULE    = 3, // Linux kconfig.h IS_MODULE(opt)
-    IFK_IS_REACHABLE = 4, // Linux kconfig.h IS_REACHABLE(opt)
     IFK_GNUC_PREREQ  = 5, // glibc __GNUC_PREREQ(maj, min)
     IFK_PREFIX_PASTE = 6, // 1-param `PREFIX ## P0` (e.g. glibc __GLIBC_USE(F) -> __GLIBC_USE_ ## F)
 };
@@ -109,7 +105,6 @@ enum VmdIfKind : uint8_t {
 enum VmdExtraFlags : uint8_t {
     VMDX_NONE           = 0,
     VMDX_INT_UNSIGNED   = 1 << 0, // simple_int_val is unsigned
-    VMDX_IS_LIT_ONE     = 1 << 1, // trimmed body is literally "1" (for Linux kconfig IS_ENABLED/IS_BUILTIN)
     VMDX_FUNC_CONST_INT = 1 << 2, // VMD_FUNC_CONST whose body is a simple integer literal (simple_int_val valid!)
     VMDX_SINGLE_IDENT   = 1 << 3, // object-like macro whose trimmed body is a single identifier (alias candidate!)
     VMDX_PAREN_ARG      = 1 << 4, // VMD_FUNC_NO_RESCAN whose trimmed body is literally `param_k` or `(param_k)`!
@@ -153,8 +148,6 @@ enum IfBcOp : uint8_t {
     IBC_PUSH_DEFINED   = 2,  // val = hash, aux = vfs.d_data off, len = ident len, flags&1 = negated (!defined)
     IBC_PUSH_IDENT     = 3,  // val = hash, aux = vfs.d_data off, len = ident len
     IBC_CALL_GNUC_PRQ  = 4,  // val = (maj<<16)|min
-    IBC_CALL_KCFG      = 5,  // flags = if_kind (1..4), val = hash(OPT), aux = off(OPT), len = len(OPT); next inst = hash(OPT_MODULE)
-    IBC_ARG_HASH2      = 6,  // companion slot for IBC_CALL_KCFG: val = hash(OPT_MODULE)
     IBC_CALL_PFX_PASTE = 7,  // __GLIBC_USE(F): val = hash("__GLIBC_USE_"+F), aux = off(F), len = len(F)
     IBC_CALL_UNDEF_CHK = 8,  // ID(...): val = hash(ID), aux = off(ID), len = len(ID) -> 0 if undef, simple_int if VMDX_FUNC_CONST_INT
     IBC_UNARY          = 9,  // flags: 0=+, 1=-, 2=~, 3=!
@@ -4504,54 +4497,6 @@ __device__ __noinline__ int pp_if_eval_special_func(
         return 0;
     }
     uint8_t ifk = m.if_kind;
-    if (ifk >= IFK_IS_ENABLED && ifk <= IFK_IS_REACHABLE) {
-        uint32_t as = arg_s, ae = arg_e;
-        while (as < ae && is_space_ch((unsigned char)cs[as])) as++;
-        while (ae > as && is_space_ch((unsigned char)cs[ae - 1])) ae--;
-        uint32_t al = ae - as;
-        if (al == 0 || al > 112u || !is_ident_start_ch((unsigned char)cs[as])) return 0;
-        for (uint32_t q = as + 1; q < ae; q++) if (!is_ident_cont_ch((unsigned char)cs[q])) return 0;
-        auto kcfg_def1 = [&](const char* nm, uint32_t nlen, int& ov) -> bool {
-            int32_t kmid = pp_if_lookup_active(st, sh, nm, nlen, fnv1a_hash(nm, nlen));
-            if (kmid < 0) { ov = 0; return true; }
-            const VfsMacroDef& dm = sh->defs[st->macros[kmid].def_id];
-            if (dm.num_params >= 0 || (dm.flags & VMD_EMPTY)) { ov = 0; return true; }
-            if (dm.flags & VMD_SIMPLE_LIT) {
-                const char* db = sh->text + dm.body_off;
-                uint32_t bs = 0, be = dm.body_len;
-                while (bs < be && is_space_ch((unsigned char)db[bs])) bs++;
-                while (be > bs && is_space_ch((unsigned char)db[be - 1])) be--;
-                ov = (be - bs == 1u && db[bs] == '1') ? 1 : 0;
-                return true;
-            }
-            return false;
-        };
-        int res = 0;
-        if (ifk == IFK_IS_BUILTIN) {
-            if (!kcfg_def1(cs + as, al, res)) return 0;
-        } else {
-            int bval = 0, mval = 0;
-            if (ifk != IFK_IS_MODULE && !kcfg_def1(cs + as, al, bval)) return 0;
-            if (bval) {
-                res = 1;
-            } else {
-                char mbuf[128];
-                for (uint32_t q = 0; q < al; q++) mbuf[q] = cs[as + q];
-                const char sfx[7] = {'_','M','O','D','U','L','E'};
-                for (int q = 0; q < 7; q++) mbuf[al + q] = sfx[q];
-                if (!kcfg_def1(mbuf, al + 7u, mval)) return 0;
-                if (ifk == IFK_IS_REACHABLE && mval) {
-                    int modv = 0;
-                    if (!kcfg_def1("MODULE", 6u, modv)) return 0;
-                    res = modv ? 1 : 0;
-                } else {
-                    res = mval;
-                }
-            }
-        }
-        out_val = {res, false};
-        return 1;
-    }
     if (ifk == IFK_GNUC_PREREQ) {
         uint32_t comma = arg_e;
         for (uint32_t q = arg_s; q < arg_e; q++) if (cs[q] == ',') { comma = q; break; }
@@ -4897,12 +4842,10 @@ struct PpIfFastCache {
     int32_t mid_gnuc_minor;
     int32_t mid_gnuc_prereq;
     int32_t mid_glibc_use;
-    int32_t mid_kcfg[4]; // [0]=IS_ENABLED, [1]=IS_BUILTIN, [2]=IS_MODULE, [3]=IS_REACHABLE
     int64_t gnuc_ver;
 
     __device__ __forceinline__ void init() {
         mid_gnuc = -1; mid_gnuc_minor = -1; mid_gnuc_prereq = -1; mid_glibc_use = -1;
-        mid_kcfg[0] = -1; mid_kcfg[1] = -1; mid_kcfg[2] = -1; mid_kcfg[3] = -1;
         gnuc_ver = 0;
     }
 };
@@ -5006,23 +4949,6 @@ __device__ __noinline__ bool pp_bc_check_gnuc_prereq(
     return true;
 }
 
-__device__ __noinline__ bool pp_bc_check_kcfg_callee(
-    const PpTuState& st, const PpVfsShared& sh, PpIfFastCache& fc, uint8_t ifk)
-{
-    int idx = (int)ifk - 1;
-    if (idx < 0 || idx >= 4) return false;
-    int32_t cm = fc.mid_kcfg[idx];
-    if (cm >= 0 && st.macros[cm].undef_epoch == UINT32_MAX) return true;
-    const char* nm = (ifk == IFK_IS_ENABLED) ? "IS_ENABLED" :
-                     (ifk == IFK_IS_BUILTIN) ? "IS_BUILTIN" :
-                     (ifk == IFK_IS_MODULE)  ? "IS_MODULE"  : "IS_REACHABLE";
-    uint32_t nl = (ifk == IFK_IS_MODULE) ? 9u : (ifk == IFK_IS_REACHABLE) ? 12u : 10u;
-    int32_t mid = pp_if_lookup_active(&st, &sh, nm, nl, fnv1a_hash(nm, nl));
-    if (mid < 0 || sh.defs[st.macros[mid].def_id].if_kind != ifk) return false;
-    fc.mid_kcfg[idx] = mid;
-    return true;
-}
-
 __device__ __noinline__ bool pp_bc_check_glibc_use(
     const PpTuState& st, const PpVfsShared& sh, PpIfFastCache& fc)
 {
@@ -5087,24 +5013,6 @@ __device__ __noinline__ bool pp_bc_eval_non_simple_ident_ni(
         if (sl == 0) return false;
         PpIfVal sv{0, false};
         if (pp_parse_simple_int_lit(s, sl, sv)) { av = sv.val; au = sv.is_u; return true; }
-        // Check Linux _AC(num, UL) (100% verified against active _AC macro definition!)
-        if (sl >= 7u && s[0] == '_' && s[1] == 'A' && s[2] == 'C' && s[3] == '(' && s[sl - 1] == ')') {
-            int32_t acm = pp_bc_lookup_global(st, sh, "_AC", 3u, fnv1a_hash("_AC", 3u));
-            if (acm >= 0) {
-                const VfsMacroDef& amd = sh.defs[st.macros[acm].def_id];
-                if (amd.num_params == 2 && !amd.is_variadic && amd.body_len >= 6u && amd.body_len <= 16u &&
-                    sh.text[amd.body_off] == '_' && sh.text[amd.body_off + 1] == '_' && sh.text[amd.body_off + 2] == 'A' && sh.text[amd.body_off + 3] == 'C') {
-                    uint32_t cpos = 4u;
-                    while (cpos < sl - 1u && s[cpos] != ',') cpos++;
-                    if (cpos < sl - 1u && pp_parse_simple_int_lit(s + 4u, cpos - 4u, sv)) {
-                        av = sv.val; au = sv.is_u;
-                        for (uint32_t q = cpos + 1u; q < sl - 1u; q++) if (s[q] == 'U' || s[q] == 'u') au = true;
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
         // Single identifier -> resolve 2 hops of VMDX_SINGLE_IDENT / VMD_SIMPLE_INT (undef => 0!)
         if (is_ident_start_ch((unsigned char)s[0])) {
             uint32_t q = 1u;
@@ -5201,55 +5109,12 @@ __device__ __noinline__ bool pp_bc_eval_non_simple_ident_ni(
 }
 
 // Outlined cold helper for pp_eval_if_bc: IS_ENABLED/IS_BUILTIN/IS_MODULE/IS_REACHABLE (shrinks pp_eval_if_bc by ~15KB!)
-__device__ __noinline__ bool pp_bc_eval_kcfg_ni(
-    const PpTuState& st, const PpVfsShared& sh, const char* vfs_data,
-    PpIfFastCache& fc, IfBcInst inst, uint64_t h_mod, int64_t& out_res)
-{
-    uint8_t ifk = inst.flags;
-    if (!pp_bc_check_kcfg_callee(st, sh, fc, ifk)) return false;
-    auto eval_lit1 = [&](int32_t mid, int& ov) -> bool {
-        if (mid < 0) { ov = 0; return true; }
-        const VfsMacroDef& dm = sh.defs[st.macros[mid].def_id];
-        if (dm.num_params >= 0 || (dm.flags & VMD_EMPTY)) { ov = 0; return true; }
-        if (dm.flags & VMD_SIMPLE_LIT) { ov = (dm.extra_flags & VMDX_IS_LIT_ONE) ? 1 : 0; return true; }
-        return false;
-    };
-    int res = 0;
-    if (ifk == IFK_IS_BUILTIN) {
-        int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
-        if (!eval_lit1(mid, res)) return false;
-    } else {
-        int bval = 0, mval = 0;
-        if (ifk != IFK_IS_MODULE) {
-            int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
-            if (!eval_lit1(mid, bval)) return false;
-        }
-        if (bval) {
-            res = 1;
-        } else {
-            int32_t mmid = pp_bc_lookup_joined(st, sh, vfs_data + inst.aux, inst.len, h_mod, false);
-            if (!eval_lit1(mmid, mval)) return false;
-            if (ifk == IFK_IS_REACHABLE && mval) {
-                int32_t mflag = pp_if_lookup_active(&st, &sh, "MODULE", 6u, fnv1a_hash("MODULE", 6u));
-                int mv = 0;
-                if (!eval_lit1(mflag, mv)) return false;
-                res = mv ? 1 : 0;
-            } else {
-                res = mval;
-            }
-        }
-    }
-    out_res = res;
-    return true;
-}
-
 // After `0 &&` and `1 ||` the rest does not count, unless a macro in it contains an operator that ends the && or ||.
 __device__ __noinline__ bool pp_bc_may_skip(
     const PpTuState& st, const PpVfsShared& sh, const char* vfs_data, const IfBcInst* bc, uint32_t from, uint32_t to)
 {
     for (uint32_t q = from; q < to; q++) {
         IfBcInst bi = bc[q];
-        if (bi.op == IBC_CALL_KCFG) { q++; continue; }
         if (bi.op != IBC_PUSH_IDENT && bi.op != IBC_CALL_UNDEF_CHK) continue;
         int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + bi.aux, bi.len, bi.val);
         if (mid < 0) continue;
@@ -5327,16 +5192,6 @@ __device__ __noinline__ bool pp_eval_if_bc(
                     if (!pp_bc_check_gnuc_prereq(st, sh, fc)) return false;
                 }
                 vals[sp] = (fc.gnuc_ver >= (int64_t)inst.val) ? 1 : 0;
-                is_u &= ~(1u << sp);
-                sp++;
-                break;
-            }
-            case IBC_CALL_KCFG: {
-                if (sp >= 16) return false;
-                uint64_t h_mod = bc[pc++].val;
-                int64_t res = 0;
-                if (!pp_bc_eval_kcfg_ni(st, sh, vfs_data, fc, inst, h_mod, res)) return false;
-                vals[sp] = res;
                 is_u &= ~(1u << sp);
                 sp++;
                 break;
@@ -6709,12 +6564,10 @@ __global__ void k_vfs_classify_macros(
     }
     if (simple) {
         m.flags |= VMD_SIMPLE_LIT;
-        // Detect trimmed literal "1" for Linux kconfig IS_ENABLED/IS_BUILTIN fast-path
         {
             uint32_t bs = 0, be = bl;
             while (bs < be && is_space_ch((unsigned char)b[bs])) bs++;
             while (be > bs && is_space_ch((unsigned char)b[be - 1])) be--;
-            if (be - bs == 1u && b[bs] == '1') m.extra_flags |= VMDX_IS_LIT_ONE;
         }
         // Pre-parse single (optionally parenthesized) integer literal -> VMD_SIMPLE_INT + simple_int_val!
         PpIfVal sv{0, false};
@@ -6970,24 +6823,8 @@ __global__ void k_vfs_classify_macros(
             }
         }
     }
-    // Tag exact Linux kconfig.h & glibc features.h #if macros (100% body-verified!)
-    if (m.if_kind == IFK_NONE && m.num_params == 1 && !m.is_variadic) {
-        const char* nm = d_text + m.name_off;
-        if (m.name_len == 10 && dev_streq_cstr(nm, 10, "IS_ENABLED") &&
-            bl == 43 && dev_streq_cstr(b, 43, "__or(IS_BUILTIN(option), IS_MODULE(option))")) {
-            m.if_kind = IFK_IS_ENABLED;
-        } else if (m.name_len == 10 && dev_streq_cstr(nm, 10, "IS_BUILTIN") &&
-                   bl == 20 && dev_streq_cstr(b, 20, "__is_defined(option)")) {
-            m.if_kind = IFK_IS_BUILTIN;
-        } else if (m.name_len == 9 && dev_streq_cstr(nm, 9, "IS_MODULE") &&
-                   bl == 29 && dev_streq_cstr(b, 29, "__is_defined(option##_MODULE)")) {
-            m.if_kind = IFK_IS_MODULE;
-        } else if (m.name_len == 12 && dev_streq_cstr(nm, 12, "IS_REACHABLE") &&
-                   bl >= 60 && dev_streq_cstr(b, 24, "__or(IS_BUILTIN(option),") &&
-                   dev_streq_cstr(b + bl - 22, 22, "__is_defined(MODULE)))")) {
-            m.if_kind = IFK_IS_REACHABLE;
-        }
-    } else if (m.if_kind == IFK_NONE && m.num_params == 2 && !m.is_variadic &&
+    // Tag the exact __GNUC_PREREQ of glibc features.h (100% body-verified!)
+    if (m.if_kind == IFK_NONE && m.num_params == 2 && !m.is_variadic &&
                m.name_len == 13 && dev_streq_cstr(d_text + m.name_off, 13, "__GNUC_PREREQ")) {
         uint32_t bs = 0, be = bl;
         while (bs < be && is_space_ch((unsigned char)b[bs])) bs++;
@@ -8028,15 +7865,6 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                             rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc].def_id].name_hash, st.macros[if_fc.mid_gnuc].def_id);
                                         if (if_fc.mid_gnuc_minor >= 0 && st.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
                                             rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc_minor].def_id].name_hash, st.macros[if_fc.mid_gnuc_minor].def_id);
-                                    } else if (bi.op == IBC_CALL_KCFG) {
-                                        uint64_t h_mod = bc[++q].val;
-                                        int32_t m1 = pp_bc_lookup_global(st, sh, vfs.d_data + bi.aux, bi.len, bi.val);
-                                        if (m1 >= 0) { if (st.macros[m1].def_epoch <= rec_entry_epoch) rec_push_dep(bi.val, st.macros[m1].def_id); }
-                                        else rec_push_dep(bi.val, UINT32_MAX);
-                                        int32_t m2 = pp_bc_lookup_joined(st, sh, vfs.d_data + bi.aux, bi.len, h_mod, false);
-                                        if (m2 >= 0) { if (st.macros[m2].def_epoch <= rec_entry_epoch) rec_push_dep(h_mod, st.macros[m2].def_id); }
-                                        else rec_push_dep(h_mod, UINT32_MAX);
-                                        if (bi.flags == IFK_IS_REACHABLE) rec_ok = false;
                                     } else if (bi.op == IBC_CALL_PFX_PASTE) {
                                         int32_t m1 = pp_bc_lookup_joined(st, sh, vfs.d_data + bi.aux, bi.len, bi.val, true);
                                         if (m1 >= 0) { if (st.macros[m1].def_epoch <= rec_entry_epoch) rec_push_dep(bi.val, st.macros[m1].def_id); }
@@ -8508,36 +8336,6 @@ struct IfBcCompiler {
                             pp_parse_simple_int_lit(data + comma + 1u, arg_e - (comma + 1u), minv)) {
                             uint64_t ver = (uint64_t)((majv.val << 16) + minv.val);
                             emit(IBC_CALL_GNUC_PRQ, 0u, ver);
-                            return;
-                        }
-                    }
-                    ok = false; return;
-                }
-                // 2) Linux kconfig IS_ENABLED / IS_BUILTIN / IS_MODULE / IS_REACHABLE(OPT)
-                uint8_t kcfg = 0;
-                if (nl == 10u && dev_streq_cstr(data + ns, 10u, "IS_ENABLED")) kcfg = IFK_IS_ENABLED;
-                else if (nl == 10u && dev_streq_cstr(data + ns, 10u, "IS_BUILTIN")) kcfg = IFK_IS_BUILTIN;
-                else if (nl == 9u && dev_streq_cstr(data + ns, 9u, "IS_MODULE")) kcfg = IFK_IS_MODULE;
-                else if (nl == 12u && dev_streq_cstr(data + ns, 12u, "IS_REACHABLE")) kcfg = IFK_IS_REACHABLE;
-                if (kcfg) {
-                    uint32_t as = arg_s, ae = arg_e;
-                    while (as < ae && is_space_ch((unsigned char)data[as])) as++;
-                    while (ae > as && is_space_ch((unsigned char)data[ae - 1])) ae--;
-                    uint32_t al = ae - as;
-                    if (al > 0 && al <= 112u && is_ident_start_ch((unsigned char)data[as])) {
-                        bool all_id = true;
-                        uint64_t oh = 14695981039346656037ULL;
-                        for (uint32_t q = as; q < ae; q++) {
-                            unsigned char ch = (unsigned char)data[q];
-                            if (!is_ident_cont_ch(ch)) { all_id = false; break; }
-                            oh ^= ch; oh *= 1099511628211ULL;
-                        }
-                        if (all_id) {
-                            uint64_t mh = oh;
-                            const char sfx[7] = {'_','M','O','D','U','L','E'};
-                            for (int q = 0; q < 7; q++) { mh ^= (unsigned char)sfx[q]; mh *= 1099511628211ULL; }
-                            emit(IBC_CALL_KCFG, kcfg, oh, as, (uint16_t)al);
-                            emit(IBC_ARG_HASH2, 0u, mh);
                             return;
                         }
                     }
@@ -9039,15 +8837,6 @@ __device__ __noinline__ void pp_rec_if_bc_deps_ni(
                 pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc].def_id].name_hash, lst.macros[if_fc.mid_gnuc].def_id);
             if (if_fc.mid_gnuc_minor >= 0 && lst.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
                 pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc_minor].def_id].name_hash, lst.macros[if_fc.mid_gnuc_minor].def_id);
-        } else if (bi.op == IBC_CALL_KCFG) {
-            uint64_t h_mod = bc[++q].val;
-            int32_t m1 = pp_bc_lookup_global(lst, sh, vfs_data + bi.aux, bi.len, bi.val);
-            if (m1 >= 0) { if (lst.macros[m1].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[m1].def_id); }
-            else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, UINT32_MAX);
-            int32_t m2 = pp_bc_lookup_joined(lst, sh, vfs_data + bi.aux, bi.len, h_mod, false);
-            if (m2 >= 0) { if (lst.macros[m2].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, h_mod, lst.macros[m2].def_id); }
-            else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, h_mod, UINT32_MAX);
-            if (bi.flags == IFK_IS_REACHABLE) rec_ok = false;
         } else if (bi.op == IBC_CALL_PFX_PASTE) {
             int32_t m1 = pp_bc_lookup_joined(lst, sh, vfs_data + bi.aux, bi.len, bi.val, true);
             if (m1 >= 0) { if (lst.macros[m1].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[m1].def_id); }

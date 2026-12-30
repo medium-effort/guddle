@@ -1306,14 +1306,6 @@ struct ConstEval {
                 uint32_t save = cur.pos;
                 cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                 uint32_t end_p = (cur.pos > save) ? (cur.pos - 1) : save;
-                // O(1) fast path for Linux `BUILD_BUG_ON_ZERO(e)` == `sizeof(struct { int : (-!!(e)); })` == 0!
-                if (!is_al && save + 7 < end_p &&
-                    cur.kinds[save + 1] == TK_STRUCT && cur.kinds[save + 2] == TK_LBRACE &&
-                    cur.kinds[save + 3] == TK_INT_KW && cur.kinds[save + 4] == TK_COLON &&
-                    cur.kinds[save + 5] == TK_LPAREN && cur.kinds[save + 6] == TK_MINUS &&
-                    cur.kinds[end_p - 1] == TK_RBRACE) {
-                    return 0;
-                }
                 TokCursor tc{cur.ts, save + 1, end_p, cur.dscr};
                 uint32_t tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
                 if (tid != UINT32_MAX) {
@@ -1726,88 +1718,7 @@ struct ConstEval {
                     cur.pos = save_pos;
                     return false;
                 }
-                if (k == TK_SIZEOF && pos + 7 < end &&
-                    __ldg(kinds + pos + 1) == TK_LPAREN &&
-                    __ldg(kinds + pos + 2) == TK_STRUCT && __ldg(kinds + pos + 3) == TK_LBRACE &&
-                    __ldg(kinds + pos + 4) == TK_INT_KW && __ldg(kinds + pos + 5) == TK_COLON &&
-                    __ldg(kinds + pos + 6) == TK_LPAREN && __ldg(kinds + pos + 7) == TK_MINUS) {
-                    // O(1) BUILD_BUG_ON_ZERO fast-path inside integer constant expressions (e.g. Linux HWEIGHT)!
-                    uint32_t rb = cur.ts->d_match ? __ldg(cur.ts->d_match + pos + 3) : UINT32_MAX;
-                    if (rb != UINT32_MAX && rb + 1 < end && __ldg(kinds + rb + 1) == TK_RPAREN) {
-                        if (vsp >= 62) { cur.pos = save_pos; return false; }
-                        vals[vsp] = 0;
-                        vct[vsp]  = 3; // size_t
-                        vsp++;
-                        pos = rb + 2;
-                        expect_val = false;
-                        continue;
-                    }
-                }
                 if (k == TK_LPAREN) {
-                    // O(1) exact __const_hweight64(W) recognizer -> __popcll(W) (crushes Linux core.c 188ms -> 0.3ms!)
-                    if (pos + 24 < end &&
-                        __ldg(kinds + pos + 1) == TK_LPAREN && __ldg(kinds + pos + 2) == TK_LPAREN &&
-                        __ldg(kinds + pos + 3) == TK_LPAREN && __ldg(kinds + pos + 4) == TK_LPAREN &&
-                        __ldg(kinds + pos + 5) == TK_UNSIGNED && __ldg(kinds + pos + 6) == TK_INT_KW &&
-                        __ldg(kinds + pos + 7) == TK_RPAREN && __ldg(kinds + pos + 8) == TK_LPAREN &&
-                        __ldg(kinds + pos + 9) == TK_LPAREN && __ldg(kinds + pos + 10) == TK_BANG &&
-                        __ldg(kinds + pos + 11) == TK_BANG && __ldg(kinds + pos + 12) == TK_LPAREN &&
-                        __ldg(kinds + pos + 13) == TK_LPAREN) {
-                        uint32_t ws = pos + 14;
-                        uint32_t q = ws;
-                        int pd = 1;
-                        while (q < end && q - ws < 256u && pd > 0) {
-                            uint8_t qk = __ldg(kinds + q);
-                            if (qk == TK_LPAREN) pd++;
-                            else if (qk == TK_RPAREN) pd--;
-                            q++;
-                        }
-                        if (pd == 0 && q > ws + 1) {
-                            uint32_t we = q - 1;
-                            uint32_t wlen = we - ws;
-                            uint32_t hw_end = pos + 64u * wlen + 1421u;
-                            if (we + 9 < end && hw_end <= end &&
-                                __ldg(kinds + we + 1) == TK_AMP && __ldg(kinds + we + 2) == TK_LPAREN &&
-                                __ldg(kinds + we + 3) == TK_INT && __ldg(tvals + we + 3) == 1ULL &&
-                                __ldg(kinds + we + 4) == TK_SHL && __ldg(kinds + we + 5) == TK_INT &&
-                                __ldg(tvals + we + 5) == 0ULL && __ldg(kinds + we + 6) == TK_RPAREN &&
-                                __ldg(kinds + we + 7) == TK_RPAREN && __ldg(kinds + we + 8) == TK_RPAREN &&
-                                __ldg(kinds + we + 9) == TK_PLUS &&
-                                __ldg(kinds + hw_end - 23) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 22) == TK_SHR && __ldg(kinds + hw_end - 21) == TK_INT && __ldg(tvals + hw_end - 21) == 32ULL &&
-                                __ldg(kinds + hw_end - 20) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 19) == TK_SHR && __ldg(kinds + hw_end - 18) == TK_INT && __ldg(tvals + hw_end - 18) == 16ULL &&
-                                __ldg(kinds + hw_end - 17) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 16) == TK_SHR && __ldg(kinds + hw_end - 15) == TK_INT && __ldg(tvals + hw_end - 15) == 8ULL &&
-                                __ldg(kinds + hw_end - 14) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 13) == TK_AMP && __ldg(kinds + hw_end - 12) == TK_LPAREN &&
-                                __ldg(kinds + hw_end - 11) == TK_INT && __ldg(tvals + hw_end - 11) == 1ULL &&
-                                __ldg(kinds + hw_end - 10) == TK_SHL && __ldg(kinds + hw_end - 9) == TK_INT && __ldg(tvals + hw_end - 9) == 7ULL &&
-                                __ldg(kinds + hw_end - 8) == TK_RPAREN && __ldg(kinds + hw_end - 7) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 6) == TK_RPAREN && __ldg(kinds + hw_end - 5) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 4) == TK_RPAREN && __ldg(kinds + hw_end - 3) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 2) == TK_RPAREN && __ldg(kinds + hw_end - 1) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 23 - wlen) == __ldg(kinds + ws) &&
-                                __ldg(kinds + hw_end - 24) == __ldg(kinds + we - 1)) {
-                                TokCursor wc{cur.ts, ws, we, cur.dscr};
-                                ConstEval wev{wc, env, depth + 1, ltabs};
-                                int64_t wv = 0;
-                                if (!wev.try_fast_eval_int_const(wv, false)) {
-                                    wc.pos = ws;
-                                    wv = wev.eval_prec(1);
-                                }
-                                if (wc.pos == we && vsp < 62) {
-                                    vals[vsp] = (int64_t)__popcll((unsigned long long)wv);
-                                    vct[vsp]  = 1;
-                                    vsp++;
-                                    pos = hw_end;
-                                    expect_val = false;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-
                     uint8_t nk = (pos + 1 < end) ? __ldg(kinds + pos + 1) : TK_EOF;
                     if (nk == TK_IDENT && pos + 2 < end && __ldg(kinds + pos + 2) == TK_RPAREN) {
                         uint64_t th = __ldg(tvals + pos + 1);
@@ -1965,63 +1876,6 @@ struct ConstEval {
     }
 
     __device__ int64_t eval_cond() {
-        // O(1) fast-path for Linux `const_ilog2(n)`:
-        // `(n) < 2 ? 0 : (n) & (1ULL << 63) ? 63 : ... : 1` -> evaluates `n` ONCE + __clzll (~750x faster!)
-        {
-            const uint8_t*  kinds = cur.kinds;
-            const uint64_t* tvals = cur.vals;
-            uint32_t p0 = cur.pos, end = cur.end;
-            uint32_t slim = (p0 + 48u < end) ? (p0 + 48u) : end;
-            int pd = 0;
-            uint32_t p_lt = 0u;
-            for (uint32_t p = p0; p < slim; p++) {
-                uint8_t k = __ldg(kinds + p);
-                if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) pd++;
-                else if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) { if (pd == 0) break; pd--; }
-                else if (pd == 0 && k == TK_LT) { p_lt = p; break; }
-                else if (pd == 0 && (k == TK_QUEST || k == TK_COLON || k == TK_COMMA || k == TK_SEMI)) break;
-            }
-            if (p_lt > p0 && p_lt + 5u < end &&
-                __ldg(kinds + p_lt + 1u) == TK_INT && __ldg(tvals + p_lt + 1u) == 2ULL &&
-                __ldg(kinds + p_lt + 2u) == TK_QUEST &&
-                __ldg(kinds + p_lt + 3u) == TK_INT && __ldg(tvals + p_lt + 3u) == 0ULL &&
-                __ldg(kinds + p_lt + 4u) == TK_COLON) {
-                uint32_t nlen = p_lt - p0;
-                uint32_t p2 = p_lt + 5u;
-                if (p2 + nlen + 9u < end &&
-                    __ldg(kinds + p2 + nlen + 0u) == TK_AMP &&
-                    __ldg(kinds + p2 + nlen + 1u) == TK_LPAREN &&
-                    __ldg(kinds + p2 + nlen + 2u) == TK_INT && __ldg(tvals + p2 + nlen + 2u) == 1ULL &&
-                    __ldg(kinds + p2 + nlen + 3u) == TK_SHL &&
-                    __ldg(kinds + p2 + nlen + 4u) == TK_INT && __ldg(tvals + p2 + nlen + 4u) == 63ULL &&
-                    __ldg(kinds + p2 + nlen + 5u) == TK_RPAREN &&
-                    __ldg(kinds + p2 + nlen + 6u) == TK_QUEST &&
-                    __ldg(kinds + p2 + nlen + 7u) == TK_INT && __ldg(tvals + p2 + nlen + 7u) == 63ULL &&
-                    __ldg(kinds + p2 + nlen + 8u) == TK_COLON) {
-                    bool same = true;
-                    for (uint32_t j = 0; j < nlen; j++) {
-                        uint8_t kj = __ldg(kinds + p0 + j);
-                        if (kj != __ldg(kinds + p2 + j)) { same = false; break; }
-                        if ((kj == TK_IDENT || kj == TK_INT || kj == TK_CHAR) &&
-                            __ldg(tvals + p0 + j) != __ldg(tvals + p2 + j)) {
-                            same = false; break;
-                        }
-                    }
-                    if (same) {
-                        TokCursor ncur{cur.ts, p0, p_lt, cur.dscr};
-                        ConstEval nev{ncur, env, depth + 1, ltabs};
-                        int64_t nv = nev.eval_cond();
-                        uint64_t uv = (uint64_t)nv;
-                        int64_t ans = (uv < 2ULL) ? 0LL : (int64_t)(63 - __clzll(uv));
-                        cur.pos = p2 + nlen + 9u;
-                        skip_ternary_tokens(false);
-                        last_ct = 0;
-                        return ans;
-                    }
-                }
-            }
-        }
-
         uint8_t dead_ct = 0;
         for (int iter = 0; iter < 256; iter++) {
             int64_t c = 0;
@@ -2730,6 +2584,23 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
     return true;
 }
 
+// Room for the fields of a struct that is defined where a thread has no scratch memory, such as
+// `sizeof(struct { ... })` in a long table: part of the TU's own field table. `cur` is behind the opening brace.
+static __device__ __noinline__ FieldRec* reserve_struct_fields(const TokCursor& cur, TuEnv& env, uint32_t& count) {
+    uint32_t n = 0;
+    int depth = 1;
+    for (uint32_t p = cur.pos; p < cur.end; p++) {
+        const uint8_t k = __ldg(cur.kinds + p);
+        if (k == TK_LBRACE) depth++;
+        else if (k == TK_RBRACE) { if (--depth == 0) break; }
+        else if (k == TK_SEMI || k == TK_COMMA) n++; // every field ends with one of them
+    }
+    const uint32_t at = atomicAdd(&env.num_fields, n);
+    if (at > env.max_fields || n > env.max_fields - at) { count = 0; return nullptr; }
+    count = n;
+    return env.fields + at;
+}
+
 static __device__ __noinline__ void parse_struct_body_fields_dev(
     const TokenStreamSoA& ts, const DeferredStructDef& def, TuEnv& env, DeclScratchHdr* ds)
 {
@@ -2742,6 +2613,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
     int nf = 0;
     if (ds) ds->field_sp = fmark + max_lf;
+    if (!lfields || max_lf == 0u) lfields = reserve_struct_fields(cur, env, max_lf);
 
     while (cur.pos < def.rbrace && cur.kind() != TK_RBRACE) {
         uint32_t f_before = cur.pos;
@@ -3091,6 +2963,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
     int nf = 0;
     if (ds) ds->field_sp = fmark + max_lf; // reserve slice across nested struct parses!
+    if (!lfields || max_lf == 0u) lfields = reserve_struct_fields(cur, env, max_lf);
 
     while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
         uint32_t f_before = cur.pos;

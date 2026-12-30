@@ -10,7 +10,7 @@
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
     if (_err != cudaSuccess) { \
-        fprintf(stderr, "[CUDA ERROR] %s:%d: %s (%d)\n", __FILE__, __LINE__, cudaGetErrorString(_err), (int)_err); \
+        fprintf(stderr, "[CUDA ERROR] %s, line %d: %s (%d)\n", __func__, __LINE__, cudaGetErrorString(_err), (int)_err); \
         exit(1); \
     } \
 } while (0)

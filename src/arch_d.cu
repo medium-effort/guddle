@@ -1658,27 +1658,7 @@ __device__ bool eval_const_cand_range(
             if (enc) { s++; e--; } else break;
         }
 
-        // 2. O(1) fast path for Linux `BUILD_BUG_ON_ZERO(e)` == `(int)sizeof(struct { int : (-!!(e)); })` == 0!
-        if (dm && e - s >= 8u) {
-            uint32_t ps = s, pe = e;
-            if (__ldg(f_kind + ps) == TK_LPAREN && __ldg(f_kind + ps + 1) == TK_INT_KW &&
-                __ldg(f_kind + ps + 2) == TK_RPAREN) {
-                ps += 3;
-                while (ps + 1 < pe && __ldg(f_kind + ps) == TK_LPAREN && __ldg(dm + ps) == pe - 1) { ps++; pe--; }
-            }
-            if (pe - ps >= 8u && __ldg(f_kind + ps) == TK_SIZEOF &&
-                __ldg(f_kind + ps + 1) == TK_LPAREN && __ldg(dm + ps + 1) == pe - 1 &&
-                __ldg(f_kind + ps + 2) == TK_STRUCT && __ldg(f_kind + ps + 3) == TK_LBRACE) {
-                uint32_t rb = __ldg(dm + ps + 3);
-                if (rb == pe - 2 && __ldg(f_kind + ps + 4) == TK_INT_KW &&
-                    __ldg(f_kind + ps + 5) == TK_COLON && __ldg(f_kind + rb - 1) == TK_SEMI) {
-                    out_val = invert_res ? 1 : 0;
-                    return true;
-                }
-            }
-        }
-
-        // 3. O(1) fast path for `__builtin_constant_p(arg)`!
+        // 2. O(1) fast path for `__builtin_constant_p(arg)`!
         if (dm && e - s >= 4u && __ldg(f_kind + s) == TK_BUILTIN_CONSTANT_P &&
             __ldg(f_kind + s + 1) == TK_LPAREN && __ldg(dm + s + 1) == e - 1) {
             int64_t dummy = 0;

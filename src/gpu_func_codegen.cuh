@@ -872,34 +872,6 @@ struct FuncCompilerT {
             out_val = is_range_pure_const(s + 2, e - 1, dummy, pdep + 1) ? 1 : 0;
             return memo_store(true, out_val, 1);
         }
-        // O(1) Fast-path for Linux `BUILD_BUG_ON_ZERO(e)` = `(int)(sizeof(struct { int : (-!!(e)); }))` -> always 0!
-        if (dm && e - s >= 9u) {
-            uint32_t ps = s, pe = e;
-            if (__ldg(cur.kinds + ps) == TK_LPAREN && __ldg(cur.kinds + ps + 1) == TK_INT_KW &&
-                __ldg(cur.kinds + ps + 2) == TK_RPAREN) {
-                ps += 3;
-                peel_outer_parens(ps, pe);
-            }
-            if (pe - ps >= 8u && __ldg(cur.kinds + ps) == TK_SIZEOF &&
-                __ldg(cur.kinds + ps + 1) == TK_LPAREN && __ldg(dm + ps + 1) == pe - 1 &&
-                __ldg(cur.kinds + ps + 2) == TK_STRUCT && __ldg(cur.kinds + ps + 3) == TK_LBRACE) {
-                uint32_t rb = __ldg(dm + ps + 3);
-                if (rb == pe - 2 && __ldg(cur.kinds + ps + 4) == TK_INT_KW &&
-                    __ldg(cur.kinds + ps + 5) == TK_COLON && __ldg(cur.kinds + rb - 1) == TK_SEMI) {
-                    // Verify single unnamed bitfield (no other ';' inside `{ ... }`)
-                    bool single_bf = true;
-                    for (uint32_t q = ps + 6; q + 1 < rb; q++) {
-                        uint8_t qk = __ldg(cur.kinds + q);
-                        if (qk == TK_LPAREN || qk == TK_LBRACE) {
-                            uint32_t m = __ldg(dm + q);
-                            if (m != UINT32_MAX && m < rb) { q = m; continue; }
-                        }
-                        if (qk == TK_SEMI) { single_bf = false; break; }
-                    }
-                    if (single_bf) { out_val = 0; return memo_store(true, 0, 0); }
-                }
-            }
-        }
         // Single O(top-level tokens) scan for `?:`, `||`, `&&` using O(1) d_match jumps!
         uint32_t qpos = UINT32_MAX, cpos = UINT32_MAX;
         uint32_t first_lor = UINT32_MAX, first_land = UINT32_MAX;

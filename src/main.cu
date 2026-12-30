@@ -50,10 +50,10 @@ static std::string resolve_builtin_inc() {
         std::filesystem::path dir = std::filesystem::path(exe).parent_path();
         std::error_code ec;
         std::string r;
-        if (std::filesystem::is_directory(dir / ".." / "include", ec)) {
-            r = std::filesystem::weakly_canonical(dir / ".." / "include", ec).string();
-        } else if (std::filesystem::is_directory(dir / "include", ec)) {
+        if (std::filesystem::is_directory(dir / "include", ec)) { // unpacked release
             r = (dir / "include").string();
+        } else if (std::filesystem::is_directory(dir / ".." / "include", ec)) { // build folder of the repository
+            r = std::filesystem::weakly_canonical(dir / ".." / "include", ec).string();
         }
         if (!r.empty()) {
             plat_fwd_slashes(r);

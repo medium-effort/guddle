@@ -580,13 +580,9 @@ struct HostVfsBuilder {
                 p += 7;
             } else {
                 if (p + 6 <= le && memcmp(p, "define", 6) == 0 && (p + 6 == le || p[6] == ' ' || p[6] == '\t' || p[6] == '\r')) {
-                    // `#define pr_fmt(...)` is Linux's printk prefix macro (only affects log prefix strings;
-                    // TU redefines pr_fmt at its own epoch after PCH state, NEVER changes header ABI/types!)
                     const char* m = p + 6;
                     while (m < le && (*m == ' ' || *m == '\t' || *m == '\r')) m++;
-                    bool is_pr_fmt = (m + 6 <= le && memcmp(m, "pr_fmt", 6) == 0 &&
-                                      (m + 6 == le || m[6] == '(' || m[6] == ' ' || m[6] == '\t' || m[6] == '\r'));
-                    if (!is_pr_fmt) seen_def = true;
+                    seen_def = true;
                     const char* me = m;
                     while (me < le && *me != ' ' && *me != '\t' && *me != '\r' && *me != '(') me++;
                     const char* v = me;
