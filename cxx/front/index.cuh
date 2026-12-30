@@ -160,6 +160,10 @@ struct Index : Core {
         if (isk(p, h_requires)) p = cx_skip_clause(*this, p + 1);
         if (isp(p, '=')) { p++; if (isk(p, h_default)) f.flags |= F_DEFAULTED; else if (isk(p, h_delete)) f.flags |= F_DELETED; else f.flags |= F_PURE; p++; }
         if (isp(p, ':')) { f.init = ++p; for (;;) { while (tk(p).kind != T_EOF && !isp(p, '(') && !isp(p, '{')) { const u32 a = isp(p, '<') ? angles(p) : 0; p = a ? a : p + 1; } p = skip(p); if (isp(p, DOTS)) p++; if (isp(p, ',')) p++; else break; } }
+        while (isp(p, ')')) { // function returning a pointer or pointer to member: `void (*f())(int)`
+            p++; while (isp(p, '(') || isp(p, '[')) p = skip(p);
+            for (;; p++) { if (isk(p, h_const) || isk(p, h_volatile) || isp(p, '&') || isp(p, ANDAND)) continue; if (isk(p, h_noexcept)) { if (isp(p + 1, '(')) p = tk(p + 1).match; continue; } if (isk(p, h_throw) && isp(p + 1, '(')) { p = tk(p + 1).match; continue; } break; }
+        }
         if (isp(p, '{')) { f.body = p; p = tk(p).match + 1; } else if (isp(p, ';')) p++; else fail(p);
         ent(f, w); return p;
     }
@@ -299,7 +303,7 @@ struct Index : Core {
     NI u32 declarators(u32 p, Ent e, Where& w, bool td, u32 first) {
         (void)first; bool more = false; if (e.type != p) e.decl = p;
         for (;;) {
-            u32 name = 0, q = p; bool inner = false;
+            u32 name = 0, q = p; bool inner = false, fn_ptr = false; u32 fn_at = 0;
             // The name is the last word before one of ( ; = { , : [
             for (; tk(q).kind != T_EOF; q++) {
                 if (isid(q)) {
@@ -338,7 +342,7 @@ struct Index : Core {
                     }
                     if (ptr) {
                         u32 r = q + 1; while (isp(r, '*') || isp(r, '&') || isp(r, ANDAND) || isk(r, h_const) || isp(r, '(') || (isid(r) && isp(r + 1, COLONS)) || isp(r, COLONS)) r++;
-                        if (isid(r)) { name = r; inner = true; q = skip(q); for (;;) { if (isp(q, '(') || isp(q, '[')) { q = skip(q); continue; } if (isk(q, h_const) || isk(q, h_volatile) || isp(q, '&') || isp(q, ANDAND) || isk(q, h_override) || isk(q, h_final)) { q++; continue; } if (isk(q, h_noexcept)) { q++; if (isp(q, '(')) q = skip(q); continue; } if (isk(q, h_throw) && isp(q + 1, '(')) { q = skip(q + 1); continue; } break; } break; }
+                        if (isid(r)) { name = r; inner = true; if (isp(r + 1, '(')) { fn_ptr = true; fn_at = r + 1; } q = skip(q); for (;;) { if (isp(q, '(') || isp(q, '[')) { q = skip(q); continue; } if (isk(q, h_const) || isk(q, h_volatile) || isp(q, '&') || isp(q, ANDAND) || isk(q, h_override) || isk(q, h_final)) { q++; continue; } if (isk(q, h_noexcept)) { q++; if (isp(q, '(')) q = skip(q); continue; } if (isk(q, h_throw) && isp(q + 1, '(')) { q = skip(q + 1); continue; } break; } break; }
                     }
                     if (name && (name + 1 == q || isp(q - 1, '>')) && !is_builtin_type(name)) break;
                     fail(q); return past(q, ';') + 1;
@@ -347,6 +351,7 @@ struct Index : Core {
                 if (isp(q, COLONS) || isp(q, '*') || isp(q, '&') || isp(q, ANDAND) || isp(q, DOTS)) continue;
                 break;
             }
+            if (fn_ptr) { Ent f = e; f.name = name; f.h = tk(name).h; return function(fn_at, f, w); }
             Ent v = e; v.name = name; v.h = name ? tk(name).h : 0; if (more) v.decl = p;
             const bool vals = isp(q, '(') && !inner && !td && name && w.parent < 0 && (isp(tk(q).match + 1, ';') || isp(tk(q).match + 1, ',')) && holds_values(q);
             if (isp(q, '(') && !inner && !td && !vals) {

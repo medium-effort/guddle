@@ -68,8 +68,12 @@
         if (kb == K_VOID) return made(K_VOID, 0, node(X_CAST, K_VOID, value(v)));
         if (!expl && rank(v, b, false) < 0) { err(at, "this value cannot be converted to that type"); return none(); }
         if (kb == K_MEMPTR) { // null, or a pointer to a member of a base class
-            const u32 m = nocv(v.t); if (rank(v, b, false) < 0) { err(at, "this value cannot be converted to that type"); return none(); } if (ty(m).k != K_MEMPTR) return val(b, 0); if (m == b) return v.known ? val(b, v.v) : made(b, 0, value(v));
-            const i64 o = ty(m).own == ty(b).own ? 0 : base_off(ty(b).own, ty(m).own, at); if (bad) return none(); if (v.known) return val(b, v.v ? v.v + o : 0); if (o) { err(at, "this conversion of a pointer to a member is not supported yet"); return none(); } return made(b, 0, node(X_CAST, b, value(v)));
+            const u32 m = nocv(v.t); const bool srcm = ty(m).k == K_MEMPTR; int d = rank(v, b, false); bool rev = false;
+            if (d < 0 && expl && srcm) { // explicit cast from a derived class member pointer back to a base class one
+                const Type M = ty(m), B = ty(b), f = ty(M.a), g = ty(B.a); if (derives(M.own, B.own) && (M.a == B.a || (f.k == K_FUNC && g.k == K_FUNC && f.a == g.a && f.list == g.list && (f.n & ~FF_NOEXCEPT) == g.n))) { d = CONVERT; rev = true; }
+            }
+            if (d < 0) { err(at, "this value cannot be converted to that type"); return none(); } if (!srcm) return val(b, 0); if (m == b) return v.known ? val(b, v.v) : made(b, 0, value(v));
+            const i64 o = rev ? 0 : ty(m).own == ty(b).own ? 0 : base_off(ty(b).own, ty(m).own, at); if (bad) return none(); if (v.known) return val(b, v.v ? v.v + o : 0); if (o) { err(at, "this conversion of a pointer to a member is not supported yet"); return none(); } return made(b, 0, node(X_CAST, b, value(v)));
         }
         if (ty(nocv(v.t)).k == K_MEMPTR && kb == K_BOOL) { Val r = val(K_BOOL, v.v != 0, v.known); if (!v.known) r.n = node(X_BIN, K_BOOL, value(v), num(K_INT, 0), P2('!', '=')); return r; }
         const u32 a = decay(v.t); Val r = val(b, 0, false); if (v.known && (is_int(b) || kb == K_ENUM || kb == K_PTR || kb == K_NULLPTR) && !is_float(a)) { r.known = true; r.v = kb == K_ENUM ? fit(v.v, underlying(b)) : fit(v.v, b); return r; }
@@ -350,7 +354,7 @@
             Val v = var_value(n, at); if (bad) return none(); if (x.kind == E_ENUMR && in_enum == x.aux + 1) v.t = underlying(v.t); // between the { } of the enum it is still a number
             if (v.cat == 1 || v.cat == 0) { v.e = n.e; v.cls = n.cls; v.args = n.args; } const u32 vt = v.t; v.t = noref(vt); if (isref(vt)) v.cat = 1; if (emit && !v.known && v.cat) { v.n = node(X_GLOBAL, vt, mkinst(n.e | EMIT, n.cls, n.args)); if (isref(vt)) v.n = node(X_DEREF, v.t, v.n); } v.decl = vt; return v;
         }
-        if (!isp(p, '(') || p == stop) { Val v{ 0, 4, false, 0 }; v.t = 0; v.e = n.e; v.cls = n.cls; v.args = n.args; Pick k; if (only_one(n, k)) { const u32 ft = fn_type(k); if (bad) return none(); v.t = ft; if (!(k.cls && !(en(k.e).flags & F_STATIC))) { v.cat = 1; v.n = emit ? node(X_DEREF, ft, fn_node(k)) : 0; v.e = 0; } } return v; }
+        if (!isp(p, '(') || p == stop) { Val v{ 0, 4, false, 0 }; v.t = 0; v.e = n.e; v.cls = n.cls; v.args = n.args; Pick k; if (only_one(n, k)) { const u32 ft = fn_type(k); if (bad) return none(); v.t = ft; if (!(k.cls && !(en(k.e).flags & F_STATIC))) { v.cat = 1; v.n = emit ? node(X_DEREF, ft, fn_node(k)) : 0; v.e = 0; v.fn = (u32)k.e + 1; } } return v; }
         Args a(*this); int na = 0; const u32 e = tk(p).match; list(p + 1, e, &s, a, na); p = e + 1; if (bad) return none(); for (int i = 0; i < na; i++) if (a[i].t && ty(a[i].t).dep) return unknown();
         Room<Set, 1> S_(*this, true); Set& S = S_[0]; all_of(S, n, en(n.e).h); if (!n.cls) { for (u32 l = locals; l; l = nd(l).b) if (nd(l).op == L_NS) in_scope(S, ns_scope((i32)nd(l).c), en(n.e).h, 0); if (adl && !obj) for (int i = 0; i < na; i++) if (a[i].t) near_(S, a[i].t, en(n.e).h); }
         return call_set(S, n.args, obj, n.cls, a, na, at, direct);

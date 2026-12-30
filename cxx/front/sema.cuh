@@ -9,7 +9,7 @@ enum NameKind : u32 { N_NONE, N_TYPE, N_VAL, N_NS, N_TMPL, N_ENT, N_DEP };
 struct Name { u32 kind, t; i32 e; u32 cls, args; u64 at; u32 in; }; // t: type or value; e: entity; cls: class it was found in; args: bound template arguments
 // cat: 0 temporary, 1 lvalue, 2 xvalue, 3 a template parameter standing for itself (t), 4 functions of one name (e, cls, args), 5 { ... } (e: its token, s, pk: where it was read)
 struct Val { // lit: written as a number; n: its tree; decl: the type it was declared with, for decltype; loc: the local variable
-    u32 t; u8 cat; bool known; i64 v; bool lit; u32 n; i32 e; u32 cls, args; int pk; const Scope* s; u32 decl, loc;
+    u32 t; u8 cat; bool known; i64 v; bool lit; u32 n; i32 e; u32 cls, args; int pk; const Scope* s; u32 decl, loc, fn;
     HD Val with(u32 x) const { Val r = *this; r.n = x; return r; }
 };
 static constexpr u32 MAXT = 32;                     // most template arguments or parameters at one place
@@ -246,7 +246,7 @@ struct Sema : Index {
         }
         u32 t = ptype(q, s); if (!bad && t && q == e) { bad = sb; msg = sm; return t; }
         const u32 tb = bad; const char* tm = msg; bad = 0; q = p; const u32 ps = stop; stop = e; Val v = constant(q, s, 1); stop = ps;
-        if (!bad && q == e) { bad = sb; msg = sm; if (v.t && ty(v.t).dep) return v.cat == 3 ? v.t : mk(K_DEP); if (v.known) return mkval(nocv(noref(v.t)), v.v); return err(p, "template argument is not a constant"); }
+        if (!bad && q == e) { bad = sb; msg = sm; if (v.t && ty(v.t).dep) return v.cat == 3 ? v.t : mk(K_DEP); if (v.known) return mkval(nocv(noref(v.t)), v.v); if (v.fn && ty(v.t).k == K_FUNC) return mkval(mk(K_PTR, v.t), (i64)mix(mix((u64)v.fn, v.cls), v.args)); return err(p, "template argument is not a constant"); }
         if (tb) { bad = tb; msg = tm; } else err(p, "template argument not understood"); return 0;
     }
     NI u32 args(u32& p, const Scope& s) { // p at '<'; the arguments as written

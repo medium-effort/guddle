@@ -33,7 +33,7 @@
         else {
             if (later(e | RESULT, cls, a, x.name)) return 0; if (low()) return err(x.name, "nested too deeply"); const u32 l = x.flags & F_TRAILING ? sig(e, cls, a) : 0; if (bad) return 0;
             const Keep k = outside(false); const Scope s = scope_of(e, cls, a); u32 p = x.type;
-            if (x.flags & F_TRAILING) { push_params(e, l); if (cls && !(x.flags & F_FRIEND)) self = mkcv(cls, x.flags & F_CONST ? 1 : 0); t = ptype(p, s); } else if (x.flags & F_LAMBDA) t = K_AUTO; else { t = specs(p, s); if (t) t = declarator_result(p, t, s); }
+            if (x.flags & F_TRAILING) { push_params(e, l); if (cls && !(x.flags & F_FRIEND)) self = mkcv(cls, x.flags & F_CONST ? 1 : 0); t = ptype(p, s); } else if (x.flags & F_LAMBDA) t = K_AUTO; else { t = specs(p, s); if (t) t = declarator_result(p, t, s); if (t && !bad && isp(p, '(')) { const u32 sb = bad; const char* sm = msg; u32 q = p, nm = 0; const u32 ft = declarator(q, t, s, nm); if (ft && !bad && ty(nocv(ft)).k == K_FUNC) t = ty(nocv(ft)).a; else { bad = sb; msg = sm; } } }
             back(k); if (!t || bad) return 0; if (!stopped()) remember({ e | RESULT, cls, a, t, 0, 0, 0 });
         }
         if (!body || !has_auto(t)) return t; const u32 id = mkinst(e, cls, a); const Inst& i = D->inst[id]; const u32 st = a_load(&i.status); a_fence();
