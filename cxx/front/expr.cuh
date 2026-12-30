@@ -366,7 +366,7 @@
         u32 q = p + 1; u64 op = tk(q).h; if (isp(q, '(') || isp(q, '[')) q++; if (isid(q) && isp(q + 1, '[')) { op = mix(op, '['); q += 2; } if (isp(q, '>') && isp(q + 1, '>') && (tk(q + 1).adj & 1)) { op = P2('>', '>'); q++; } p = q + 1; return h_oper(op);
     }
     NI Val new_(u32& p, const Scope& s) { // new T(...), new (place) T(...), new T[n]
-        const u32 at = p; p++; Args a(*this); int na = 0; u32 where = 0; bool given = false; throws_ = throws_ ? 2 : 0; if (isp(p, '(') ) { const u32 e = tk(p).match; u32 q = p + 1; const u32 sb = bad; const char* sm = msg; const bool em = emit; emit = false; ptype(q, s); emit = em; const bool type = !bad && q == e; bad = sb; msg = sm; if (!type) { list(p + 1, e, &s, a, na); if (bad) return none(); given = true; if (na != 1) { err(at, "this form of new is not supported yet"); return none(); } where = value(cvt(a[0], mk(K_PTR, K_VOID), at)); p = e + 1; } }
+        const u32 at = p; p++; Args a(*this); int na = 0; u32 where = 0; bool given = false; throws_ = throws_ ? 2 : 0; if (isp(p, '(') ) { const u32 e = tk(p).match; u32 q = p + 1; const u32 sb = bad; const char* sm = msg; const bool em = emit; emit = false; ptype(q, s); emit = em; const bool type = !bad && q == e; bad = sb; msg = sm; if (!type) { list(p + 1, e, &s, a, na); if (bad) return none(); p = e + 1; if (na == 1) { const u32 b0 = bad; const char* m0 = msg; const Val wv = cvt(a[0], mk(K_PTR, K_VOID), at); if (!bad && ty(wv.t).k == K_PTR) { where = value(wv); given = true; } else { bad = b0; msg = m0; } } /* placement with allocator tag objects or multiple args: allocate normally */ } }
         const bool par = isp(p, '('); const u32 pe = par ? tk(p).match : 0; if (par) p++; u32 t = specs(p, s); while (t && (isp(p, '*') || isk(p, h_const))) { t = isp(p, '*') ? mkptr(t, p) : mkcv(t, 1); p++; } if (!t) return none(); if (par) p = pe + 1; if (ty(t).dep) { if (isp(p, '[') || isp(p, '(') || isp(p, '{')) p = skip(p); if (isp(p, '(')) p = skip(p); return unknown(); }
         const u32 pt = mk(K_PTR, t); Val count = val(K_ULLONG, 1); const bool arr = isp(p, '['); if (arr) { const u32 e = tk(p).match; u32 q = p + 1; const u32 ps = stop; stop = 0; count = cvt(expr(q, s, 0), K_ULLONG, at); stop = ps; p = e + 1; if (bad) return none(); }
         u32 al = 1; const u32 z = sizeof_type(t, at, al); if (bad) return none(); int how = 0; na = 0; Val l; if (isp(p, '(') && p != stop) { how = 1; list(p + 1, tk(p).match, &s, a, na); p = tk(p).match + 1; } else if (isp(p, '{')) { how = 2; l = listval(p, &s); a[0] = l; na = 1; } if (bad) return none();
@@ -458,7 +458,8 @@
             if (o == '(') return paren(p, s);
             if (o != COLONS) { err(p, "expression expected"); return none(); }
         }
-        if (T.h == h_true || T.h == h_false) { p++; return val(K_BOOL, T.h == h_true); } if (T.h == h_nullptr) { p++; return val(K_NULLPTR, 0); }
+        if (T.h == h_true || T.h == h_false) { p++; return val(K_BOOL, T.h == h_true); } if (T.h == h_nullptr || T.h == h___nullptr) { p++; return val(K_NULLPTR, 0); }
+        if (T.h == h_fn_name) { p++; const u32 t = mk(K_ARR, mkcv(K_CHAR, 1), 1); return postfix(p, s, made(t, 1, node(X_STR, t, 0, 0))); }
         if (T.h == h_this) { if (!self) { err(at, "`this` outside a member function"); return none(); } p++; return postfix(p, s, made(mk(K_PTR, self), 0, self_ptr())); }
         if (T.h == h_new || (isp(p, COLONS) && isk(p + 1, h_new))) { if (isp(p, COLONS)) p++; return new_(p, s); } if (T.h == h_delete || (isp(p, COLONS) && isk(p + 1, h_delete))) { if (isp(p, COLONS)) p++; return delete_(p, s); }
         if (T.h == h_throw) { err(at, "exceptions are not supported yet"); return none(); }

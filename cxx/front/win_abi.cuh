@@ -4,6 +4,8 @@
 #define GPU2EXE_WIN_ABI_COMMON
 
 HD bool win_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v'; }
+static constexpr u64 h___nullptr = H("__nullptr"); // MSVC keyword: the null pointer literal, same type as nullptr
+static constexpr u64 h_fn_name = H("__FUNCTION__"); // MSVC predefined identifier: current function name (emitted as an empty string literal)
 HD bool win_word(const char* s, u32 i, u32 b, const char* w) {
     u32 k = 0; while (w[k]) { if (i + k >= b || s[i + k] != w[k]) return false; k++; }
     return i + k >= b || !c_name(s[i + k]);

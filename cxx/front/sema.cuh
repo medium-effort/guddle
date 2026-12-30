@@ -18,7 +18,7 @@ struct Sema : Index {
     const char* msg; int packi; bool waiting, full, two; // two: a name was both a type and something else
     u32 on; struct Seen { u32 p, end; Scope s; int packi; u32 type; Name n; } seen[16]; // on: the instance it waits for
     // While a function is written: emit: build its tree; cst: a constant is needed; throws_: 1 while noexcept(...) looks for calls that may throw, 2 if it found one
-    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[16], ntemp, self, nn, nend, swtype, stop, in_enum, selfn, w_cls; i32 w_mem; i64 w_off; bool keep_list; int branch; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`
+    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[16], ntemp, self, nn, nend, swtype, stop, in_enum, selfn, w_cls; i32 w_mem; i64 w_off; bool keep_list; int branch; i32 using_active[8]; u32 using_n; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`
     struct Keep { u32 locals, self, stop, swtype; int packi, branch; bool emit, cst; u8 throws_; };
     NI Keep outside(bool c) { const Keep k{ locals, self, stop, swtype, packi, branch, emit, cst, throws_ }; locals = self = stop = 0; packi = -1; branch = 0; emit = false; cst = c; throws_ = 0; return k; } // goes on reading somewhere else, where the names of this function mean nothing
     NI void back(const Keep& k) { locals = k.locals; self = k.self; stop = k.stop; swtype = k.swtype; packi = k.packi; branch = k.branch; emit = k.emit; cst = k.cst; throws_ = k.throws_; }
@@ -32,7 +32,7 @@ struct Sema : Index {
         HD operator T*() const { return p; }
     };
     using List32 = Room<u32, MAXT>;
-    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = w_cls = 0; w_mem = -1; w_off = 0; keep_list = false; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; for (Seen& c : seen) c.p = 0; }
+    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = w_cls = 0; w_mem = -1; w_off = 0; keep_list = false; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; using_n = 0; for (Seen& c : seen) c.p = 0; }
     // GPU threads have a small stack. A thread that has used half of it does not go deeper: it asks for the constant or
     // alias it needs, stops, and is run again after another thread has worked that out. See Front::asserts.
     NI u32 used() const { volatile char c = 0; const char* a = (const char*)this; const char* b = (const char*)&c; (void)c; return (u32)(a > b ? a - b : b - a); }
@@ -123,7 +123,11 @@ struct Sema : Index {
     NI Name in_ns(u64 scope, u64 h, bool type, int depth = 0) {
         const i32 e = find(scope, h); if (e >= 0) { Name n = choose(e, 0, type); if (n.kind) return n; }
         if (depth < 4) for (i32 u = find(scope, H("using namespace")); u >= 0; u = en(u).next) {
-            u64 to = en(u).sub; if (!to) { u32 p = en(u).type; Scope s{ -1, 0, 0, en(u).ns }; Name n = name(p, s); if (n.kind != N_NS) continue; to = ns_scope(n.e); }
+            bool active = false; for (u32 k = 0; k < using_n; k++) if (using_active[k] == u) active = true; if (active) continue;
+            u64 to = en(u).sub; if (!to) {
+                if (using_n >= 8) continue; u32 p = en(u).type; const Scope s{ -1, 0, 0, en(u).ns }; using_active[using_n++] = u;
+                const Name n = name(p, s); using_n--; if (n.kind != N_NS) continue; to = ns_scope(n.e);
+            }
             Name n = in_ns(to, h, type, depth + 1); if (n.kind) return n;
         }
         return { N_NONE, 0, -1, 0, 0 };
@@ -164,6 +168,27 @@ struct Sema : Index {
             return true;
         }
         return false;
+    }
+    NI Name lookup_elab(u64 h, const Scope& s) { // elaborated class-key tag lookup: prefer tag entities over typedefs of the same name
+        Name n{ N_NONE, 0, -1, 0, 0 }; if (param(s.te, s.ta, h, n)) return n;
+        for (u32 c = s.cls; c; c = ty(c).own) {
+            if (!D->sel[c]) continue; const i32 d = (i32)D->sel[c] - 1; i32 best = -1;
+            for (i32 i = find(en(d).sub, h); i >= 0; i = en(i).next) {
+                const u32 k = en(i).kind; if (k != E_CLASS && k != E_ENUM) continue;
+                if (en(i).body) { best = i; break; } if (best < 0) best = i;
+            }
+            if (best >= 0) return classify(best, c);
+        }
+        for (i32 ns = s.ns;;) {
+            const u64 scope = ns_scope(ns); i32 best = -1;
+            for (i32 i = find(scope, h); i >= 0; i = en(i).next) {
+                const u32 k = en(i).kind; if (k != E_CLASS && k != E_ENUM) continue;
+                if (en(i).body) { best = i; break; } if (best < 0) best = i;
+            }
+            if (best >= 0) return classify(best, 0);
+            if (ns < 0) break; ns = en(ns).ns;
+        }
+        return n;
     }
     NI Name lookup(u64 h, const Scope& s, bool type) {
         Name n{ N_NONE, 0, -1, 0, 0 }; if (param(s.te, s.ta, h, n)) return n;
@@ -389,11 +414,13 @@ struct Sema : Index {
                 p++; if (isk(p, h_class) || isk(p, h_struct)) p++;
                 while (isk(p, h_alignas) && isp(p + 1, '(')) p = tk(p + 1).match + 1;
                 if (isp(p, '{')) { Name n = lookup(mix(0xA0A0, p), s, true); if (n.kind != N_TYPE) return err(p, "unnamed type not found"); t = n.t; p = tk(p).match; continue; }
-                Name n = name(p, s, true); if (n.kind != N_TYPE) return err(p, "type not found"); t = n.t;
+                Name n = isid(p) && !isp(p + 1, COLONS) ? lookup_elab(tk(p).h, s) : Name{ N_NONE, 0, -1, 0, 0 };
+                if (n.kind == N_TYPE) p++; else n = name(p, s, true);
+                if (n.kind != N_TYPE) return err(p, "type not found"); t = n.t;
                 if (isp(p, ':') || isp(p, '{') || isk(p, h_final)) { while (!isp(p, '{')) p++; p = tk(p).match + 1; } p--;
             }
             else if (h == h___underlying_type) { u32 q = p + 2; t = ptype(q, s); if (!t) return 0; p = tk(p + 1).match; if (!ty(t).dep) { t = underlying(t); if (!t) return err(q, "not an enum"); } else t = mk(K_DEP); }
-            else if (h == h_operator || h == h_sizeof || h == h_this || h == h_true || h == h_false || h == h_nullptr || h == h_noexcept || h == h_alignof || h == h_static_cast || h == h_new) return err(p, "type expected");
+            else if (h == h_operator || h == h_sizeof || h == h_this || h == h_true || h == h_false || h == h_nullptr || h == h___nullptr || h == h_noexcept || h == h_alignof || h == h_static_cast || h == h_new) return err(p, "type expected");
             else { u32 q = p; Name n = name(q, s, true); if (bad) return 0; if (n.kind == N_TMPL && n.e >= 0 && en(n.e).kind == E_CLASS && (isid(q) || isp(q, '(') || isp(q, '{'))) { n.kind = N_TYPE; n.t = mk(K_TMPL, (u32)n.e, 0, 0, n.cls); } // its arguments follow from the value, see class_from
                 if (n.kind != N_TYPE && n.kind != N_DEP) return err(p, "this is not a type"); t = n.t; if (!t) return err(p, "this is not a type"); p = q - 1; if (ty(t).k == K_DEP && n.kind == N_DEP) t = mk(K_DEP); }
         }

@@ -77,6 +77,7 @@ struct Print : Sema {
         if (us || v >= 0) { num_((u64)v); s(end); return; } const bool low_ = u == K_LLONG ? v == INT64_MIN : v == -2147483647LL - 1; s("(-"); num_(low_ ? 0 - (u64)(v + 1) : 0 - (u64)v); s(end); if (low_) s("-1"); c(')');
     }
     NI void string(u32 p, u32 n) { // neighbouring strings are one string
+        if (!p) { s("\"\""); return; }
         for (u32 i = 0; i < n; i++, p++) {
             const Tok& t = tk(p); if (i) c(' '); const char* x = D->src + t.off; u32 k = 0; while (x[k] != '"') { if (x[k] != 'R' && x[k] != '8' && !(x[k] == 'u' && x[k + 1] == '8')) c(x[k]); k++; } const bool raw = k && x[k - 1] == 'R';
             if (!raw) { src(t.off + k, t.len - k); continue; } u32 a = k + 1, z = t.len - 1; while (x[a] != '(') a++, z--; a++; z--; c('"'); // R"d(...)d"

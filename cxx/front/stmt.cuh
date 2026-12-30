@@ -51,7 +51,7 @@
 
     // ------------------------------------------------------------ virtual functions
     // A class shares the table of its first base with virtual functions. Every other such base has a table of its own (Sub).
-    struct Slots { i32 e[40]; u32 cls[40], pt[40]; int n; };
+    struct Slots { static constexpr int MAX = 128; i32 e[MAX]; u32 cls[MAX], pt[MAX]; int n; };
     struct Sub { u32 cls, len; u8 path[8]; }; // path: which base to take, step by step
     struct Subs { Sub s[15]; u32 n; };
     NI int main_base(const u32* b, u32 n) { for (u32 i = 0; i < n; i++) if (poly(b[i])) return (int)i; return -1; }
@@ -76,7 +76,7 @@
         }
     }
     NI void same_result(i32 e, u32 cls, i32 m, u32 c) { const u32 a = result(e, cls, 0), b = result(m, c, 0); if (bad || a == b) return; const Type x = ty(a), y = ty(b); if (x.k != y.k || (x.k != K_PTR && !isref(a)) || !base_at_start(y.a, x.a)) err(en(m).name, "a virtual function with this other result type is not supported yet"); }
-    NI void push_slot(Slots& s, i32 m, u32 c, u32 P) { if (s.n >= 40) { err(m >= 0 ? en(m).name : 1, "too many virtual functions"); return; } s.e[s.n] = m; s.cls[s.n] = c; s.pt[s.n++] = P; }
+    NI void push_slot(Slots& s, i32 m, u32 c, u32 P) { if (s.n >= Slots::MAX) { err(m >= 0 ? en(m).name : 1, "too many virtual functions"); return; } s.e[s.n] = m; s.cls[s.n] = c; s.pt[s.n++] = P; }
     NI int dtor_in(const Slots& s) const { for (int i = 0; i < s.n; i++) if (s.e[i] == -2 || (en(s.e[i]).flags & F_DTOR)) return i; return -1; }
     NI void slots(u32 c, Slots& s) { // the virtual functions of a class in order, for its main table
         s.n = 0; const i32 d = def_of(c); if (d < 0) return; if (low()) { err(1, "nested too deeply"); return; } u32 b[8]; const u32 n = bases(c, b); const int mb = main_base(b, n); if (mb >= 0) slots(b[mb], s); if (bad) return; replace(c, s, true);
@@ -140,7 +140,7 @@
     NI void leave(Chain& c, u32 mark) { for (u32 l = locals; l && l != mark && !bad; l = nd(l).b) if (nd(l).op == L_VAR && (nd(l).c & LF_DTOR) && !(nd(l).c & LF_STATIC)) { const u32 t = noref(nd(l).t); const u32 o = nd(l).c & LF_BYPTR ? node(X_DEREF, t, use(l)) : use(l); const u32 d = destroy(o, t, false); if (d) add(c, node(S_EXPR, 0, d)); } }
     NI bool is_decl(u32 p, const Scope& s) {
         if (!isid(p) && !isp(p, COLONS)) return false; const u64 h = tk(p).h; if (is_spec(p) || h == h_const || h == h_volatile || h == h_auto) return true; if (h == h_struct || h == h_class || h == h_union || h == h_enum) return true; if (is_builtin_type(p)) { u32 q = p; while (is_builtin_type(q)) q++; if (isp(q, '(') && memptr_at(q + 1)) return true; if (isp(q, '(') && (isp(q + 1, '*') || isp(q + 1, '&')) && isid(q + 2) && isp(q + 3, ')') && (isp(q + 4, '(') || isp(q + 4, '['))) return true; return !isp(q, '(') && !isp(q, '{'); }
-        if (h == h_this || h == h_operator || h == h_new || h == h_delete || h == h_sizeof || h == h_throw || h == h_true || h == h_false || h == h_nullptr || h == h_static_cast || h == h_reinterpret_cast || h == h_const_cast || h == h_noexcept) return false; if (!isp(p + 1, COLONS) && h != h_decltype && h != h_typename) { const u32 l = find_local(h); if (l && nd(l).op != L_TYPE && nd(l).op != L_USE) return false; }
+        if (h == h_this || h == h_operator || h == h_new || h == h_delete || h == h_sizeof || h == h_throw || h == h_true || h == h_false || h == h_nullptr || h == h___nullptr || h == h_fn_name || h == h_static_cast || h == h_reinterpret_cast || h == h_const_cast || h == h_noexcept) return false; if (!isp(p + 1, COLONS) && h != h_decltype && h != h_typename) { const u32 l = find_local(h); if (l && nd(l).op != L_TYPE && nd(l).op != L_USE) return false; }
         const u32 sb = bad; const char* sm = msg; bad = 0; const bool em = emit; emit = false; u32 q = p; const u32 t = specs(q, s); emit = em; const bool ok = t && !bad; bad = sb; msg = sm; if (!ok) return false; while (isp(q, '*') || isp(q, '&') || isp(q, ANDAND) || isk(q, h_const)) q++; if (isp(q, '(') && isp(q + 1, '*') && isid(q + 2) && isp(q + 3, ')')) return true; if (isp(q, '(') && memptr_at(q + 1)) return true; if (memptr_at(q)) return true; if (isp(q, '[') && isid(q + 1)) return true;
         return isid(q) && (isp(q + 1, '=') || isp(q + 1, ';') || isp(q + 1, ',') || isp(q + 1, '(') || isp(q + 1, '{') || isp(q + 1, '[') || isp(q + 1, ':') || isp(q + 1, ')'));
     }
