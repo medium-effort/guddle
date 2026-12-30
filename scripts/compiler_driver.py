@@ -26,7 +26,15 @@ The wrapper accepts the same command line as cl.exe for compiling one or more
 source files (/c, /Fo, /D, /I, /std:..., /O2, /arch:AVX2, /showIncludes, ...).
 When /showIncludes is present, the driver emits the matching "Note: including
 file:" lines for GPU-compiled TUs too, so SCons header dependency scanning
-keeps working.
+keeps working. With multiple sources, --jobs N runs preprocessing, frontend
+translation and MSVC fallback compiles in parallel CPU workers while a GPU
+worker compiles C and generated-C TUs in batched gpu2exe --outdir waves
+(one CUDA context per wave; failing TUs named by gpu2exe's error output are
+retried to MSVC fallback without recompiling the rest). --max-gpu-c-bytes N
+optionally routes C++ frontend outputs larger than N bytes straight to the
+MSVC fallback (default 0 = no cap, full GPU coverage). --max-gpu-preprocessed-bytes N
+skips frontend+GPU entirely for C++ TUs whose preprocessed .i exceeds N bytes
+(also default 0 = no cap).
 
 Per-TU outcomes are appended to a shared JSONL state file (default
 <TEMP>/gpu2exe_driver/state.jsonl, see --state-file / GPU2EXE_DRIVER_STATE).
@@ -59,8 +67,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections import Counter
+import traceback
+from collections import Counter, deque
 
 import toolchain_paths
 
@@ -81,6 +91,10 @@ VALUE_OPTIONS = {
     "--gpu-timeout",
     "--cl-timeout",
     "--work-dir",
+    "--jobs",
+    "--gpu-batch-size",
+    "--max-gpu-c-bytes",
+    "--max-gpu-preprocessed-bytes",
 }
 BOOL_OPTIONS = {
     "--fallback-msvc",
@@ -197,6 +211,10 @@ def parse_driver_args(argv):
         "reset_summary": False,
         "help": False,
         "guard": True,
+        "jobs": 1,
+        "gpu_batch_size": 64,
+        "max_gpu_c_bytes": 0,
+        "max_gpu_preprocessed_bytes": 0,
     }
     cl_args = []
     args = expand_response_files(list(argv))
@@ -223,6 +241,26 @@ def parse_driver_args(argv):
                 opts["state_file"] = value
             elif arg == "--work-dir":
                 opts["work_dir"] = value
+            elif arg == "--jobs":
+                try:
+                    opts["jobs"] = max(1, int(value))
+                except ValueError:
+                    raise DriverError("option %s needs an integer, got %r" % (arg, value))
+            elif arg == "--gpu-batch-size":
+                try:
+                    opts["gpu_batch_size"] = max(1, int(value))
+                except ValueError:
+                    raise DriverError("option %s needs an integer, got %r" % (arg, value))
+            elif arg == "--max-gpu-c-bytes":
+                try:
+                    opts["max_gpu_c_bytes"] = max(0, int(value))
+                except ValueError:
+                    raise DriverError("option %s needs an integer, got %r" % (arg, value))
+            elif arg == "--max-gpu-preprocessed-bytes":
+                try:
+                    opts["max_gpu_preprocessed_bytes"] = max(0, int(value))
+                except ValueError:
+                    raise DriverError("option %s needs an integer, got %r" % (arg, value))
             elif arg.startswith("--") and arg.endswith("timeout"):
                 try:
                     seconds = float(value)
@@ -984,6 +1022,14 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                 else:
                     pre_summary = result["log"]
 
+        if not gpu_fail_reason and kind == "cpp" and opts.get("max_gpu_preprocessed_bytes"):
+            try:
+                pre_bytes = os.path.getsize(pre_path)
+            except OSError:
+                pre_bytes = 0
+            if pre_bytes > opts["max_gpu_preprocessed_bytes"]:
+                gpu_fail_reason = "preprocessed_too_large"
+
         if not gpu_fail_reason and kind == "c":
             if gpu_path is None:
                 gpu_fail_reason = "gpu2exe_missing"
@@ -1046,6 +1092,8 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                 if result["timed_out"] or result["rc"] != 0 or not c_ok:
                     gpu_fail_reason = classify_front_failure(result, c_path)
                     gpu_fail_log = result["log"]
+                elif opts.get("max_gpu_c_bytes") and os.path.getsize(c_path) > opts["max_gpu_c_bytes"]:
+                    gpu_fail_reason = "front_c_too_large"
                 elif gpu_path is None:
                     gpu_fail_reason = "gpu2exe_missing"
                     gpu_fail_log = "%s not found" % toolchain_paths.exe_name()
@@ -1209,6 +1257,663 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def available_memory_mb():
+    """Available physical and commit memory (the smaller), in MiB."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(min(status.ullAvailPhys, status.ullAvailPageFile) // (1024 * 1024))
+        except Exception:
+            pass
+    try:
+        import psutil  # type: ignore
+
+        return int(psutil.virtual_memory().available // (1024 * 1024))
+    except Exception:
+        return None
+
+
+def _driver_gpu_stem(path):
+    p = str(path).replace("\\", "/")
+    start = p.rfind("/") + 1
+    dot = p.rfind(".")
+    if dot > start:
+        return p[start:dot]
+    return p[start:]
+
+
+def compile_many_parallel(sources, cl_info, opts, tools, env):
+    """Compile several sources from one cl invocation with parallel CPU work and GPU batch waves."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    jobs = max(1, int(opts.get("jobs", 1)))
+    batch_limit = max(1, int(opts.get("gpu_batch_size", 64)))
+    state_file = resolve_state_file(opts)
+    tmp_root = opts.get("work_dir") or tempfile.gettempdir()
+    os.makedirs(tmp_root, exist_ok=True)
+    batch_root = tempfile.mkdtemp(prefix="gpu2exe_driver_batch_", dir=tmp_root)
+    normalized_flags = normalize_cl_flags(cl_info["flags"], opts["normalize_abi"])
+    base_flags = list(cl_info["flags"])
+    show_includes = cl_info["show_includes"]
+    cl_path = tools["cl"]
+    gpu_path = tools["gpu2exe"]
+    front_path = tools["front"]
+
+    cond = threading.Condition()
+    state = {"cpu": 0, "gpu": 0, "stop": False}
+    gpu_queue = deque()
+    print_lock = threading.Lock()
+    overall_rc = [0]
+    seq = [0]
+    batch_dirs = []
+    mem_cond = threading.Condition()
+    mem_reserved = [0]
+    avail_start = available_memory_mb()
+    mem_budget = None if avail_start is None else max(512, int(avail_start * 0.85))
+
+    @contextlib.contextmanager
+    def memory_slot(mb, max_wait=60.0):
+        if mem_budget is None:
+            yield
+            return
+        mb = max(128, min(int(mb), max(256, mem_budget)))
+        got = False
+        deadline = time.perf_counter() + max_wait
+        with mem_cond:
+            while mem_reserved[0] + mb > mem_budget:
+                if time.perf_counter() >= deadline:
+                    break
+                mem_cond.wait(0.1)
+            else:
+                mem_reserved[0] += mb
+                got = True
+        try:
+            yield
+        finally:
+            if got:
+                with mem_cond:
+                    mem_reserved[0] -= mb
+                    mem_cond.notify_all()
+
+    def lock_print(message, stream=None):
+        with print_lock:
+            print(message, file=stream or sys.stderr, flush=True)
+
+    def set_failure(rc):
+        if rc and not overall_rc[0]:
+            overall_rc[0] = rc
+
+    def submit_cpu(fn, *fn_args):
+        with cond:
+            state["cpu"] += 1
+
+        def wrapped():
+            try:
+                fn(*fn_args)
+            except Exception:
+                traceback.print_exc()
+            finally:
+                with cond:
+                    state["cpu"] -= 1
+                    cond.notify_all()
+
+        try:
+            pool.submit(wrapped)
+        except Exception:
+            with cond:
+                state["cpu"] -= 1
+                cond.notify_all()
+            raise
+
+    def submit_gpu(item):
+        with cond:
+            state["gpu"] += 1
+            gpu_queue.append(item)
+            cond.notify_all()
+
+    def finish_gpu_only(item=None):
+        if item is not None:
+            item["_gpu_done"] = True
+        with cond:
+            state["gpu"] -= 1
+            cond.notify_all()
+
+    def cleanup_item(item):
+        tmp = item.get("tmp_dir")
+        if not tmp:
+            return
+        if opts.get("keep_temp"):
+            lock_print("gpu2exe-driver: kept temp dir %s" % tmp)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def prepare_obj(obj_abs):
+        try:
+            os.makedirs(os.path.dirname(obj_abs) or ".", exist_ok=True)
+        except OSError:
+            pass
+        try:
+            os.unlink(obj_abs)
+        except OSError:
+            pass
+
+    def make_base_record(idx, source, obj, kind):
+        obj_abs = os.path.abspath(obj)
+        tu_display = display_tu(source)
+        return {
+            "key": os.path.normcase(obj_abs),
+            "tu": tu_display,
+            "kind": kind,
+            "obj": display_tu(obj),
+            "ts": round(time.time(), 3),
+        }
+
+    def run_fallback_and_finalize(item, reason, log, gpu2exe_seconds):
+        record = item["record"]
+        source = item["source"]
+        obj_abs = item["obj_abs"]
+        started = item["started"]
+        pre_s = item.get("preprocess_seconds", 0.0)
+        front_s = item.get("front_seconds", 0.0)
+        gpu_s = gpu2exe_seconds
+        gpu_total = round(pre_s + front_s + gpu_s, 3)
+        reason = reason or "gpu2exe_failed"
+        if not opts["fallback"]:
+            if log:
+                with print_lock:
+                    sys.stderr.write(log)
+                    if not log.endswith("\n"):
+                        sys.stderr.write("\n")
+                    sys.stderr.flush()
+            elapsed = round(time.perf_counter() - started, 3)
+            record.update({
+                "route": "failed",
+                "status": "COMPILE_FAIL",
+                "reason": reason,
+                "seconds": {
+                    "total": elapsed, "gpu": gpu_total,
+                    "preprocess": round(pre_s, 3), "front": round(front_s, 3),
+                    "gpu2exe": round(gpu_s, 3), "cl": 0.0,
+                },
+            })
+            append_record(state_file, record)
+            lock_print("gpu2exe-driver: %s: GPU compile failed (%s); fallback disabled"
+                       % (item["tu_display"], reason))
+            set_failure(1)
+            cleanup_item(item)
+            return
+        if cl_path is None:
+            elapsed = round(time.perf_counter() - started, 3)
+            record.update({
+                "route": "failed", "status": "COMPILE_FAIL", "reason": reason,
+                "seconds": {"total": elapsed, "gpu": gpu_total, "cl": 0.0},
+            })
+            append_record(state_file, record)
+            lock_print("gpu2exe-driver: %s: GPU path failed (%s) and cl.exe was not found for fallback"
+                       % (item["tu_display"], reason))
+            set_failure(1)
+            cleanup_item(item)
+            return
+        prepare_obj(obj_abs)
+        cmd = tool_command(cl_path) + ["/nologo", "/c"] + normalized_flags
+        if show_includes:
+            cmd.append("/showIncludes")
+        cmd += ["/Fo" + obj_abs, source]
+        with memory_slot(500):
+            result = run_tool(cmd, opts["cl_timeout"], env=env)
+        with print_lock:
+            forward_cl_output(result)
+        ok, _, _ = coff_check(obj_abs)
+        elapsed = round(time.perf_counter() - started, 3)
+        cl_seconds = round(result["seconds"], 3)
+        if result["rc"] == 0 and ok:
+            record.update({
+                "route": "msvc_fallback", "status": "MSVC_FALLBACK", "reason": reason,
+                "seconds": {
+                    "total": elapsed, "gpu": gpu_total,
+                    "preprocess": round(pre_s, 3), "front": round(front_s, 3),
+                    "gpu2exe": round(gpu_s, 3), "cl": cl_seconds,
+                },
+            })
+            append_record(state_file, record)
+            cleanup_item(item)
+            return
+        cl_reason = "cl_timeout" if result["timed_out"] else "cl_failed"
+        if result["rc"] == 0 and not ok:
+            cl_reason = "cl_bad_object"
+        record.update({
+            "route": "failed", "status": "COMPILE_FAIL", "reason": reason,
+            "seconds": {
+                "total": elapsed, "gpu": gpu_total,
+                "preprocess": round(pre_s, 3), "front": round(front_s, 3),
+                "gpu2exe": round(gpu_s, 3), "cl": cl_seconds,
+            },
+            "cl_reason": cl_reason,
+        })
+        append_record(state_file, record)
+        lock_print("gpu2exe-driver: %s: compile failed after GPU fallback (%s; cl %s)"
+                   % (item["tu_display"], reason, cl_reason))
+        set_failure(result["rc"] if result["rc"] else 1)
+        cleanup_item(item)
+
+    def finalize_gpu_success(item, out_path, gpu2exe_seconds):
+        record = item["record"]
+        obj_abs = item["obj_abs"]
+        try:
+            os.replace(out_path, obj_abs)
+        except OSError:
+            shutil.copyfile(out_path, obj_abs)
+        if show_includes and item.get("pre_summary"):
+            with print_lock:
+                emit_show_includes(item["pre_summary"])
+        if item["kind"] == "c":
+            route = "gpu_c"
+        elif opts["direct_ir"]:
+            route = "gpu_direct_ir"
+        else:
+            route = "gpu_cpp"
+        elapsed = round(time.perf_counter() - item["started"], 3)
+        pre_s = item.get("preprocess_seconds", 0.0)
+        front_s = item.get("front_seconds", 0.0)
+        gpu_s = gpu2exe_seconds
+        gpu_total = round(pre_s + front_s + gpu_s, 3)
+        record.update({
+            "route": route, "status": "GPU_PASS", "reason": "pass",
+            "seconds": {
+                "total": elapsed, "gpu": gpu_total,
+                "preprocess": round(pre_s, 3), "front": round(front_s, 3),
+                "gpu2exe": round(gpu_s, 3), "cl": 0.0,
+            },
+        })
+        append_record(state_file, record)
+        cleanup_item(item)
+
+    def compile_o2_task(item):
+        record = item["record"]
+        obj_abs = item["obj_abs"]
+        source = item["source"]
+        started = item["started"]
+        if cl_path is None:
+            message = "gpu2exe-driver: cl.exe not found for CPU_O2_TUS %s" % item["tu_display"]
+            lock_print(message)
+            record.update({
+                "route": "failed", "status": "COMPILE_FAIL", "reason": "cl_missing",
+                "seconds": {"total": round(time.perf_counter() - started, 3)},
+            })
+            append_record(state_file, record)
+            set_failure(1)
+            return
+        flags = force_o2(normalized_flags)
+        cmd = tool_command(cl_path) + ["/nologo", "/c"] + flags
+        if show_includes:
+            cmd.append("/showIncludes")
+        cmd += ["/Fo" + obj_abs, source]
+        with memory_slot(500):
+            result = run_tool(cmd, opts["cl_timeout"], env=env)
+        with print_lock:
+            forward_cl_output(result)
+        ok, _, _ = coff_check(obj_abs)
+        elapsed = round(time.perf_counter() - started, 3)
+        if result["rc"] == 0 and ok:
+            record.update({
+                "route": "cpu_o2", "status": "CPU_O2", "reason": "cpu_o2_list",
+                "seconds": {"total": elapsed, "cl": round(result["seconds"], 3)},
+            })
+            append_record(state_file, record)
+            return
+        reason = "cl_timeout" if result["timed_out"] else "cl_failed"
+        if result["rc"] == 0 and not ok:
+            reason = "cl_bad_object"
+        record.update({
+            "route": "failed", "status": "COMPILE_FAIL", "reason": reason,
+            "seconds": {"total": elapsed, "cl": round(result["seconds"], 3)},
+        })
+        append_record(state_file, record)
+        lock_print("gpu2exe-driver: %s: CPU_O2 compile failed (%s)"
+                   % (item["tu_display"], reason))
+        set_failure(result["rc"] if result["rc"] else 1)
+
+    def preprocess_front_task(item):
+        kind = item["kind"]
+        source = item["source"]
+        record = item["record"]
+        started = item["started"]
+        tmp_dir = tempfile.mkdtemp(prefix="gpu2exe_driver_", dir=tmp_root)
+        stem = "tu_%04d" % item["idx"]
+        pre_path = os.path.join(tmp_dir, stem + ".i")
+        c_path = os.path.join(tmp_dir, stem + ".c")
+        bundle_path = os.path.join(tmp_dir, stem + ".gxir")
+        gpu_obj = os.path.join(tmp_dir, stem + ".gpu.obj")
+        item.update({
+            "tmp_dir": tmp_dir, "pre": pre_path, "c": c_path,
+            "bundle": bundle_path, "gpu_obj": gpu_obj,
+            "preprocess_seconds": 0.0, "front_seconds": 0.0,
+            "pre_summary": "", "started": started,
+        })
+        gpu_fail_reason = ""
+        gpu_fail_log = ""
+        need_preprocess = kind == "cpp" or (kind == "c" and show_includes)
+        if need_preprocess:
+            if cl_path is None:
+                gpu_fail_reason = "preprocess_cl_missing"
+                gpu_fail_log = "cl.exe not found for preprocessing"
+            else:
+                cmd = (tool_command(cl_path) + ["/nologo", "/P", "/Fi" + pre_path]
+                       + normalized_flags)
+                if show_includes:
+                    cmd.append("/showIncludes")
+                cmd.append(source)
+                with memory_slot(300):
+                    result = run_tool(cmd, opts["preprocess_timeout"], env=env)
+                item["preprocess_seconds"] = result["seconds"]
+                pre_exists = os.path.isfile(pre_path) and os.path.getsize(pre_path) > 0
+                if result["timed_out"]:
+                    gpu_fail_reason = "preprocess_timeout"
+                    gpu_fail_log = result["log"]
+                elif result["rc"] != 0 or not pre_exists:
+                    gpu_fail_reason = "preprocess_fail"
+                    gpu_fail_log = result["log"]
+                else:
+                    item["pre_summary"] = result["log"]
+        if not gpu_fail_reason and kind == "cpp" and opts.get("max_gpu_preprocessed_bytes"):
+            try:
+                pre_bytes = os.path.getsize(pre_path)
+            except OSError:
+                pre_bytes = 0
+            if pre_bytes > opts["max_gpu_preprocessed_bytes"]:
+                gpu_fail_reason = "preprocessed_too_large"
+        if not gpu_fail_reason and kind == "c":
+            item["mode"] = "c"
+            item["gpu_src"] = source
+            item["extra_flags"] = tuple(translate_gpu_c_flags(base_flags))
+            if gpu_path is None:
+                run_fallback_and_finalize(
+                    item, "gpu2exe_missing", "%s not found" % toolchain_paths.exe_name(),
+                    round(item.get("preprocess_seconds", 0.0), 3))
+                return
+            submit_gpu(item)
+            return
+        if not gpu_fail_reason and kind == "cpp":
+            if front_path is None:
+                gpu_fail_reason = "front_missing"
+                gpu_fail_log = "front.cpu.exe not found"
+            elif opts["direct_ir"]:
+                cmd = tool_command(front_path) + [
+                    "--cpu", "--ir-bundle", bundle_path, pre_path,
+                ]
+                try:
+                    pre_mb = max(0.1, os.path.getsize(pre_path) / (1024 * 1024))
+                except OSError:
+                    pre_mb = 4.0
+                with memory_slot(max(300, int(pre_mb * 110))):
+                    result = run_tool(cmd, opts["front_timeout"], env=env)
+                item["front_seconds"] = result["seconds"]
+                bundle_ok = os.path.isfile(bundle_path) and os.path.getsize(bundle_path) > 0
+                if result["timed_out"] or result["rc"] != 0 or not bundle_ok:
+                    gpu_fail_reason = classify_front_failure(result, bundle_path, direct_ir=True)
+                    gpu_fail_log = result["log"]
+                elif gpu_path is None:
+                    gpu_fail_reason = "gpu2exe_missing"
+                    gpu_fail_log = "%s not found" % toolchain_paths.exe_name()
+                else:
+                    item["mode"] = "from_ir"
+                    item["gpu_src"] = source
+                    item["extra_flags"] = tuple()
+                    item["batchable"] = False
+                    submit_gpu(item)
+                    return
+            else:
+                cmd = tool_command(front_path) + [
+                    "--cpu", "--all", "--export-all", pre_path, c_path,
+                ]
+                try:
+                    pre_mb = max(0.1, os.path.getsize(pre_path) / (1024 * 1024))
+                except OSError:
+                    pre_mb = 4.0
+                with memory_slot(max(300, int(pre_mb * 110))):
+                    result = run_tool(cmd, opts["front_timeout"], env=env)
+                item["front_seconds"] = result["seconds"]
+                c_ok = os.path.isfile(c_path) and os.path.getsize(c_path) > 0
+                if result["timed_out"] or result["rc"] != 0 or not c_ok:
+                    gpu_fail_reason = classify_front_failure(result, c_path)
+                    gpu_fail_log = result["log"]
+                elif opts.get("max_gpu_c_bytes") and os.path.getsize(c_path) > opts["max_gpu_c_bytes"]:
+                    gpu_fail_reason = "front_c_too_large"
+                elif gpu_path is None:
+                    gpu_fail_reason = "gpu2exe_missing"
+                    gpu_fail_log = "%s not found" % toolchain_paths.exe_name()
+                else:
+                    item["mode"] = "cpp"
+                    item["gpu_src"] = c_path
+                    item["extra_flags"] = tuple()
+                    try:
+                        c_size = os.path.getsize(c_path)
+                    except OSError:
+                        c_size = 0
+                    item["batchable"] = c_size <= 65536
+                    submit_gpu(item)
+                    return
+        run_fallback_and_finalize(item, gpu_fail_reason, gpu_fail_log, 0.0)
+
+    def match_failed_items(items, log):
+        matched = set()
+        lines = [ln.replace("\\", "/").lower() for ln in log.splitlines()]
+        prefix = "gpu2exe: error: "
+        for ln in lines:
+            pos = ln.find(prefix)
+            if pos < 0:
+                continue
+            rest = ln[pos + len(prefix):]
+            for i, it in enumerate(items):
+                candidates = {
+                    str(it["gpu_src"]).replace("\\", "/").lower(),
+                    os.path.abspath(it["gpu_src"]).replace("\\", "/").lower(),
+                }
+                if any(rest.startswith(cand + ":") for cand in candidates if cand):
+                    matched.add(i)
+                    break
+        return matched
+
+    def run_batch_call(items):
+        d = os.path.join(batch_root, "b%04d" % seq[0])
+        seq[0] += 1
+        os.makedirs(d, exist_ok=True)
+        batch_dirs.append(d)
+        counts = Counter(_driver_gpu_stem(it["gpu_src"]) for it in items)
+        outpaths = []
+        for i, it in enumerate(items):
+            stem = _driver_gpu_stem(it["gpu_src"])
+            fname = ("%04d_" % i + stem + ".o") if counts[stem] > 1 else stem + ".o"
+            outpaths.append(os.path.join(d, fname))
+        cmd = (tool_command(gpu_path) + ["-c", "--outdir", d]
+               + [str(it["gpu_src"]) for it in items]
+               + list(items[0]["extra_flags"]))
+        result = run_gpu_tool(gpu_path, cmd, opts["gpu_timeout"], opts, env)
+        return d, outpaths, result
+
+    def fail_gpu_item_submit(item, reason, log, gpu2exe_seconds):
+        submit_cpu(run_fallback_and_finalize, item, reason, log, gpu2exe_seconds)
+        finish_gpu_only(item)
+
+    def success_gpu_item(item, out_path, gpu2exe_seconds):
+        finalize_gpu_success(item, out_path, gpu2exe_seconds)
+        finish_gpu_only(item)
+
+    def process_batch_group(items):
+        if len(items) > 1:
+            batchable = [it for it in items if it.get("batchable", True)]
+            single = [it for it in items if not it.get("batchable", True)]
+            if single:
+                for it in single:
+                    process_batch_group([it])
+                if batchable:
+                    process_batch_group(batchable)
+                return
+        remaining = list(items)
+        while remaining:
+            if len(remaining) > batch_limit:
+                for start in range(0, len(remaining), batch_limit):
+                    process_batch_group(remaining[start:start + batch_limit])
+                return
+            d, outpaths, result = run_batch_call(remaining)
+            gpu_s = round(result["seconds"], 3)
+            if result["rc"] == 0 and not result["timed_out"]:
+                for it, out in zip(remaining, outpaths):
+                    if not it.get("_gpu_done"):
+                        ok, reason_empty, _ = coff_check(out)
+                        if ok:
+                            success_gpu_item(it, out, gpu_s)
+                        else:
+                            fail_gpu_item_submit(it, reason_empty or "gpu2exe_failed",
+                                                 result["log"], gpu_s)
+                shutil.rmtree(d, ignore_errors=True)
+                return
+            if result["timed_out"]:
+                for it in remaining:
+                    fail_gpu_item_submit(it, "gpu2exe_timeout", result["log"], gpu_s)
+                shutil.rmtree(d, ignore_errors=True)
+                return
+            matched = match_failed_items(remaining, result["log"])
+            batch_reason, batch_log = classify_gpu_failure(result, "")
+            batch_reason = batch_reason or "gpu2exe_failed"
+            batch_log = batch_log or result["log"]
+            if matched:
+                for i in sorted(matched):
+                    fail_gpu_item_submit(remaining[i], batch_reason, batch_log, gpu_s)
+                remaining = [it for i, it in enumerate(remaining) if i not in matched]
+                shutil.rmtree(d, ignore_errors=True)
+                continue
+            if len(remaining) == 1:
+                fail_gpu_item_submit(remaining[0], batch_reason, batch_log, gpu_s)
+                shutil.rmtree(d, ignore_errors=True)
+                return
+            shutil.rmtree(d, ignore_errors=True)
+            mid = len(remaining) // 2
+            process_batch_group(remaining[:mid])
+            process_batch_group(remaining[mid:])
+            return
+
+    def process_from_ir_item(item):
+        cmd = tool_command(gpu_path) + [
+            "-c", "--from-ir", item["bundle"], "-o", item["gpu_obj"],
+        ]
+        result = run_gpu_tool(gpu_path, cmd, opts["gpu_timeout"], opts, env)
+        gpu_s = round(result["seconds"], 3)
+        reason, log = classify_gpu_failure(result, item["gpu_obj"])
+        if reason:
+            fail_gpu_item_submit(item, reason, log, gpu_s)
+        else:
+            success_gpu_item(item, item["gpu_obj"], gpu_s)
+
+    def gpu_worker_loop():
+        while True:
+            with cond:
+                while not gpu_queue and not state["stop"]:
+                    cond.wait()
+                if not gpu_queue and state["stop"]:
+                    return
+                items = list(gpu_queue)
+                gpu_queue.clear()
+            groups = []
+            batch_groups = {}
+            for it in items:
+                if it.get("mode") == "from_ir":
+                    groups.append(it)
+                else:
+                    key = tuple(it.get("extra_flags", ()))
+                    batch_groups.setdefault(key, []).append(it)
+            for it in groups:
+                try:
+                    process_from_ir_item(it)
+                except Exception:
+                    traceback.print_exc()
+                    if not it.get("_gpu_done"):
+                        fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0)
+            for group in batch_groups.values():
+                try:
+                    process_batch_group(group)
+                except Exception:
+                    traceback.print_exc()
+                    for it in group:
+                        if not it.get("_gpu_done"):
+                            fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0)
+
+    items = []
+    for idx, source in enumerate(sources):
+        kind = source_kind(source, cl_info)
+        obj = output_path_for(source, cl_info["out_spec"], len(sources))
+        obj_abs = os.path.abspath(obj)
+        prepare_obj(obj_abs)
+        item = {
+            "idx": idx,
+            "source": source,
+            "obj_abs": obj_abs,
+            "obj": obj,
+            "kind": kind,
+            "tu_display": display_tu(source),
+            "record": make_base_record(idx, source, obj, kind),
+            "started": time.perf_counter(),
+            "tmp_dir": None,
+            "preprocess_seconds": 0.0,
+            "front_seconds": 0.0,
+            "pre_summary": "",
+        }
+        items.append(item)
+
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    gpu_thread = threading.Thread(target=gpu_worker_loop, daemon=True)
+    gpu_thread.start()
+    try:
+        for item in items:
+            source = item["source"]
+            if is_cpu_o2(source, opts["cpu_o2"]):
+                submit_cpu(compile_o2_task, item)
+                continue
+            if item["kind"] == "c" and not show_includes:
+                item["mode"] = "c"
+                item["gpu_src"] = source
+                item["extra_flags"] = tuple(translate_gpu_c_flags(base_flags))
+                if gpu_path is None:
+                    submit_cpu(run_fallback_and_finalize, item, "gpu2exe_missing",
+                               "%s not found" % toolchain_paths.exe_name(), 0.0)
+                else:
+                    submit_gpu(item)
+                continue
+            submit_cpu(preprocess_front_task, item)
+        with cond:
+            while state["cpu"] > 0 or state["gpu"] > 0:
+                cond.wait(0.05)
+            state["stop"] = True
+            cond.notify_all()
+    finally:
+        with cond:
+            state["stop"] = True
+            cond.notify_all()
+        gpu_thread.join()
+        pool.shutdown(wait=True)
+        for d in batch_dirs:
+            shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(batch_root, ignore_errors=True)
+    return overall_rc[0]
+
+
 def _join_names(names, limit=12):
     if len(names) <= limit:
         return ", ".join(names)
@@ -1346,6 +2051,9 @@ def main(argv=None):
     if not cl_info["sources"]:
         print("gpu2exe-driver: no source files in compiler arguments", file=sys.stderr)
         return 2
+
+    if len(cl_info["sources"]) > 1 and opts.get("jobs", 1) > 1:
+        return compile_many_parallel(cl_info["sources"], cl_info, opts, tools, env)
 
     overall = 0
     for source in cl_info["sources"]:

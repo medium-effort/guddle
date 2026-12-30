@@ -61,15 +61,38 @@ def main():
     mode = (cfg.get(name) or {}).get("mode", "ok")
 
     if name == "gpu2exe":
+        gcfg = cfg.get(name) or {}
         if mode == "fail_simd":
             sys.stderr.write("error: does not support SSE/AVX intrinsics\n")
             return 1
         if mode == "fail_generic":
             sys.stderr.write("error: internal gpu2exe failure\n")
             return 1
+        fail_names = [str(x).lower() for x in gcfg.get("fail_names", [])]
+        if fail_names:
+            bad = None
+            for arg in argv:
+                if pathlib.Path(arg).name.lower() in fail_names:
+                    bad = arg
+                    break
+            if bad is not None:
+                sys.stderr.write("gpu2exe: error: %s: fake named failure\n" % bad.replace("\\", "/"))
+                return 1
         out = None
         if "-o" in argv:
             out = argv[argv.index("-o") + 1]
+        outdir = None
+        if "--outdir" in argv:
+            outdir = argv[argv.index("--outdir") + 1]
+        if out is None and outdir is not None:
+            inputs = [a for a in argv if a.lower().endswith((".c", ".cpp", ".cc", ".cxx"))]
+            if not inputs:
+                sys.stderr.write("gpu2exe fake: missing batch inputs\n")
+                return 2
+            for inp in inputs:
+                stem = pathlib.Path(inp.replace("\\", "/")).stem
+                write_coff(os.path.join(outdir, stem + ".o"))
+            return 0
         if out is None:
             sys.stderr.write("gpu2exe fake: missing -o\n")
             return 2
@@ -569,6 +592,104 @@ def main():
         check("Non-compile invocation passes through to cl",
               r.returncode == 0 and len(h.calls("cl")) == 1
               and "fake cl passthrough" in r.stdout, (r.stdout, r.stderr))
+
+        # 16. Multi-source --jobs batches GPU C compiles and excludes/retries failing TUs.
+        work = make_work(base, "batch_c")
+        for name in ("good_a.c", "bad_b.c", "good_c.c"):
+            (work / name).write_text("int %s(void) { return 17; }\n" % name[:-2], encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "batch_c.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/",
+                       "good_a.c", "bad_b.c", "good_c.c"],
+                      {"gpu2exe": {"fail_names": ["bad_b.c"]}},
+                      driver_opts=["--jobs", "2"])
+        gpu = h.calls("gpu2exe")
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        routes = {rec["tu"]: rec["route"] for rec in recs}
+        batch_args = [c["argv"] for c in gpu]
+        check("Multi-source C batch succeeds with fallback",
+              r.returncode == 0 and all((outdir / (n + ".obj")).is_file()
+                                        for n in ("good_a", "bad_b", "good_c")),
+              (r.returncode, r.stdout, r.stderr))
+        check("Multi-source C batch uses --outdir and retries without failing TU",
+              len(gpu) == 2 and all("--outdir" in a and "-o" not in a for a in batch_args)
+              and sum(1 for a in batch_args[0] if a.endswith(".c")) == 3
+              and sum(1 for a in batch_args[1] if a.endswith(".c")) == 2,
+              batch_args)
+        check("Multi-source C failing TU falls back to cl /c",
+              len(cl) == 1 and len(recs) == 3
+              and routes.get("good_a.c") == "gpu_c"
+              and routes.get("good_c.c") == "gpu_c"
+              and routes.get("bad_b.c") == "msvc_fallback", (cl, routes))
+
+        # 17. Multi-source C++ preprocesses in parallel and batches generated C on GPU.
+        work = make_work(base, "batch_cpp")
+        for name in ("foo.cpp", "bar.cpp"):
+            (work / name).write_text("int %s() { return 18; }\n" % name[:-4], encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "batch_cpp.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       "foo.cpp", "bar.cpp"],
+                      {}, driver_opts=["--jobs", "2"])
+        cl = h.calls("cl")
+        front = h.calls("front")
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        check("Multi-source C++ batch succeeds on GPU",
+              r.returncode == 0 and len(recs) == 2
+              and all(rec["route"] == "gpu_cpp" for rec in recs)
+              and all((outdir / (n + ".obj")).is_file() for n in ("foo", "bar")),
+              (r.returncode, r.stderr, recs))
+        check("Multi-source C++ preprocessing runs per TU and GPU calls use batch --outdir",
+              len(cl) == 2 and all("/P" in c["argv"] for c in cl)
+              and len(front) == 2 and len(gpu) >= 1
+              and all("--outdir" in g["argv"] and "-o" not in g["argv"] for g in gpu)
+              and sum(1 for g in gpu for a in g["argv"] if a.endswith(".c")) == 2,
+              (cl, front, gpu))
+
+        # 18. Multi-source front failures fall back to cl /c in parallel workers.
+        work = make_work(base, "batch_cpp_fb")
+        for name in ("one.cpp", "two.cpp"):
+            (work / name).write_text("int %s() { return 19; }\n" % name[:-4], encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "batch_cpp_fb.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       "one.cpp", "two.cpp"],
+                      {"front": {"mode": "fail_parse"}},
+                      driver_opts=["--jobs", "2"])
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        check("Multi-source C++ fallbacks succeed in parallel",
+              r.returncode == 0 and len(recs) == 2
+              and all(rec["route"] == "msvc_fallback" and rec["reason"] == "front_parse_error"
+                      for rec in recs)
+              and len(h.calls("gpu2exe")) == 0 and len(h.calls("front")) == 2
+              and len(cl) == 4
+              and all((outdir / (n + ".obj")).is_file() for n in ("one", "two")),
+              (r.returncode, r.stderr, recs, cl))
+
+        # 19. Optional generated-C size cap routes large frontend outputs to MSVC fallback.
+        work = make_work(base, "c_size_cap")
+        (work / "biggen.cpp").write_text("int biggen() { return 20; }\n", encoding="utf-8")
+        obj = work / "biggen.obj"
+        state = base / "c_size_cap.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(obj), "/std:c++20", "biggen.cpp"],
+                      {}, driver_opts=["--max-gpu-c-bytes", "5"])
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        check("Generated-C size cap skips GPU and falls back to MSVC",
+              r.returncode == 0 and obj.is_file() and len(h.calls("gpu2exe")) == 0
+              and len(cl) == 2 and all("/P" in c["argv"] or "/c" in c["argv"] for c in cl)
+              and len(recs) == 1 and recs[0]["route"] == "msvc_fallback"
+              and recs[0]["reason"] == "front_c_too_large", (r.returncode, r.stderr, recs, cl))
 
     failed = 0
     for name, ok, detail in results:

@@ -3654,6 +3654,9 @@ static std::string text_at(const TokenStreamSoA& ts, uint32_t tok, bool whole_li
     return s.empty() ? "end of file" : s;
 }
 
+// Built in main.cu from the host's file:line lookup; used here to name the failed TU too.
+std::string marked_line_message(const std::string& line);
+
 // First token that is an error by itself.
 __global__ void k_find_bad_token(const uint8_t* d_kind, const uint32_t* d_match, uint32_t n, uint32_t* d_first) {
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
@@ -3676,8 +3679,10 @@ void check_tokens(const TokenStreamSoA& ts, const TuDesc* d_tus, uint32_t num_tu
     uint8_t kind = 0;
     CUDA_CHECK(cudaMemcpy(&kind, ts.d_kind + bad, 1, cudaMemcpyDeviceToHost));
     const std::string line = text_at(ts, bad, true);
-    if (line[0] == LINE_MARK) compile_fatal_marked_line(line);
-    const std::string msg = (kind == TK_BAD ? "this character does not belong in C code: " : "this brace has no partner: ") + line;
+    const bool marked = !line.empty() && line[0] == LINE_MARK;
+    if (marked && shared_headers) compile_fatal_marked_line(line);
+    const std::string msg = marked ? marked_line_message(line)
+        : (kind == TK_BAD ? "this character does not belong in C code: " : "this brace has no partner: ") + line;
     if (shared_headers) compile_fatal(msg);
     std::vector<TuDesc> tus(num_tus);
     CUDA_CHECK(cudaMemcpy(tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));

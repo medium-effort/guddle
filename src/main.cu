@@ -445,11 +445,15 @@ void compile_fatal(const std::string& msg) {
     _exit(1);
 }
 
-void compile_fatal_marked_line(const std::string& line) {
+std::string marked_line_message(const std::string& line) {
     const std::string where = g_find_marked_line ? g_find_marked_line(line) : std::string();
     const size_t word = line.find_first_not_of(" \t", 1);
     const bool inc = word != std::string::npos && line.compare(word, 7, "include") == 0;
-    compile_fatal(where + (inc ? "file not found: #" : "#") + line.substr(1));
+    return where + (inc ? "file not found: #" : "#") + line.substr(1);
+}
+
+void compile_fatal_marked_line(const std::string& line) {
+    compile_fatal(marked_line_message(line));
 }
 
 void compile_fatal_tu(uint32_t tu_in_wave, const std::string& msg) {
