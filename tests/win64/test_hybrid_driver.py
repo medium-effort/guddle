@@ -284,6 +284,7 @@ def main():
         check("C /showIncludes GPU path", r.returncode == 0 and obj.is_file() and len(gpu) == 1, r.stderr)
         check("C /showIncludes preprocess emitted once and notes forwarded",
               len(cl) == 1 and "/P" in cl_argv and "/showIncludes" in cl_argv and "/c" not in cl_argv
+              and "/MD" in cl_argv and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv
               and "Note: including file: fake_preprocessed.hpp" in r.stdout, (cl_argv, r.stdout))
         check("C /showIncludes record is GPU", len(recs) == 1 and recs[0]["route"] == "gpu_c", recs)
 
@@ -303,10 +304,11 @@ def main():
         check("C++ GPU path exits 0 and writes object", r.returncode == 0 and obj.is_file(), r.stderr)
         check("C++ GPU path invokes cl once, front once, gpu2exe once",
               len(cl) == 1 and len(front) == 1 and len(gpu) == 1, (cl, front, gpu))
-        check("C++ preprocess uses normalized ABI and c++20 flags",
-              "/P" in cl_argv and "/MD" in cl_argv and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv
+        check("C++ preprocess preserves caller CRT and normalizes iterator ABI",
+              "/P" in cl_argv and "/MT" in cl_argv and "/MD" not in cl_argv
+              and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv
               and "/std:c++20" in cl_argv and "/showIncludes" in cl_argv
-              and "/MT" not in cl_argv and "/D_ITERATOR_DEBUG_LEVEL=2" not in cl_argv
+              and "/MDd" not in cl_argv and "/D_ITERATOR_DEBUG_LEVEL=2" not in cl_argv
               and "/utf-8" in cl_argv, cl_argv)
         check("C++ front translates preprocessed file",
               "--cpu" in front_argv and "--all" in front_argv and front_argv[-2].endswith(".i")
@@ -353,9 +355,9 @@ def main():
         cl_argv = cl[0]["argv"] if cl else []
         check("C fallback exits 0 and writes MSVC object",
               r.returncode == 0 and obj.is_file() and len(gpu) == 1 and len(cl) == 1, r.stderr)
-        check("C fallback cl /c has normalized ABI",
-              "/c" in cl_argv and ("/Fo" + str(obj)) in cl_argv and "/MD" in cl_argv
-              and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv and "/MT" not in cl_argv
+        check("C fallback cl /c preserves caller CRT and normalizes iterator ABI",
+              "/c" in cl_argv and ("/Fo" + str(obj)) in cl_argv and "/MT" in cl_argv
+              and "/MD" not in cl_argv and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv
               and "/D_ITERATOR_DEBUG_LEVEL=2" not in cl_argv, cl_argv)
         check("C fallback record carries unsupported SIMD reason",
               len(recs) == 1 and recs[0]["route"] == "msvc_fallback"
@@ -436,10 +438,10 @@ def main():
         check("CPU_O2 route skips GPU and uses cl",
               r.returncode == 0 and obj.is_file() and len(h.calls("gpu2exe")) == 0
               and not h.calls("front") and len(cl) == 1, (r.stderr, h.calls()))
-        check("CPU_O2 cl flags force /O2, keep AVX2, normalize ABI",
-              "/O2" in cl_argv and "/arch:AVX2" in cl_argv and "/MD" in cl_argv
-              and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv and "/DPROJECT=1" in cl_argv
-              and "/c" in cl_argv and "/MT" not in cl_argv and "/Od" not in cl_argv
+        check("CPU_O2 cl flags force /O2, keep AVX2, preserve caller CRT and normalize iterator ABI",
+              "/O2" in cl_argv and "/arch:AVX2" in cl_argv and "/MT" in cl_argv
+              and "/MD" not in cl_argv and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv
+              and "/DPROJECT=1" in cl_argv and "/c" in cl_argv and "/Od" not in cl_argv
               and "/D_ITERATOR_DEBUG_LEVEL=2" not in cl_argv, cl_argv)
         check("CPU_O2 record",
               len(recs) == 1 and recs[0]["route"] == "cpu_o2" and recs[0]["status"] == "CPU_O2"

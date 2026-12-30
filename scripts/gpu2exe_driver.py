@@ -15,10 +15,11 @@ Routes each translation unit through the GPU compiler when it can handle it:
     with cl.exe /O2. Incoming /Od, /O1, /O2, /Ox, /Os, /Ot flags are replaced
     by /O2 while /arch:AVX2 and other codegen flags are preserved.
 
-ABI consistency: every cl.exe invocation made by the driver uses /MD,
-/D_ITERATOR_DEBUG_LEVEL=0 and /utf-8 (incoming /MT, /MDd, conflicting
-_ITERATOR_DEBUG_LEVEL defines are replaced). Pass --no-abi-normalize to keep
-the incoming flags untouched.
+ABI consistency: every cl.exe invocation made by the driver preserves the
+caller's CRT choice (/MD, /MDd, /MT, /MTd, /LD, ...), defaulting to /MD only
+when none is given, and normalizes /D_ITERATOR_DEBUG_LEVEL=0 and /utf-8
+(conflicting _ITERATOR_DEBUG_LEVEL defines are replaced). Pass
+--no-abi-normalize to keep the incoming flags untouched.
 
 The wrapper accepts the same command line as cl.exe for compiling one or more
 source files (/c, /Fo, /D, /I, /std:..., /O2, /arch:AVX2, /showIncludes, ...).
@@ -641,6 +642,7 @@ def parse_cl_args(args):
 def normalize_cl_flags(flags, normalize_abi=True):
     out = []
     seen_utf8 = False
+    seen_crt = False
     i = 0
     while i < len(flags):
         arg = flags[i]
@@ -657,7 +659,10 @@ def normalize_cl_flags(flags, normalize_abi=True):
             out.append(value)
             i += 2
             continue
-        if normalize_abi and low in ("/md", "/mdd", "/mt", "/mtd", "/ld", "/ldd"):
+        crt = low[1:] if low[:1] in ("/", "-") else ""
+        if normalize_abi and crt in ("md", "mdd", "mt", "mtd", "ld", "ldd"):
+            seen_crt = True
+            out.append(arg)
             i += 1
             continue
         if normalize_abi and (
@@ -670,7 +675,9 @@ def normalize_cl_flags(flags, normalize_abi=True):
         out.append(arg)
         i += 1
     if normalize_abi:
-        out.extend(["/MD", "/D_ITERATOR_DEBUG_LEVEL=0"])
+        if not seen_crt:
+            out.append("/MD")
+        out.append("/D_ITERATOR_DEBUG_LEVEL=0")
     if not seen_utf8:
         out.append("/utf-8")
     return out
