@@ -1,0 +1,579 @@
+"""CPU-only unit tests for the --fallback-msvc hybrid compiler driver.
+
+Uses fake gpu2exe/front/cl Python tools (the driver runs .py tool paths with the
+current Python interpreter), so no GPU, nvcc or Visual Studio installation is
+required.
+
+    python tests/win64/test_hybrid_driver.py
+"""
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+DRIVER = ROOT / "scripts" / "gpu2exe_driver.py"
+PY = sys.executable
+
+FAKE_TOOL = r'''import json
+import os
+import pathlib
+import struct
+import sys
+
+
+def write_coff(path, empty=False, bad_magic=False):
+    machine = 0x14C if bad_magic else 0x8664
+    raw = b"\0\0\0\0"
+    symbols = 0 if empty else 1
+    symptr = 20 + 40 + len(raw) if symbols else 0
+    header = struct.pack("<HHIIIHH", machine, 1, 0, symptr, symbols, 0, 0)
+    section = bytearray(40)
+    section[0:5] = b".data"
+    struct.pack_into("<I", section, 16, len(raw))
+    struct.pack_into("<I", section, 20, 60)
+    struct.pack_into("<I", section, 36, 0xC0000040)
+    data = header + bytes(section) + raw
+    if symbols:
+        data += b"sym\0\0\0\0\0" + struct.pack("<IhHBB", 0, 1, 0, 2, 0) + b"\0\0\0\0"
+    pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(path).write_bytes(data)
+
+
+def main():
+    name = pathlib.Path(sys.argv[0]).stem
+    argv = sys.argv[1:]
+    log_path = os.environ.get("FAKE_TOOL_LOG")
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"tool": name, "argv": argv, "cwd": os.getcwd()}) + "\n")
+    cfg_path = os.environ.get("FAKE_TOOL_CONFIG")
+    cfg = {}
+    if cfg_path and os.path.isfile(cfg_path):
+        try:
+            cfg = json.loads(pathlib.Path(cfg_path).read_text(encoding="utf-8"))
+        except ValueError:
+            cfg = {}
+    mode = (cfg.get(name) or {}).get("mode", "ok")
+
+    if name == "gpu2exe":
+        if mode == "fail_simd":
+            sys.stderr.write("error: does not support SSE/AVX intrinsics\n")
+            return 1
+        if mode == "fail_generic":
+            sys.stderr.write("error: internal gpu2exe failure\n")
+            return 1
+        out = None
+        if "-o" in argv:
+            out = argv[argv.index("-o") + 1]
+        if out is None:
+            sys.stderr.write("gpu2exe fake: missing -o\n")
+            return 2
+        if mode == "empty":
+            write_coff(out, empty=True)
+        elif mode == "bad_magic":
+            write_coff(out, bad_magic=True)
+        else:
+            write_coff(out)
+        return 0
+
+    if name == "front":
+        if mode == "fail_parse":
+            sys.stderr.write("fake.cpp:1: error: expected `;`\n")
+            return 1
+        if mode == "ir_gap":
+            sys.stderr.write("ir-bundle: 2 lowering gap(s), 0 validation error(s)\n")
+            return 1
+        if "--ir-bundle" in argv:
+            bundle = argv[argv.index("--ir-bundle") + 1]
+            pathlib.Path(bundle).write_bytes(b"GXIRBND1" + b"x" * 32)
+            return 0
+        if "--all" in argv:
+            out = argv[-1]
+            pathlib.Path(out).write_text("int fake_translated;\n", encoding="utf-8")
+            return 0
+        return 0
+
+    if name == "cl":
+        if mode == "fail_parse":
+            sys.stderr.write("source.cpp(1): error C2065: undeclared identifier\n")
+            return 2
+        if "/P" in argv:
+            out = None
+            for arg in argv:
+                if arg.startswith("/Fi"):
+                    out = arg[3:]
+            if out is None:
+                sys.stderr.write("cl fake: missing /Fi\n")
+                return 2
+            pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(out).write_text("#line 1 \"fake.i\"\nint fake_preprocessed;\n", encoding="utf-8")
+            if "/showIncludes" in argv:
+                print("Note: including file: fake_preprocessed.hpp")
+            return 0
+        out = None
+        for arg in argv:
+            if arg.startswith("/Fo"):
+                out = arg[3:]
+        if out is None:
+            print("fake cl passthrough")
+            return 0
+        if "/showIncludes" in argv:
+            print("Note: including file: fake_compiled.hpp")
+        write_coff(out)
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+class Harness:
+    def __init__(self, base):
+        self.base = base
+        self.tools = base / "tools"
+        self.tools.mkdir()
+        for name in ("gpu2exe", "front", "cl"):
+            (self.tools / (name + ".py")).write_text(FAKE_TOOL, encoding="utf-8")
+        self.log = base / "fake_log.jsonl"
+        self.config = base / "fake_config.json"
+        self.tmp = base / "tmp"
+        self.tmp.mkdir()
+        self.counter = 0
+
+    def clear_log(self):
+        try:
+            self.log.unlink()
+        except OSError:
+            pass
+
+    def read_log(self):
+        if not self.log.is_file():
+            return []
+        out = []
+        for line in self.log.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                out.append(json.loads(line))
+        return out
+
+    def calls(self, tool=None):
+        records = self.read_log()
+        if tool is None:
+            return records
+        return [r for r in records if r["tool"] == tool]
+
+    def write_config(self, config):
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+
+    def env(self, extra=None):
+        env = dict(os.environ)
+        for key in ("GPU2EXE", "GPU2EXE_EXE", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE",
+                    "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE",
+                    "GPU2EXE_STATE_FILE", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS",
+                    "GPU2EXE_GUARD_HELD"):
+            env.pop(key, None)
+        env["TEMP"] = str(self.tmp)
+        env["TMP"] = str(self.tmp)
+        env["FAKE_TOOL_LOG"] = str(self.log)
+        env["FAKE_TOOL_CONFIG"] = str(self.config)
+        env["PYTHONIOENCODING"] = "utf-8"
+        if extra:
+            env.update(extra)
+        return env
+
+    def compile(self, cwd, state, args, config=None, driver_opts=None, env_extra=None,
+                with_tools=True, clear=True):
+        if clear:
+            self.clear_log()
+        if config is not None:
+            self.write_config(config)
+        cmd = [PY, str(DRIVER)]
+        if driver_opts:
+            cmd.extend(driver_opts)
+        if with_tools:
+            cmd += [
+                "--gpu2exe", str(self.tools / "gpu2exe.py"),
+                "--front", str(self.tools / "front.py"),
+                "--cl", str(self.tools / "cl.py"),
+            ]
+        if state is not None:
+            cmd += ["--state-file", str(state)]
+        cmd += list(args)
+        return subprocess.run(cmd, cwd=str(cwd), env=self.env(env_extra), capture_output=True,
+                              text=True, errors="replace", timeout=60)
+
+    def summary(self, state, extra=None, env_extra=None):
+        cmd = [PY, str(DRIVER), "--summary", "--state-file", str(state)]
+        if extra:
+            cmd.extend(extra)
+        return subprocess.run(cmd, cwd=str(self.base), env=self.env(env_extra), capture_output=True,
+                              text=True, errors="replace", timeout=60)
+
+    def reset(self, state):
+        cmd = [PY, str(DRIVER), "--reset-summary", "--state-file", str(state)]
+        return subprocess.run(cmd, cwd=str(self.base), env=self.env(), capture_output=True,
+                              text=True, errors="replace", timeout=60)
+
+    def read_state(self, state):
+        records = []
+        if not state.is_file():
+            return records
+        for line in state.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
+        return records
+
+
+def make_work(base, name):
+    path = base / name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def main():
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append((name, bool(ok), detail))
+
+    with tempfile.TemporaryDirectory(prefix="g2e_hybrid_driver_") as temp:
+        base = pathlib.Path(temp)
+        h = Harness(base)
+
+        # 1. C TU goes straight to gpu2exe -c with translated /D and /I flags.
+        work = make_work(base, "c_gpu")
+        src = work / "hello.c"
+        src.write_text("int hello(void) { return 1; }\n", encoding="utf-8")
+        obj = work / "hello.obj"
+        state = base / "c_gpu.jsonl"
+        r = h.compile(work, state, ["/nologo", "/c", "/Fo" + str(obj), "/DHELLO=1",
+                                    "/I" + str(work), "/MD", "/O2", "hello.c"], {})
+        gpu = h.calls("gpu2exe")
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        argv = gpu[0]["argv"] if gpu else []
+        check("C TU GPU path exits 0 and writes object", r.returncode == 0 and obj.is_file(), r.stderr)
+        check("C TU GPU path calls only gpu2exe", len(gpu) == 1 and len(cl) == 0 and not h.calls("front"), h.calls())
+        check("C TU GPU flags are translated",
+              "-c" in argv and "hello.c" in argv and "-o" in argv
+              and "-D" in argv and "HELLO=1" in argv
+              and "-I" in argv and str(work) in argv and "/MD" not in argv, argv)
+        check("C TU GPU record",
+              len(recs) == 1 and recs[0]["route"] == "gpu_c" and recs[0]["kind"] == "c"
+              and recs[0]["status"] == "GPU_PASS" and recs[0]["reason"] == "pass", recs)
+
+        # 2. /showIncludes is forwarded for GPU-compiled C TUs via cl /P.
+        work = make_work(base, "c_show")
+        (work / "show.c").write_text("int show(void) { return 2; }\n", encoding="utf-8")
+        obj = work / "show.obj"
+        state = base / "c_show.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "/showIncludes", "show.c"], {})
+        cl = h.calls("cl")
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        cl_argv = cl[0]["argv"] if cl else []
+        check("C /showIncludes GPU path", r.returncode == 0 and obj.is_file() and len(gpu) == 1, r.stderr)
+        check("C /showIncludes preprocess emitted once and notes forwarded",
+              len(cl) == 1 and "/P" in cl_argv and "/showIncludes" in cl_argv and "/c" not in cl_argv
+              and "Note: including file: fake_preprocessed.hpp" in r.stdout, (cl_argv, r.stdout))
+        check("C /showIncludes record is GPU", len(recs) == 1 and recs[0]["route"] == "gpu_c", recs)
+
+        # 3. C++ TU: cl /P -> front --all -> gpu2exe -c, with ABI normalization.
+        work = make_work(base, "cpp_gpu")
+        (work / "foo.cpp").write_text("int foo() { return 3; }\n", encoding="utf-8")
+        obj = work / "foo.obj"
+        state = base / "cpp_gpu.jsonl"
+        r = h.compile(work, state, ["/nologo", "/c", "/Fo" + str(obj), "/std:c++20", "/EHsc",
+                                    "/MT", "/D_ITERATOR_DEBUG_LEVEL=2", "/showIncludes", "foo.cpp"], {})
+        cl = h.calls("cl")
+        front = h.calls("front")
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        cl_argv = cl[0]["argv"] if cl else []
+        front_argv = front[0]["argv"] if front else []
+        check("C++ GPU path exits 0 and writes object", r.returncode == 0 and obj.is_file(), r.stderr)
+        check("C++ GPU path invokes cl once, front once, gpu2exe once",
+              len(cl) == 1 and len(front) == 1 and len(gpu) == 1, (cl, front, gpu))
+        check("C++ preprocess uses normalized ABI and c++20 flags",
+              "/P" in cl_argv and "/MD" in cl_argv and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv
+              and "/std:c++20" in cl_argv and "/showIncludes" in cl_argv
+              and "/MT" not in cl_argv and "/D_ITERATOR_DEBUG_LEVEL=2" not in cl_argv
+              and "/utf-8" in cl_argv, cl_argv)
+        check("C++ front translates preprocessed file",
+              "--cpu" in front_argv and "--all" in front_argv and front_argv[-2].endswith(".i")
+              and front_argv[-1].endswith(".c"), front_argv)
+        check("C++ gpu2exe compiles generated C",
+              len(gpu) == 1 and gpu[0]["argv"][0] == "-c" and gpu[0]["argv"][1].endswith(".c"),
+              gpu[0]["argv"] if gpu else [])
+        check("C++ showIncludes notes forwarded",
+              "Note: including file: fake_preprocessed.hpp" in r.stdout, r.stdout)
+        check("C++ GPU record",
+              len(recs) == 1 and recs[0]["route"] == "gpu_cpp" and recs[0]["kind"] == "cpp"
+              and recs[0]["status"] == "GPU_PASS", recs)
+
+        # 4. Optional direct IR path: front --ir-bundle -> gpu2exe --from-ir.
+        work = make_work(base, "cpp_ir")
+        (work / "bar.cpp").write_text("int bar() { return 4; }\n", encoding="utf-8")
+        obj = work / "bar.obj"
+        state = base / "cpp_ir.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "/std:c++20", "bar.cpp"], {},
+                      driver_opts=["--direct-ir"])
+        front = h.calls("front")
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        check("Direct IR path succeeds",
+              r.returncode == 0 and obj.is_file() and len(front) == 1 and len(gpu) == 1, r.stderr)
+        check("Direct IR front uses --ir-bundle",
+              "--ir-bundle" in front[0]["argv"] and front[0]["argv"][-1].endswith(".i"),
+              front[0]["argv"] if front else [])
+        check("Direct IR gpu2exe uses --from-ir",
+              "--from-ir" in gpu[0]["argv"] and "-c" in gpu[0]["argv"] and "-o" in gpu[0]["argv"],
+              gpu[0]["argv"] if gpu else [])
+        check("Direct IR record", len(recs) == 1 and recs[0]["route"] == "gpu_direct_ir", recs)
+
+        # 5. Unsupported C TU falls back to cl /c and normalizes ABI flags.
+        work = make_work(base, "fb_c")
+        (work / "simd.c").write_text("int simd(void) { return 5; }\n", encoding="utf-8")
+        obj = work / "simd.obj"
+        state = base / "fb_c.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "/MT", "/D_ITERATOR_DEBUG_LEVEL=2",
+                                    "simd.c"], {"gpu2exe": {"mode": "fail_simd"}})
+        gpu = h.calls("gpu2exe")
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        cl_argv = cl[0]["argv"] if cl else []
+        check("C fallback exits 0 and writes MSVC object",
+              r.returncode == 0 and obj.is_file() and len(gpu) == 1 and len(cl) == 1, r.stderr)
+        check("C fallback cl /c has normalized ABI",
+              "/c" in cl_argv and ("/Fo" + str(obj)) in cl_argv and "/MD" in cl_argv
+              and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv and "/MT" not in cl_argv
+              and "/D_ITERATOR_DEBUG_LEVEL=2" not in cl_argv, cl_argv)
+        check("C fallback record carries unsupported SIMD reason",
+              len(recs) == 1 and recs[0]["route"] == "msvc_fallback"
+              and recs[0]["status"] == "MSVC_FALLBACK"
+              and recs[0]["reason"] == "gpu2exe_unsupported_simd", recs)
+
+        # 6. Frontend rejection of C++ falls back to cl /c.
+        work = make_work(base, "fb_cpp")
+        (work / "complex.cpp").write_text("int complex_tu() { return 6; }\n", encoding="utf-8")
+        obj = work / "complex.obj"
+        state = base / "fb_cpp.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "/std:c++20", "complex.cpp"],
+                      {"front": {"mode": "fail_parse"}})
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        check("C++ front failure falls back to MSVC",
+              r.returncode == 0 and obj.is_file() and len(cl) == 2, (r.stderr, cl))
+        check("C++ fallback record reason",
+              len(recs) == 1 and recs[0]["route"] == "msvc_fallback"
+              and recs[0]["reason"] == "front_parse_error", recs)
+
+        # 7. Empty GPU object (valid COFF header, no symbols) falls back.
+        work = make_work(base, "fb_empty")
+        (work / "empty.c").write_text("int empty(void) { return 7; }\n", encoding="utf-8")
+        obj = work / "empty.obj"
+        state = base / "fb_empty.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "empty.c"],
+                      {"gpu2exe": {"mode": "empty"}})
+        recs = h.read_state(state)
+        check("Empty GPU object triggers MSVC fallback",
+              r.returncode == 0 and obj.is_file() and len(h.calls("cl")) == 1
+              and len(recs) == 1 and recs[0]["route"] == "msvc_fallback"
+              and recs[0]["reason"] == "empty_object", (r.stderr, recs))
+
+        # 8. Genuine user error still fails loudly when cl also rejects the TU.
+        work = make_work(base, "fail_loud")
+        (work / "broken.cpp").write_text("int broken( { return 8; }\n", encoding="utf-8")
+        obj = work / "broken.obj"
+        state = base / "fail_loud.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "/std:c++20", "broken.cpp"],
+                      {"front": {"mode": "fail_parse"}, "cl": {"mode": "fail_parse"}})
+        recs = h.read_state(state)
+        check("Genuine error exits nonzero with cl diagnostics",
+              r.returncode != 0 and "error C2065" in r.stderr
+              and "compile failed" in r.stderr and not obj.is_file(), (r.returncode, r.stderr))
+        check("Genuine error records failed TU",
+              len(recs) == 1 and recs[0]["route"] == "failed"
+              and recs[0]["status"] == "COMPILE_FAIL", recs)
+
+        # 9. Strict mode disables fallback and surfaces the GPU error.
+        work = make_work(base, "strict")
+        (work / "strict.c").write_text("int strict(void) { return 9; }\n", encoding="utf-8")
+        obj = work / "strict.obj"
+        state = base / "strict.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "strict.c"],
+                      {"gpu2exe": {"mode": "fail_generic"}}, driver_opts=["--strict"])
+        recs = h.read_state(state)
+        check("Strict mode fails without calling cl",
+              r.returncode != 0 and len(h.calls("gpu2exe")) == 1 and len(h.calls("cl")) == 0
+              and "fallback disabled" in r.stderr and not obj.is_file(), (r.returncode, r.stderr))
+        check("Strict mode records failed TU",
+              len(recs) == 1 and recs[0]["route"] == "failed"
+              and recs[0]["reason"] == "gpu2exe_failed", recs)
+
+        # 10. Default CPU_O2_TUS entry goes straight to cl /O2 with ABI consistency.
+        work = make_work(base, "cpu_o2_default")
+        src = work / "src" / "compression" / "gdeflate_compress_avx2_msvc.c"
+        src.parent.mkdir(parents=True)
+        src.write_text("int avx2_wrapper(void) { return 10; }\n", encoding="utf-8")
+        obj = work / "avx2.obj"
+        state = base / "cpu_o2_default.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "/arch:AVX2", "/MT", "/Od",
+                                    "/D_ITERATOR_DEBUG_LEVEL=2", "/DPROJECT=1",
+                                    "/I" + str(work), "src/compression/gdeflate_compress_avx2_msvc.c"], {})
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        cl_argv = cl[0]["argv"] if cl else []
+        check("CPU_O2 route skips GPU and uses cl",
+              r.returncode == 0 and obj.is_file() and len(h.calls("gpu2exe")) == 0
+              and not h.calls("front") and len(cl) == 1, (r.stderr, h.calls()))
+        check("CPU_O2 cl flags force /O2, keep AVX2, normalize ABI",
+              "/O2" in cl_argv and "/arch:AVX2" in cl_argv and "/MD" in cl_argv
+              and "/D_ITERATOR_DEBUG_LEVEL=0" in cl_argv and "/DPROJECT=1" in cl_argv
+              and "/c" in cl_argv and "/MT" not in cl_argv and "/Od" not in cl_argv
+              and "/D_ITERATOR_DEBUG_LEVEL=2" not in cl_argv, cl_argv)
+        check("CPU_O2 record",
+              len(recs) == 1 and recs[0]["route"] == "cpu_o2" and recs[0]["status"] == "CPU_O2"
+              and recs[0]["reason"] == "cpu_o2_list", recs)
+
+        # 11. CPU_O2_TUS via environment and --cpu-o2-list for custom TUs.
+        work = make_work(base, "cpu_o2_custom")
+        (work / "bler_conditioner.cpp").write_text("int bler() { return 11; }\n", encoding="utf-8")
+        obj = work / "bler.obj"
+        state = base / "cpu_o2_custom.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "/std:c++20", "bler_conditioner.cpp"],
+                      {})
+        recs = h.read_state(state)
+        check("Default CPU_O2 list routes bler_conditioner.cpp",
+              r.returncode == 0 and obj.is_file() and len(h.calls("cl")) == 1
+              and len(recs) == 1 and recs[0]["route"] == "cpu_o2", (r.stderr, recs))
+
+        work = make_work(base, "cpu_o2_env")
+        (work / "custom_o2.cpp").write_text("int custom() { return 12; }\n", encoding="utf-8")
+        obj = work / "custom.obj"
+        state = base / "cpu_o2_env.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "custom_o2.cpp"], {},
+                      env_extra={"CPU_O2_TUS": "custom_o2.cpp"})
+        recs = h.read_state(state)
+        check("CPU_O2_TUS env routes custom TU",
+              r.returncode == 0 and obj.is_file() and len(recs) == 1
+              and recs[0]["route"] == "cpu_o2", (r.stderr, recs))
+
+        work = make_work(base, "cpu_o2_list")
+        (work / "listed.cpp").write_text("int listed() { return 13; }\n", encoding="utf-8")
+        obj = work / "listed.obj"
+        state = base / "cpu_o2_list.jsonl"
+        r = h.compile(work, state, ["/c", "/Fo" + str(obj), "listed.cpp"], {},
+                      driver_opts=["--cpu-o2-list", "foo.cpp,listed.cpp"])
+        recs = h.read_state(state)
+        check("--cpu-o2-list routes listed TU",
+              r.returncode == 0 and obj.is_file() and len(recs) == 1
+              and recs[0]["route"] == "cpu_o2", (r.stderr, recs))
+
+        # 12. Summary aggregation, fallback reasons, timing and reset.
+        summary_state = base / "summary.jsonl"
+        work = make_work(base, "summary_work")
+        (work / "gpu_ok.c").write_text("int a(void) { return 1; }\n", encoding="utf-8")
+        (work / "gpu_ok.cpp").write_text("int b() { return 2; }\n", encoding="utf-8")
+        (work / "fallback_simd.c").write_text("int c(void) { return 3; }\n", encoding="utf-8")
+        (work / "bler_conditioner.cpp").write_text("int d() { return 4; }\n", encoding="utf-8")
+        (work / "failed.cpp").write_text("int e( { return 5; }\n", encoding="utf-8")
+        h.compile(work, summary_state, ["/c", "/Fogpu_ok.obj", "gpu_ok.c"], {})
+        h.compile(work, summary_state, ["/c", "/Fogpu_ok_cpp.obj", "/std:c++20", "gpu_ok.cpp"], {})
+        h.compile(work, summary_state, ["/c", "/Fofallback_simd.obj", "fallback_simd.c"],
+                  {"gpu2exe": {"mode": "fail_simd"}})
+        h.compile(work, summary_state, ["/c", "/Fobler.obj", "/std:c++20", "bler_conditioner.cpp"], {})
+        h.compile(work, summary_state, ["/c", "/Fofailed.obj", "/std:c++20", "failed.cpp"],
+                  {"front": {"mode": "fail_parse"}, "cl": {"mode": "fail_parse"}})
+        s = h.summary(summary_state)
+        lines = s.stdout.strip().splitlines()
+        header = lines[0] if lines else ""
+        check("Summary prints compact header",
+              s.returncode == 0 and len(lines) <= 8
+              and "5 TUs" in header and "GPU 2 (C 1, C++ 1, direct-IR 0)" in header
+              and "CPU-O2 1" in header and "MSVC fallback 1" in header
+              and "failed 1" in header, (s.stdout, s.stderr))
+        check("Summary reports timing",
+              bool(re.search(r"total \d+\.\d+s \(GPU \d+\.\d+s, CPU \d+\.\d+s\)", header)), header)
+        check("Summary reports fallback reasons and TUs",
+              "fallback reasons: gpu2exe_unsupported_simd=1" in s.stdout
+              and "fallback TUs: fallback_simd.c" in s.stdout
+              and "CPU-O2 TUs: bler_conditioner.cpp" in s.stdout
+              and "failed TUs: failed.cpp" in s.stdout, s.stdout)
+        sv = h.summary(summary_state, extra=["--verbose"])
+        check("Verbose summary lists per-TU routes",
+              "[gpu_c] gpu_ok.c" in sv.stdout and "[msvc_fallback] fallback_simd.c" in sv.stdout
+              and "[cpu_o2] bler_conditioner.cpp" in sv.stdout, sv.stdout)
+        h.reset(summary_state)
+        sr = h.summary(summary_state)
+        check("Reset summary clears state", sr.returncode == 0
+              and "no TUs recorded" in sr.stdout, sr.stdout)
+
+        # 13. TEMP/TMP respected for default state and temp files; cleaned up.
+        custom_tmp = base / "custom_tmp"
+        custom_tmp.mkdir()
+        work = make_work(base, "temp_env")
+        (work / "temp.c").write_text("int temp_tu(void) { return 14; }\n", encoding="utf-8")
+        r = h.compile(work, None, ["/c", "/Fotemp.obj", "temp.c"], {},
+                      env_extra={"TEMP": str(custom_tmp), "TMP": str(custom_tmp)})
+        default_state = custom_tmp / "gpu2exe_driver" / "state.jsonl"
+        leftovers = list(custom_tmp.glob("gpu2exe_driver_*"))
+        check("Default state file lives under TEMP/TMP",
+              r.returncode == 0 and default_state.is_file()
+              and "gpu_c" in default_state.read_text(encoding="utf-8"),
+              (r.stderr, list(custom_tmp.iterdir())))
+        check("Temporary work directory is cleaned up", not leftovers, leftovers)
+
+        # 14. Works from any cwd with relative source and relative /Fo paths.
+        work = make_work(base, "rel_cwd")
+        nested = work / "nested"
+        nested.mkdir()
+        (nested / "rel.c").write_text("int rel(void) { return 15; }\n", encoding="utf-8")
+        state = base / "rel_cwd.jsonl"
+        r = h.compile(work, state, ["/c", "/Fonested/rel.obj", "nested/rel.c"], {})
+        recs = h.read_state(state)
+        check("Relative source and /Fo work from arbitrary cwd",
+              r.returncode == 0 and (work / "nested" / "rel.obj").is_file()
+              and len(recs) == 1 and recs[0]["tu"] == "nested/rel.c"
+              and recs[0]["route"] == "gpu_c", (r.stderr, recs))
+
+        # 15. Response file expansion and non-compile pass-through to cl.
+        work = make_work(base, "rsp")
+        (work / "rsp.c").write_text("int rsp(void) { return 16; }\n", encoding="utf-8")
+        rsp = work / "compile.rsp"
+        rsp.write_text('/c /Forsp.obj "rsp.c"\n', encoding="utf-8")
+        state = base / "rsp.jsonl"
+        r = h.compile(work, state, ["@" + str(rsp)], {})
+        recs = h.read_state(state)
+        check("Response file args are expanded",
+              r.returncode == 0 and len(recs) == 1 and recs[0]["route"] == "gpu_c",
+              (r.stderr, recs))
+
+        h.clear_log()
+        h.write_config({})
+        cmd = [PY, str(DRIVER), "--cl", str(h.tools / "cl.py"), "/nologo", "/Fe:app.exe", "a.obj"]
+        r = subprocess.run(cmd, cwd=str(work), env=h.env(), capture_output=True, text=True,
+                           errors="replace", timeout=60)
+        check("Non-compile invocation passes through to cl",
+              r.returncode == 0 and len(h.calls("cl")) == 1
+              and "fake cl passthrough" in r.stdout, (r.stdout, r.stderr))
+
+    failed = 0
+    for name, ok, detail in results:
+        print(f"ok      {name}" if ok else f"FAILED  {name}\n        {detail}")
+        failed += not ok
+    print(f"{len(results) - failed} of {len(results)} checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
