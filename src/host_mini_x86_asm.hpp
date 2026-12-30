@@ -2044,6 +2044,31 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
             return false;
         }
 
+        // CMOVcc r/m, reg: 0F 40+cc /r (32-bit or 64-bit with REX.W)
+        if (mn.size() > 4 && mn.substr(0, 4) == "cmov") {
+            std::string_view cond_sv = mn.substr(4);
+            int cc = parse_cc_suffix(cond_sv);
+            uint8_t csz = 0;
+            if (cc < 0 && cond_sv.size() >= 2) {
+                char sfx = cond_sv.back();
+                if (sfx == 'l' || sfx == 'q') {
+                    int c2 = parse_cc_suffix(cond_sv.substr(0, cond_sv.size() - 1));
+                    if (c2 >= 0) { cc = c2; csz = (sfx == 'l') ? 4 : 8; }
+                }
+            }
+            if (cc >= 0 && (src.kind == OP_REG || src.kind == OP_MEM) &&
+                dst.kind == OP_REG && dst.reg.cls == RC_GPR) {
+                if (csz == 0) csz = dst.reg.size;
+                if ((csz == 4 || csz == 8) && dst.reg.size == csz &&
+                    (src.kind != OP_REG || (src.reg.cls == RC_GPR && src.reg.size == csz))) {
+                    emit_rex_for_rm(out, csz, dst.reg.num, src);
+                    out.emit8(0x0F); out.emit8((uint8_t)(0x40 + cc));
+                    return emit_modrm_rm(out, dst.reg.num, src);
+                }
+            }
+            return false;
+        }
+
         // movnti reg, mem
         if ((mn == "movnti" || mn == "movntil" || mn == "movntiq") && src.kind == OP_REG && dst.kind == OP_MEM) {
             uint8_t nsz = (mn == "movntil") ? 4 : (mn == "movntiq") ? 8 : src.reg.size;
