@@ -443,6 +443,7 @@
     NI Val unary(u32& p, const Scope& s) {
         const u32 at = p; const Tok& T = tk(p); if (low()) { err(p, "nested too deeply"); return none(); }
         if (isk(p, H("typeid"))) { const Val v = typeid_(p, s); return bad ? none() : postfix(p, s, v); }
+        if (isk(p, H("__uuidof"))) { const Val v = win_uuidof(p, s); return bad ? none() : postfix(p, s, v); }
         if (isp(p, '[')) { const Val v = lambda_(p, s); return bad ? none() : postfix(p, s, v); }
         if (T.kind == T_NUM) { p++; return postfix(p, s, number_(at)); } if (T.kind == T_CHR) { p++; Val v = letter(at); v.lit = true; return v; }
         if (T.kind == T_STR) return text(p, s);
@@ -522,7 +523,8 @@
     }
     enum : u32 { RT_MALLOC, RT_FREE, RT_MEMCPY, RT_MEMSET, RT_STRLEN, RT_WCSLEN, RT_MEMCMP, RT_MEMCHR, RT_WMEMCHR, RT_WMEMCMP, RT_INF, RT_INFF, RT_NAN, RT_NANF, RT_NANS, RT_NANSF }; // C functions, see library() in print.cuh
     NI Val builtin(u64 h, u32& p, const Scope& s, bool& f) {
-        f = false; const u32 at = p, e = tk(p + 1).match; const u64 lib[] = { H("__builtin_strlen"), H("__builtin_wcslen"), H("__builtin_memcmp"), H("__builtin_char_memchr"), H("__builtin_wmemchr"), H("__builtin_wmemcmp"), H("__builtin_huge_val"), H("__builtin_huge_valf"), H("__builtin_nan"), H("__builtin_nanf"), H("__builtin_nans"), H("__builtin_nansf") };
+        f = false; if (h == H("__builtin_offsetof")) { f = true; return win_offsetof(p, s); }
+        const u32 at = p, e = tk(p + 1).match; const u64 lib[] = { H("__builtin_strlen"), H("__builtin_wcslen"), H("__builtin_memcmp"), H("__builtin_char_memchr"), H("__builtin_wmemchr"), H("__builtin_wmemcmp"), H("__builtin_huge_val"), H("__builtin_huge_valf"), H("__builtin_nan"), H("__builtin_nanf"), H("__builtin_nans"), H("__builtin_nansf") };
         for (u32 i = 0; i < 12; i++) if (lib[i] == h) {
             f = true; Args a(*this); int n = 0; list(p + 2, e, &s, a, n); p = e + 1; if (bad) return none(); for (int k = 0; k < n; k++) if (a[k].t && ty(a[k].t).dep) return unknown(); if (i >= 6) return made(i & 1 ? K_FLOAT : K_DOUBLE, 0, rt(RT_STRLEN + i, i & 1 ? K_FLOAT : K_DOUBLE, 0));
             const int want = i < 2 ? 1 : 3; if (n != want) { err(at, "wrong number of arguments"); return none(); } const u32 cp = mk(K_PTR, mkcv(K_CHAR, 1)), wp = mk(K_PTR, mkcv(K_WCHAR, 1)), vp = mk(K_PTR, mkcv(K_VOID, 1)), r = i < 2 ? K_ULLONG : i == 3 ? cp : i == 4 ? wp : K_INT; const u32 first = i == 0 || i == 3 ? cp : i == 2 ? vp : wp;

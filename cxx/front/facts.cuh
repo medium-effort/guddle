@@ -8,18 +8,32 @@
         if (x.k == K_LREF || x.k == K_RREF) return sizeof_type(x.a, at, align); if (x.k == K_ARR) return x.n * sizeof_type(x.a, at, align);
         if (x.k == K_ENUM) return align = bits_of(ty(underlying(t)).k); if (x.k == K_MEMPTR) { if (several(x.own)) return err(at, "size of a pointer to a member of such a class: not supported yet"); if (ty(x.a).k == K_FUNC) return align = 8; return align = 4; }
         if (is_scalar(t)) return align = bits_of(x.k); if (x.k != K_CLASS || !define(t)) return err(at, "size of an incomplete type");
-        // Microsoft's layout, for the simple cases; anything else is an error rather than a wrong size
-        const i32 d = (i32)D->sel[t] - 1; if (en(d).flags & F_ALIGNED) return err(at, "size of a class with alignas"); if (low()) { return err(at, "nested too deeply"); }
+        // Microsoft's layout with #pragma pack and explicit alignas / __declspec(align)
+        const i32 d = (i32)D->sel[t] - 1; if (low()) { return err(at, "nested too deeply"); }
+        const u32 pk = win_pack_of(d); const u32 req = win_req_align((u32)d, t, at);
+        if (bad) return 0;
         u32 off = 0, al = 1; const bool un = en(d).flags & F_UNION; u32 b[8]; const u32 nb = bases(t, b); bool any = false, pb = false; for (u32 i = 0; i < nb; i++) pb |= poly(b[i]); if (poly(t) && !pb) { off = al = 8; any = true; }
-        u32 o[8]; layout(b, nb, o); for (u32 j = 0; j < nb && !bad; j++) { const u32 i = o[j]; u32 a = 1; const u32 z = sizeof_type(b[i], at, a); if (t == w_cls && w_mem == -2 - (i32)i) w_off = is_empty(b[i]) ? 0 : (off + a - 1) / a * a; if (is_empty(b[i])) { if (j) err(at, "size of a class with several empty bases"); continue; } if (a > al) al = a; off = (off + a - 1) / a * a + z; any = true; }
-        u32 unit = 0, filled = 0; for (i32 m = en(d).child; m >= 0 && !bad; m = en(m).sib) {
-            const Ent& e = en(m); if (e.kind != E_VAR || (e.flags & F_STATIC)) continue; if (tk(e.type).adj & 2) { err(at, "size of a class with alignas"); break; }
-            const u32 ft = var_type({ N_ENT, 0, m, t, 0 }); if (!ft) break; u32 a = 1; const u32 z = ty(ft).k == K_LREF || ty(ft).k == K_RREF ? (a = 8) : sizeof_type(ft, at, a); if (e.bits) { // bit-fields of types of the same size share a unit
-                const u32 w = bit_width(m, t); if (bad) break; if (!w) { unit = 0; continue; } any = true; if (a > al) al = a; if (un) { if (z > off) off = z; continue; } if (unit == z && filled + w <= 8 * z) { filled += w; continue; } unit = z; filled = w; off = (off + a - 1) / a * a + z; continue; }
-            unit = 0; if (a > al) al = a; if (t == w_cls && w_mem == m) w_off = un ? 0 : (off + a - 1) / a * a;
-            if (un) { if (z > off) off = z; } else off = (off + a - 1) / a * a + z; any = true;
+        u32 o[8]; layout(b, nb, o); for (u32 j = 0; j < nb && !bad; j++) {
+            const u32 i = o[j]; u32 a = 1; const u32 z = sizeof_type(b[i], at, a);
+            u32 ea = a; if (pk) { const u32 c = a > pk ? pk : a; const u32 xa = win_xalign(b[i], at); ea = xa > c ? xa : c; }
+            if (t == w_cls && w_mem == -2 - (i32)i) w_off = is_empty(b[i]) ? 0 : (off + ea - 1) / ea * ea;
+            if (is_empty(b[i])) { if (j) err(at, "size of a class with several empty bases"); continue; }
+            if (ea > al) al = ea; off = (off + ea - 1) / ea * ea + z; any = true;
         }
-        align = al; return any ? (off + al - 1) / al * al : 1;
+        u32 unit = 0, filled = 0; for (i32 m = en(d).child; m >= 0 && !bad; m = en(m).sib) {
+            const Ent& e = en(m); if (e.kind != E_VAR || (e.flags & F_STATIC)) continue;
+            const u32 ft = var_type({ N_ENT, 0, m, t, 0 }); if (!ft) break; u32 a = 1; const u32 z = ty(ft).k == K_LREF || ty(ft).k == K_RREF ? (a = 8) : sizeof_type(ft, at, a);
+            const u32 reqm = win_req_align((u32)m, t, at); if (bad) break;
+            u32 ea = a;
+            if (reqm) { if (reqm > ea) ea = reqm; }
+            else if (pk) { const u32 c = a > pk ? pk : a; const u32 xa = win_xalign(ft, at); ea = xa > c ? xa : c; }
+            if (e.bits) { // bit-fields of types of the same size share a unit
+                const u32 w = bit_width(m, t); if (bad) break; if (!w) { unit = 0; continue; } any = true; if (ea > al) al = ea; if (un) { if (z > off) off = z; continue; } if (unit == z && filled + w <= 8 * z) { filled += w; continue; } unit = z; filled = w; off = (off + ea - 1) / ea * ea + z; continue; }
+            unit = 0; if (ea > al) al = ea; if (t == w_cls && w_mem == m) w_off = un ? 0 : (off + ea - 1) / ea * ea;
+            if (un) { if (z > off) off = z; } else off = (off + ea - 1) / ea * ea + z; any = true;
+        }
+        if (req > al) al = req;
+        align = al; return any ? (off + al - 1) / al * al : al;
     }
     // ------------------------------------------------------------ pointers to members. To data: its offset + 1, so that 0 is null; to a function: its address
     NI bool several(u32 c) { if (def_of(c) < 0) return true; u32 b[8]; const u32 n = bases(nocv(c), b); return n > 1 || (n && several(b[0])); }

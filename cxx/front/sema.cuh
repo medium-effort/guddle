@@ -374,6 +374,7 @@ struct Sema : Index {
     NI u32 specs(u32& p, const Scope& s) { // the part of a type before * and &
         u32 cv = 0, b = 0, t = 0; int lg = 0; bool un = false, si = false, sh = false, i = false;
         for (;; p++) {
+            if (isk(p, h_alignas) && isp(p + 1, '(')) { p = tk(p + 1).match; continue; }
             if (!isid(p) && !(isp(p, COLONS) && isid(p + 1) && !(b || t || un || si || lg || sh || i))) break; const u64 h = tk(p).h;
             if (h == h_const) cv |= 1; else if (h == h_volatile) cv |= 2;
             else if (is_spec(p)) { if (isk(p, h_explicit) && isp(p + 1, '(')) p = tk(p + 1).match; }
@@ -385,6 +386,7 @@ struct Sema : Index {
             else if (h == h_class || h == h_struct || h == h_union || h == h_enum) {
                 const i32 ld = local_def(p); if (ld >= 0) { t = local_type(p, s, ld); if (!t) return 0; continue; }
                 p++; if (isk(p, h_class) || isk(p, h_struct)) p++;
+                while (isk(p, h_alignas) && isp(p + 1, '(')) p = tk(p + 1).match + 1;
                 if (isp(p, '{')) { Name n = lookup(mix(0xA0A0, p), s, true); if (n.kind != N_TYPE) return err(p, "unnamed type not found"); t = n.t; p = tk(p).match; continue; }
                 Name n = name(p, s, true); if (n.kind != N_TYPE) return err(p, "type not found"); t = n.t;
                 if (isp(p, ':') || isp(p, '{') || isk(p, h_final)) { while (!isp(p, '{')) p++; p = tk(p).match + 1; } p--;
@@ -475,6 +477,9 @@ struct Sema : Index {
         }
         back(k); in_enum = ie; if (!bad && !stopped()) remember({ n.e, n.cls, n.args, v.t, v.cat, v.known, v.v }); return v;
     }
+#define GPU2EXE_WIN_ABI_SEMA
+#include "win_abi.cuh"
+#undef GPU2EXE_WIN_ABI_SEMA
 #include "facts.cuh"
 #include "call.cuh"
 #include "expr.cuh"

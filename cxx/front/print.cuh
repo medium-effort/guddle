@@ -56,11 +56,16 @@ struct Print : Sema {
     NI void define_type(u32 t) {
         const Type x = ty(t); if (x.k == K_ARR || x.k == K_UARR) { s("typedef "); type(x.a); c(' '); id('t', t); c('['); if (x.k == K_ARR) num_(x.n); s("];\n"); return; }
         if (x.k == K_FUNC) { s("typedef "); rtype_(x.a); c(' '); id('t', t); signature(x.a, 0, x.list, x.n); s(";\n"); return; }
-        const i32 d = def_of(t); if (d < 0) return; if (en(d).flags & F_ALIGNED) { err(en(d).name, "alignas is not supported yet"); return; } tagname(t); s(" { "); bool any = false, pb = false; u32 b[8]; const u32 n = bases(t, b); for (u32 i = 0; i < n; i++) pb |= poly(b[i]); if (poly(t) && !pb) { s("void** vp; "); any = true; }
+        const i32 d = def_of(t); if (d < 0) return;
+        const u32 pk = win_pack_of(d); const u32 req = win_req_align((u32)d, t, en(d).name ? en(d).name : 1); if (bad) return;
+        if (pk && pk < 8) { s("#pragma pack(push, "); num_(pk); s(")\n"); }
+        s(en(d).flags & F_UNION ? "union " : "struct "); if (req) { s("_Alignas("); num_(req); s(") "); } id('C', t); s(" { "); bool any = false, pb = false; u32 b[8]; const u32 n = bases(t, b); for (u32 i = 0; i < n; i++) pb |= poly(b[i]); if (poly(t) && !pb) { s("void** vp; "); any = true; }
         parts(t, [&](u32 p, u32 what, u32 k) {
-            any = true; if (what == 1) { type(p); c(' '); id('b', k); s("; "); return; } const Ent& m = en((i32)k); type(p); c(' ');
+            any = true; if (what == 1) { type(p); c(' '); id('b', k); s("; "); return; } const Ent& m = en((i32)k);
+            const u32 reqm = win_req_align((u32)k, t, m.name); if (bad) return;
+            if (reqm) { s("_Alignas("); num_(reqm); s(") "); } type(p); c(' ');
             if (m.bits) { const u32 w = bit_width((i32)k, t); if (w) id('m', k); s(" : "); num_(w); } else id('m', k); s("; "); });
-        if (!any) s("char e; "); s("};\n");
+        if (!any) s("char e; "); s("};\n"); if (pk && pk < 8) s("#pragma pack(pop)\n");
     }
 
     // ------------------------------------------------------------ expressions
@@ -100,6 +105,9 @@ struct Print : Sema {
         switch (x.op) {
         case X_ICE: c('0'); return;
         case X_TYPEID: mark(O.info, x.a); s("(("); type(x.t); s(")&r"); num_(x.a); c(')'); return;
+        case X_UUIDOF: { u8 g[16]; if (!win_guid_bytes(D->src + x.a, g)) { err(1, "mistake in the compiler: a bad uuid"); return; }
+            s("(("); type(x.t); s("){ "); num_((u64)((u32)g[0] | (u32)g[1] << 8 | (u32)g[2] << 16 | (u32)g[3] << 24)); s("UL, "); num_((u64)((u32)g[4] | (u32)g[5] << 8)); s(", "); num_((u64)((u32)g[6] | (u32)g[7] << 8)); s(", { ");
+            for (u32 i = 0; i < 8; i++) { if (i) s(", "); num_(g[8 + i]); } s(" } })"); return; }
         case X_INT: integer(x.t, value_of(x)); return;
         case X_TOK: { const Tok& t = tk(x.a); for (u32 i = 0; i < t.len; i++) if (D->src[t.off + i] != '\'') c(D->src[t.off + i]); return; }
         case X_STR: string(x.a, x.b); return;

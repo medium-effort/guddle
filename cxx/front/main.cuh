@@ -199,12 +199,13 @@ struct Front {
     // such as a long string, the pieces after it are read again from the right place.
     bool tokens() {
         const u32 PIECE = 256; std::vector<u32> start{ 0 }; for (u32 p = PIECE; p < h.nsrc; p += PIECE) { if (start.back() >= p) continue; const size_t e = text.find('\n', p - 1); if (e == std::string::npos || e + 1 >= h.nsrc) break; start.push_back((u32)e + 1); }
-        const u32 n = (u32)start.size(); start.push_back(h.nsrc); std::vector<LexState> in(n), out; std::vector<u32> todo(n), cnt; for (u32 i = 0; i < n; i++) { in[i] = { start[i], ~0u, 0 }; todo[i] = i; }
+        const u32 n = (u32)start.size(); start.push_back(h.nsrc); std::vector<LexState> in(n), out; std::vector<u32> todo(n), cnt; for (u32 i = 0; i < n; i++) { in[i] = { start[i], ~0u, 0, 0, 0, 0, 0, 0, 0 }; todo[i] = i; }
         u32 *ds = m.alloc<u32>(n + 1), *dw = m.alloc<u32>(n), *dc = m.alloc<u32>(n); LexState *di = m.alloc<LexState>(n), *dout = m.alloc<LexState>(n); m.put(ds, start.data(), n + 1);
         while (!todo.empty()) {
             m.put(di, in.data(), n); m.put(dw, todo.data(), todo.size()); m.each((u32)todo.size(), LexJob{ d, dw, ds, di, dout, dc, false }); out = m.read(dout, n); cnt = m.read(dc, n); todo.clear();
             for (u32 i = 1; i < n; i++) {
-                LexState w = out[i - 1]; if (w.pos < start[i]) w.pos = start[i]; if (w.end != w.pos) w.end = ~0u; if (w.pos == in[i].pos && w.end == in[i].end && w.al == in[i].al) continue;
+                LexState w = out[i - 1]; if (w.pos < start[i]) w.pos = start[i]; if (w.end != w.pos) w.end = ~0u;
+                if (w.pos == in[i].pos && w.end == in[i].end && w.al == in[i].al && w.attr == in[i].attr && w.alv == in[i].alv && w.pack == in[i].pack && w.pd == in[i].pd && w.pst == in[i].pst) continue;
                 in[i] = w; if (w.pos >= start[i + 1]) { out[i] = w; cnt[i] = 0; } else todo.push_back(i);
             }
             m.put(dout, out.data(), n); m.put(dc, cnt.data(), n);
@@ -220,7 +221,7 @@ struct Front {
         if (left || most >> 31) { std::vector<u32> st; const std::vector<Tok> t = m.read(h.tok, n); for (u32 i = 0; i < n; i++) { const int b = bracket(t[i]); if (b > 0) st.push_back(i); else if (b < 0) { if (st.empty()) { set(C_ERR, i); break; } st.pop_back(); } } if (!count(C_ERR)) set(C_ERR, st.back()); return ok("this bracket has no partner"); }
         m.each(no, PairUp{ d, open, shut }); m.each(n, Around{ d, depth, ko, open, no }); return true;
     }
-    u64 checksum() const { u64 c = FNV0; for (const Tok& t : m.read(h.tok, h.ntok + 1)) for (u64 v : { t.h, (u64)t.off << 32 | t.len, (u64)t.match << 32 | t.encl, (u64)t.kind << 8 | t.adj }) c = mix(c, v); return c; } // of all tokens, to compare the GPU with the CPU
+    u64 checksum() const { u64 c = FNV0; for (const Tok& t : m.read(h.tok, h.ntok + 1)) for (u64 v : { t.h, (u64)t.off << 32 | t.len, (u64)t.match << 32 | t.encl, (u64)t.kind << 8 | t.adj, (u64)t.pack << 16 | (u64)t.align << 24 | (u64)t.attr << 32 }) c = mix(c, v); return c; } // of all tokens, to compare the GPU with the CPU
     // One wave per nesting level of namespaces; one thread per declaration.
     bool declarations() {
         std::vector<Range> todo{ { 0, { GLOBAL, -1, -1, 0, 0, -1 } } }; u32* range_of = m.alloc<u32>(h.ntok); u32* start = m.alloc<u32>(h.ntok);

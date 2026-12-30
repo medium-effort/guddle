@@ -5,20 +5,21 @@
 
 HD bool c_digit(char c) { return c >= '0' && c <= '9'; }
 HD bool c_name(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c_digit(c); }
+#include "win_abi.cuh"
 
-struct LexState { u32 pos, end, al; }; // between two pieces of text: where to go on, where the last token ended, and Tok::adj for the next one
+struct LexState { u32 pos, end, al, attr; u8 alv, pack, pd, pad; u64 pst; }; // between two pieces of text: where to go on, where the last token ended, and pending attributes / #pragma pack state
 struct Lexer : Core {
     // Reads the text from in.pos to `to` and returns how many tokens it has. They are written from tok[k] on if `write`.
     // The last one may go on after `to`; `out` says where the next piece really begins.
     NI u32 piece(const LexState& in, u32 to, LexState& out, u32 k, bool write) const {
-        const char* s = D->src; const u32 n = D->nsrc, k0 = k; u32 i = in.pos, end = in.end; u8 al = (u8)in.al;
-        auto put = [&](u8 kind, u32 off, u32 len, u64 h) { if (write) { Tok& t = D->tok[k]; t.kind = kind; t.off = off; t.len = len; t.h = h; t.match = t.encl = 0; t.adj = (u8)((off == end) | al); } al = 0; end = off + len; };
+        const char* s = D->src; const u32 n = D->nsrc, k0 = k; u32 i = in.pos, end = in.end; u8 al = (u8)in.al, alv = in.alv, pack = in.pack, pd = in.pd; u32 attr = in.attr; u64 pst = in.pst;
+        auto put = [&](u8 kind, u32 off, u32 len, u64 h) { if (write) { Tok& t = D->tok[k]; t.kind = kind; t.off = off; t.len = len; t.h = h; t.match = t.encl = 0; t.adj = (u8)((off == end) | al); t.pack = pack; t.align = alv; t.attr = attr; } al = 0; alv = 0; attr = 0; end = off + len; };
         while (i < to) {
             char c = s[i];
             if (c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { i++; continue; }
             if (c == '/' && s[i + 1] == '/') { while (i < n && s[i] != '\n') i++; continue; }
             if (c == '/' && s[i + 1] == '*') { i += 2; while (i < n && !(s[i] == '*' && s[i + 1] == '/')) i++; i += 2; continue; }
-            if (c == '#') { while (i < n && s[i] != '\n') i++; continue; } // #line and #pragma left by the preprocessor
+            if (c == '#') { u32 e = i; while (e < n && s[e] != '\n') e++; win_pragma_pack(s, i, e, pack, pd, pst); i = e < n ? e + 1 : n; continue; } // #line and #pragma left by the preprocessor
             const u32 b = i;
             if (c_digit(c) || (c == '.' && c_digit(s[i + 1]))) {
                 while (c_name(s[i]) || s[i] == '.' || (s[i] == '\'' && c_name(s[i + 1])) || ((s[i] == '+' || s[i] == '-') && (s[i - 1] == 'e' || s[i - 1] == 'E' || s[i - 1] == 'p') && !(s[b] == '0' && (s[b + 1] | 32) == 'x' && s[i - 1] != 'p'))) i++;
@@ -35,8 +36,14 @@ struct Lexer : Core {
                 }
                 const bool prefix = (s[i] == '"' || s[i] == '\'') && (h == h_L || h == h_u8 || h == h_u || h == h_U);
                 if (!prefix) {
-                    if (h == h___pragma || h == h___declspec || h == h___attribute__ || h == h__Pragma || h == h_alignas) { // carries no meaning here
-                        u32 q = i; while (s[q] == ' ' || s[q] == '(') q++; if (h == h_alignas || (h == h___declspec && s[q] == 'a' && s[q + 1] == 'l' && s[q + 2] == 'i')) al = 2;
+                    if (h == h___declspec) { // keep align(N) and uuid("...") for the next token; the rest carries no meaning here
+                        u32 q = i; while (q < n && (s[q] == ' ' || s[q] == '\t')) q++;
+                        u32 e = q; if (q < n && s[q] == '(') { u32 d = 0; for (; e < n; e++) { if (s[e] == '(') d++; else if (s[e] == ')' && !--d) { e++; break; } } } else e = i;
+                        u8 av = 0; u32 uu = 0; win_scan_declspec(s, b, e, av, uu);
+                        if (av) { if (av > alv) alv = av; al = 2; } if (uu) attr = uu;
+                        i = e; continue;
+                    }
+                    if (h == h___pragma || h == h___attribute__ || h == h__Pragma) { // carries no meaning here
                         u32 d = 0; for (; i < n; i++) { if (s[i] == '(') d++; else if (s[i] == ')' && !--d) { i++; break; } } continue;
                     }
                     if (h == h___cdecl || h == h___stdcall || h == h___fastcall || h == h___vectorcall || h == h___thiscall || h == h___clrcall || h == h___ptr64 || h == h___ptr32 || h == h___unaligned || h == h___restrict || h == h___w64 || h == h___extension__) continue;
@@ -57,7 +64,7 @@ struct Lexer : Core {
             i += l; put(T_P, b, l, h);
             k++;
         }
-        out = LexState{ i, end, al }; return k - k0;
+        out = LexState{ i, end, (u32)al, attr, alv, pack, pd, 0, pst }; return k - k0;
     }
 };
 
@@ -153,11 +160,18 @@ struct Index : Core {
         ent(f, w); return p;
     }
     NI u32 klass(u32 p, Ent c, Where& w, bool& defined) { // p at class, struct or union
-        const u32 key = p; defined = false; c.kind = E_CLASS; c.type = key; if (isk(p, h_union)) c.flags |= F_UNION; if (tk(p).adj & 2 || tk(p + 1).adj & 2) c.flags |= F_ALIGNED; p++;
-        if (isp(p, '{')) { c.name = 0; c.h = mix(0xA0A0, p); }
+        const u32 key = p; defined = false; c.kind = E_CLASS; c.type = key; if (isk(p, h_union)) c.flags |= F_UNION;
+        if (tk(key).adj & 2) c.flags |= F_ALIGNED; if (tk(key).align > c.align) c.align = tk(key).align; if (tk(key).attr) c.bits = tk(key).attr;
+        p++;
+        while (isk(p, h_alignas) && isp(p + 1, '(')) {
+            if (tk(p).adj & 2) c.flags |= F_ALIGNED; if (tk(p).align > c.align) c.align = tk(p).align; if (tk(p).attr) c.bits = tk(p).attr;
+            if (!c.win) c.win = p; p = tk(p + 1).match + 1;
+        }
+        if (isp(p, '{')) { c.name = 0; c.h = mix(0xA0A0, p); if (tk(p).attr) c.bits = tk(p).attr; if (tk(p).align > c.align) c.align = tk(p).align; }
         else {
             while (isid(p) && isp(p + 1, COLONS)) p += 2; // A::B: a nested class defined outside
             if (!isid(p)) return key;
+            if (tk(p).adj & 2) c.flags |= F_ALIGNED; if (tk(p).align > c.align) c.align = tk(p).align; if (tk(p).attr) c.bits = tk(p).attr;
             c.name = p; c.h = tk(p).h; p++;
             if (isp(p, '<')) { const u32 a = angles(p); if (!a) return key; c.kind = E_SPEC; c.decl = p; p = a; }
             if (isk(p, h_final) && !isp(p + 1, ';')) { c.flags |= F_FINAL; p++; }
@@ -244,12 +258,20 @@ struct Index : Core {
             e.flags |= F_FRIEND; p++; u32 q = p; while (tk(q).kind != T_EOF && !isp(q, ';') && !isp(q, '{')) q = skip(q);
             if (!isp(q, '{')) return q + 1; // only gives access, which is not checked
         }
-        for (; is_spec(p); p++) {
+        for (;;) {
+            if (isk(p, h_alignas) && isp(p + 1, '(')) {
+                if (!e.win) e.win = p; if (tk(p).align > e.align) e.align = tk(p).align;
+                p = tk(p + 1).match + 1; continue;
+            }
+            if (!is_spec(p)) break;
+            if (tk(p).align > e.align) e.align = tk(p).align;
             const u64 h = tk(p).h;
             e.flags |= h == h_static ? F_STATIC : h == h_extern ? F_EXTERN : h == h_virtual ? F_VIRTUAL : h == h_explicit ? F_EXPLICIT : h == h_constexpr ? F_CONSTEXPR | F_INLINE : h == h_inline ? F_INLINE : h == h_mutable ? F_MUTABLE : 0;
             if (h == h_explicit && isp(p + 1, '(')) { e.flags &= ~F_EXPLICIT; e.aux = p + 2; p = tk(p + 1).match; } // explicit(condition)
+            p++;
         }
         e.type = p; bool defined = false;
+        if (tk(e.type).align > e.align) e.align = tk(e.type).align;
         u32 q = p; while (isk(q, h_const) || isk(q, h_volatile)) q++;
         if (isk(q, h_class) || isk(q, h_struct) || isk(q, h_union)) { Ent c = e; if (td) c.flags &= ~F_ALIAS; const u32 r = klass(q, c, w, defined); if (defined) p = r; }
         else if (isk(q, h_enum)) { const u32 r = enumeration(q, e, w, defined); if (defined) p = r; }
@@ -275,6 +297,7 @@ struct Index : Core {
             // The name is the last word before one of ( ; = { , : [
             for (; tk(q).kind != T_EOF; q++) {
                 if (isid(q)) {
+                    if (isk(q, h_alignas) && isp(q + 1, '(')) { if (!e.win) e.win = q; if (tk(q).align > e.align) e.align = tk(q).align; q = tk(q + 1).match; continue; }
                     const u64 h = tk(q).h;
                     if (h == h_operator) {
                         Ent f = e; f.name = q; q++;
