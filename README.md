@@ -2,7 +2,12 @@
 
 # gpu2exe
 
-Built on [gpucc](https://github.com/kklemon/gpucc) by kklemon.
+> **C++ preview:** As far as I know, the first compiler to translate C++ into machine code on a GPU. Early prototype:
+> it supports a small part of C++, goes through C on the GPU, and links on the CPU. Built on
+> [gpucc](https://github.com/kklemon/gpucc) by kklemon.
+>
+> This preview is the start, not the end: the goal is complete C++ on the GPU, and work on it continues now.
+> See the [roadmap](#roadmap).
 
 **gpu2exe compiles C and a subset of C++ on an NVIDIA GPU into native Windows x64 programs.**
 
