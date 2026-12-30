@@ -3,9 +3,11 @@
 Shared Windows named kernel mutexes (released by the kernel if a runner is
 killed, so they cannot go stale):
 
-    gpu2exe_gpu_global   GPU test runs (one per machine)
-    gpu2exe_nvcc_global  nvcc/ptxas builds (one per machine)
-    gpu2exe_ws_<hash>    one guarded run per workspace
+    <tool>_gpu_global     GPU test runs (one per machine)
+    <tool>_nvcc_global   nvcc/ptxas builds (one per machine)
+    <tool>_ws_<hash>     one guarded run per workspace
+
+<tool> is toolchain_paths.tool_name() (default: gpu2exe).
 
 Every guarded run holds the workspace mutex first, then the machine-wide mutex
 for its kind. The workspace mutex keeps building and testing the same checkout
@@ -38,10 +40,18 @@ import sys
 import tempfile
 import time
 
-GLOBAL_NAMES = {
-    "gpu": "gpu2exe_gpu_global",
-    "nvcc": "gpu2exe_nvcc_global",
-}
+import toolchain_paths
+
+
+def global_names():
+    prefix = toolchain_paths.tool_name()
+    return {
+        "gpu": prefix + "_gpu_global",
+        "nvcc": prefix + "_nvcc_global",
+    }
+
+
+GLOBAL_NAMES = global_names()
 
 WAIT_OBJECT_0 = 0x00000000
 WAIT_ABANDONED = 0x00000080
@@ -69,12 +79,12 @@ def _normalize_workspace(path):
 
 def workspace_mutex_name(workspace):
     digest = hashlib.sha256(_normalize_workspace(workspace).encode("utf-8")).hexdigest()
-    return "gpu2exe_ws_" + digest[:16]
+    return toolchain_paths.tool_name() + "_ws_" + digest[:16]
 
 
 def receipt_path(mutex_name):
     digest = hashlib.sha256(mutex_name.encode("utf-8")).hexdigest()
-    return os.path.join(tempfile.gettempdir(), "gpu2exe_guard_%s.json" % digest[:16].lower())
+    return os.path.join(tempfile.gettempdir(), toolchain_paths.tool_name() + "_guard_%s.json" % digest[:16].lower())
 
 
 def read_receipt(mutex_name):
@@ -169,7 +179,7 @@ class Guard:
     """Holds the workspace and machine-wide kernel mutexes for a guarded run."""
 
     def __init__(self, kind, workspace, no_global_guard=False, label=None, timeout=None, quiet=False):
-        if kind not in GLOBAL_NAMES:
+        if kind not in global_names():
             raise ValueError("unknown guard kind: %r" % (kind,))
         self.kind = kind
         self.workspace = workspace
@@ -190,7 +200,7 @@ class Guard:
         if self.workspace:
             self._acquire(workspace_mutex_name(self.workspace))
         if not self.no_global_guard:
-            self._acquire(GLOBAL_NAMES[self.kind])
+            self._acquire(global_names()[self.kind])
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -212,7 +222,7 @@ def acquire(kind, workspace=None, no_global_guard=False, label=None, timeout=Non
 
 def _main(argv=None):
     parser = argparse.ArgumentParser(description="Run a command while holding gpu2exe concurrency guards.")
-    parser.add_argument("--kind", choices=sorted(GLOBAL_NAMES), required=True, help="gpu for GPU runs, nvcc for builds")
+    parser.add_argument("--kind", choices=sorted(global_names()), required=True, help="gpu for GPU runs, nvcc for builds")
     parser.add_argument("--workspace", default=None, help="workspace root for the per-workspace guard")
     parser.add_argument("--no-global-guard", action="store_true", help="skip the machine-wide mutex")
     parser.add_argument("--label", default=None, help="runner name recorded in the lock receipt")

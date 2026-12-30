@@ -12,7 +12,10 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-GPU2EXE = ROOT / "build" / "gpu2exe.exe"
+sys.path.insert(0, str(ROOT / "scripts"))
+import toolchain_paths
+
+GPU2EXE = toolchain_paths.exe_path(ROOT / "build")
 VSWHERE = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
 COUNT = 4000
 rng = random.Random(int(sys.argv[1]) if len(sys.argv) > 1 else 1)

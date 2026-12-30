@@ -7,6 +7,9 @@
   repository, so all commands in the README work in it. Output: build\gpu2exe-<Version>-windows-x64.zip
 .PARAMETER SkipBuild
   Packs what is in build now, for example after running the tests on it.
+.PARAMETER ExeName
+  Base name of the built executable and runtime library (default: gpu2exe, which packs
+  build\gpu2exe.exe and build\gpu2exe_rt.lib).
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.0
 #>
@@ -14,6 +17,7 @@ param(
     [Parameter(Mandatory)][string]$Version,
     [string]$Arch = "sm_75,sm_86,sm_120",
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
+    [string]$ExeName = "gpu2exe",
     [switch]$SkipBuild
 )
 $ErrorActionPreference = "Stop"
@@ -21,18 +25,18 @@ $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build"
 if (-not $SkipBuild) {
     $env:NVCC_APPEND_FLAGS = "--threads $(($Arch -split ',').Count)" # the generations at the same time
-    & (Join-Path $PSScriptRoot "build_windows.ps1") -Arch $Arch -Jobs $Jobs -Clean
+    & (Join-Path $PSScriptRoot "build_windows.ps1") -Arch $Arch -Jobs $Jobs -Clean -ExeName $ExeName
     & (Join-Path $root "cxx\build.ps1") -Arch $Arch
     if ($LASTEXITCODE -ne 0) { throw "The C++ front end was not built" }
 }
-$programs = "gpu2exe.exe", "gpu2exe_rt.lib", "front.exe" | ForEach-Object { Join-Path $build $_ }
+$programs = "$ExeName.exe", "${ExeName}_rt.lib", "front.exe" | ForEach-Object { Join-Path $build $_ }
 # The folders of this computer do not belong in a public file.
 foreach ($f in $programs) {
     if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)).IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
         throw "$f contains the path of your user folder"
     }
 }
-$name = "gpu2exe-$Version-windows-x64"
+$name = "$ExeName-$Version-windows-x64"
 $out = Join-Path $build $name
 $zip = "$out.zip"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }

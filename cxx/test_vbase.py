@@ -13,8 +13,11 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BUILD = HERE.parent / "build"
+ROOT = HERE.parent
+BUILD = ROOT / "build"
 WORK = BUILD / "vbase"
+sys.path.insert(0, str(ROOT / "scripts"))
+import toolchain_paths
 
 
 def msvc_env():
@@ -54,7 +57,7 @@ def reference(src, env):
 
 def ours(src, env):
     front = BUILD / "front.cpu.exe"
-    gpu2exe = BUILD / "gpu2exe.exe"
+    gpu2exe = toolchain_paths.exe_path(BUILD)
     pre = WORK / f"{src.stem}.i"
     c = WORK / f"{src.stem}.c"
     exe = WORK / f"{src.stem}.exe"
@@ -79,7 +82,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
-    for f in (BUILD / "front.cpu.exe", BUILD / "gpu2exe.exe"):
+    for f in (BUILD / "front.cpu.exe", toolchain_paths.exe_path(BUILD)):
         if not f.exists():
             print("missing %s" % f, file=sys.stderr)
             return 2

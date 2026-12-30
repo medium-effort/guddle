@@ -18,6 +18,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 BUILD = ROOT / "build"
 sys.path.insert(0, str(ROOT / "scripts"))
+import toolchain_paths
 
 
 def msvc_env():
@@ -53,7 +54,7 @@ int other() { return twice(3) + add(1, 3) + shared_data; }
 
 def main():
     front = BUILD / "front.cpu.exe"
-    gpu2exe = BUILD / "gpu2exe.exe"
+    gpu2exe = toolchain_paths.exe_path(BUILD)
     for f in (front, gpu2exe):
         if not f.exists():
             print("missing %s" % f, file=sys.stderr)

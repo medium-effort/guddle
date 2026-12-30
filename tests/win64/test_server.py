@@ -14,7 +14,10 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-GPU2EXE = ROOT / "build" / "gpu2exe.exe"
+sys.path.insert(0, str(ROOT / "scripts"))
+import toolchain_paths
+
+GPU2EXE = toolchain_paths.exe_path(ROOT / "build")
 TESTS = pathlib.Path(__file__).resolve().parent
 
 

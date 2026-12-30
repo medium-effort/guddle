@@ -20,8 +20,10 @@ import sys
 import tempfile
 import time
 
+import toolchain_paths
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-GPU2EXE = ROOT / "build" / "gpu2exe.exe"
+GPU2EXE = toolchain_paths.exe_path(ROOT / "build")
 HELLO = '#include <stdio.h>\nint main(void) { printf("Hello, world!\\n"); return 0; }\n'
 MBED_CONFIG = "#undef MBEDTLS_HAVE_ASM\n#undef MBEDTLS_AESNI_C\n#undef MBEDTLS_PADLOCK_C\n"
 MBED_MAIN = """#include <stdio.h>

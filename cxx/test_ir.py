@@ -21,6 +21,7 @@ BUILD = ROOT / "build"
 WORK = BUILD / "cxx_ir"
 sys.path.insert(0, str(ROOT / "scripts"))
 import gpu_guard
+import toolchain_paths
 DEFAULT_TESTS = ["a_overload", "b_class", "c_raii", "e_template", "f_smart", "g_gen20", "u_arrays", "zb_win_abi"]
 
 
@@ -63,7 +64,7 @@ def reference(src, env):
 
 def ours(src, env):
     front = BUILD / "front.cpu.exe"
-    gpu2exe = BUILD / "gpu2exe.exe"
+    gpu2exe = toolchain_paths.exe_path(BUILD)
     for suffix in (".i", ".gxir", ".ir.exe", ".ir.obj"):
         (WORK / f"{src.stem}{suffix}").unlink(missing_ok=True)
     pre = WORK / f"{src.stem}.i"
@@ -97,7 +98,7 @@ def main():
     ap.add_argument("--all", action="store_true", help="run every non-x_ test (experimental)")
     ap.add_argument("--no-global-guard", action="store_true", help="skip the machine-wide GPU guard mutex")
     a = ap.parse_args()
-    for f in (BUILD / "front.cpu.exe", BUILD / "gpu2exe.exe"):
+    for f in (BUILD / "front.cpu.exe", toolchain_paths.exe_path(BUILD)):
         if not f.exists():
             print("missing %s" % f, file=sys.stderr)
             return 2

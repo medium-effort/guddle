@@ -16,6 +16,8 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import toolchain_paths
 
 
 def info_archs(file):
@@ -86,8 +88,8 @@ def borrowed(code):
 
 
 def main():
-    file = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "build" / "gpu2exe.exe")
-    default = pathlib.Path(file).resolve() == (ROOT / "build" / "gpu2exe.exe").resolve()
+    file = sys.argv[1] if len(sys.argv) > 1 else str(toolchain_paths.exe_path(ROOT / "build"))
+    default = pathlib.Path(file).resolve() == toolchain_paths.exe_path(ROOT / "build").resolve()
     archs = info_archs(file) if default else None
     if archs is None:
         try:

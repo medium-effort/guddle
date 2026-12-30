@@ -33,13 +33,14 @@ Per-TU outcomes are appended to a shared JSONL state file (default
 Run the driver with --summary at the end of the build to print counts,
 fallback reasons and timing:
 
-  python scripts/gpu2exe_driver.py --fallback-msvc --state-file build/state.jsonl <cl args>
-  python scripts/gpu2exe_driver.py --summary --state-file build/state.jsonl
+  python scripts/compiler_driver.py --fallback-msvc --state-file build/state.jsonl <cl args>
+  python scripts/compiler_driver.py --summary --state-file build/state.jsonl
 
 Tool discovery: --gpu2exe / --front / --cl, then environment variables
-GPU2EXE / GPU2EXE_FRONT / GPU2EXE_CL, then build/gpu2exe.exe and
-build/front.cpu.exe next to this repository, then PATH. A tool path ending in
-.py is run with the current Python interpreter (useful for unit tests).
+GPU2EXE / GPU2EXE_FRONT / GPU2EXE_CL, then build/gpu2exe.exe (or the
+toolchain name from toolchain_paths.py) and build/front.cpu.exe next to
+this repository, then PATH. A tool path ending in .py is run with the
+current Python interpreter (useful for unit tests).
 
 The driver works from any current directory. Temporary files are created in
 the system temporary directory (TEMP/TMP) and removed after every TU. If
@@ -60,6 +61,8 @@ import sys
 import tempfile
 import time
 from collections import Counter
+
+import toolchain_paths
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_CPU_O2_TUS = ("bler_conditioner.cpp", "gdeflate_compress_avx2_msvc.c", "GDeflateCompress.cpp")
@@ -835,11 +838,12 @@ def output_path_for(source, out_spec, source_count):
 
 
 def build_tools(opts):
+    exe_name = toolchain_paths.exe_name()
     gpu2exe = resolve_tool(
         opts.get("gpu2exe"),
         ("GPU2EXE", "GPU2EXE_EXE"),
-        ("build/gpu2exe.exe", "gpu2exe.exe"),
-        ("gpu2exe.exe", "gpu2exe"),
+        ("build/" + exe_name, exe_name),
+        (exe_name, os.path.splitext(exe_name)[0]),
     )
     front = resolve_tool(
         opts.get("front"),
@@ -983,7 +987,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
         if not gpu_fail_reason and kind == "c":
             if gpu_path is None:
                 gpu_fail_reason = "gpu2exe_missing"
-                gpu_fail_log = "gpu2exe.exe not found"
+                gpu_fail_log = "%s not found" % toolchain_paths.exe_name()
             else:
                 cmd = tool_command(gpu_path) + ["-c", source, "-o", gpu_obj]
                 cmd += translate_gpu_c_flags(base_flags)
@@ -1013,7 +1017,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                     gpu_fail_log = result["log"]
                 elif gpu_path is None:
                     gpu_fail_reason = "gpu2exe_missing"
-                    gpu_fail_log = "gpu2exe.exe not found"
+                    gpu_fail_log = "%s not found" % toolchain_paths.exe_name()
                 else:
                     cmd = tool_command(gpu_path) + [
                         "-c",
@@ -1044,7 +1048,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                     gpu_fail_log = result["log"]
                 elif gpu_path is None:
                     gpu_fail_reason = "gpu2exe_missing"
-                    gpu_fail_log = "gpu2exe.exe not found"
+                    gpu_fail_log = "%s not found" % toolchain_paths.exe_name()
                 else:
                     cmd = tool_command(gpu_path) + ["-c", c_path, "-o", gpu_obj]
                     result = run_gpu_tool(gpu_path, cmd, opts["gpu_timeout"], opts, env)

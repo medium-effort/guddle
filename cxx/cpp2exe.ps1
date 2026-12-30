@@ -6,10 +6,12 @@
   cxx\cpp2exe.ps1 hello.cpp -o hello.exe
 .PARAMETER KeepC
   Keeps the C code next to the program, as <name>.gpu.c.
+.PARAMETER ExeName
+  Base name of the compiler executable in build (default: gpu2exe).
 #>
-param([Parameter(Mandatory)][string]$Source, [Alias("o")][string]$Out, [switch]$KeepC)
+param([Parameter(Mandatory)][string]$Source, [Alias("o")][string]$Out, [switch]$KeepC, [string]$ExeName = "gpu2exe")
 $root = Split-Path -Parent $PSScriptRoot
-$front = Join-Path $root "build\front.exe"; $gpu2exe = Join-Path $root "build\gpu2exe.exe"
+$front = Join-Path $root "build\front.exe"; $gpu2exe = Join-Path $root "build\$ExeName.exe"
 foreach ($x in $front, $gpu2exe) { if (-not (Test-Path $x)) { Write-Host "Missing $x. Build it first, see README.md."; exit 2 } }
 if (-not (Test-Path $Source)) { Write-Host "Cannot find $Source"; exit 2 }
 if (-not $Out) { $Out = [IO.Path]::ChangeExtension($Source, ".exe") }

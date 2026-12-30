@@ -24,6 +24,10 @@
   Rebuild just these units (e.g. main,host_coff) and link with the existing objects of the
   others. For quick host-side changes; run a normal build before relying on the result.
 
+.PARAMETER ExeName
+  Base name of the built executable and runtime library (default: gpu2exe, which produces
+  build\gpu2exe.exe and build\gpu2exe_rt.lib).
+
 .PARAMETER NoGlobalGuard
   Skip the machine-wide nvcc guard mutex (the workspace guard is still held).
 
@@ -36,6 +40,7 @@ param(
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
     [string]$BuildDir = "build",
     [string[]]$Only,
+    [string]$ExeName = "gpu2exe",
     [switch]$NoGlobalGuard
 )
 $ErrorActionPreference = "Stop"
@@ -54,6 +59,7 @@ if (-not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
     if ($PSBoundParameters.ContainsKey("Jobs")) { $guardArgs += @("-Jobs", [string]$Jobs) }
     if ($PSBoundParameters.ContainsKey("BuildDir")) { $guardArgs += @("-BuildDir", $BuildDir) }
     if ($Only) { $guardArgs += @("-Only", ($Only -join ",")) }
+    if ($PSBoundParameters.ContainsKey("ExeName")) { $guardArgs += @("-ExeName", $ExeName) }
     & python @guardArgs
     exit $LASTEXITCODE
 }
@@ -221,7 +227,7 @@ foreach ($e in $procs) {
 if ($failed.Count -gt 0) { throw "Compilation failed: $($failed -join ', ') (full logs in build\*.log)" }
 
 $objs = $units | ForEach-Object { "`"$(Join-Path $build "$($_.name).obj")`"" }
-$exe = Join-Path $build "gpu2exe.exe"
+$exe = Join-Path $build "$ExeName.exe"
 if (Test-Path $exe) {
     Start-Process $exe "--server-stop" -Wait -WindowStyle Hidden  # a running background process locks the file
     for ($i = 0; $i -lt 50 -and (Test-Path $exe); $i++) { try { Remove-Item $exe } catch { Start-Sleep -Milliseconds 100 } }
@@ -239,6 +245,6 @@ foreach ($f in Get-ChildItem (Join-Path $root "runtime") -Filter *.c) {
     $rtObjs += Split-Path -Leaf $o
 }
 Push-Location $build # the library remembers the path of each file it is given
-try { & lib.exe /nologo "/out:gpu2exe_rt.lib" @rtObjs; $code = $LASTEXITCODE } finally { Pop-Location }
+try { & lib.exe /nologo "/out:${ExeName}_rt.lib" @rtObjs; $code = $LASTEXITCODE } finally { Pop-Location }
 if ($code -ne 0) { throw "lib.exe failed" }
 Write-Host "Built $exe"

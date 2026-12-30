@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-DRIVER = ROOT / "scripts" / "gpu2exe_driver.py"
+DRIVER = ROOT / "scripts" / "compiler_driver.py"
 PY = sys.executable
 
 FAKE_TOOL = r'''import json
@@ -178,7 +178,8 @@ class Harness:
         for key in ("GPU2EXE", "GPU2EXE_EXE", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE",
                     "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE",
                     "GPU2EXE_STATE_FILE", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS",
-                    "GPU2EXE_GUARD_HELD"):
+                    "GPU2EXE_GUARD_HELD", "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME",
+                    "GPU2EXE_RT_LIB_NAME"):
             env.pop(key, None)
         env["TEMP"] = str(self.tmp)
         env["TMP"] = str(self.tmp)

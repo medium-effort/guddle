@@ -12,9 +12,11 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests" / "win64"
-GPU2EXE = ROOT / "build" / "gpu2exe.exe"
 sys.path.insert(0, str(ROOT / "scripts"))
 import gpu_guard
+import toolchain_paths
+
+GPU2EXE = toolchain_paths.exe_path(ROOT / "build")
 
 # A plain environment: no developer prompt and no other settings may be needed.
 ENV = {k: v for k, v in os.environ.items() if k.upper() not in

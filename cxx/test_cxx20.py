@@ -15,9 +15,12 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BUILD = HERE.parent / "build"
+ROOT = HERE.parent
+BUILD = ROOT / "build"
 WORK = BUILD / "cxx20"
 TESTS = HERE / "tests_cxx20"
+sys.path.insert(0, str(ROOT / "scripts"))
+import toolchain_paths
 
 
 def msvc_env():
@@ -63,7 +66,7 @@ def ours(src, front, flags, env):
     code, out, err = run([front, *flags, pre, c])
     if code or not c.exists():
         return None, (out + err).decode("utf-8", "replace").strip()[:300]
-    code, out, err = run([BUILD / "gpu2exe.exe", c, "-o", exe, "-llibcpmt"], env)
+    code, out, err = run([toolchain_paths.exe_path(BUILD), c, "-o", exe, "-llibcpmt"], env)
     if not exe.exists():
         return None, "gpu2exe: " + (out + err).decode("utf-8", "replace").strip()[:300]
     rc, sout, serr = run([exe])

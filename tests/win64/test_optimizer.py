@@ -15,7 +15,10 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-GPU2EXE = pathlib.Path(os.environ.get("GPU2EXE_TEST", ROOT / "build" / "gpu2exe.exe"))
+sys.path.insert(0, str(ROOT / "scripts"))
+import toolchain_paths
+
+GPU2EXE = pathlib.Path(os.environ.get("GPU2EXE_TEST", toolchain_paths.exe_path(ROOT / "build")))
 FUNCS = 30
 
 INTS = {"signed char": (8, 1), "unsigned char": (8, 0), "short": (16, 1), "unsigned short": (16, 0), "int": (32, 1),
@@ -346,7 +349,7 @@ def main():
         for s in seeds:
             obj = next(f"o/{n}" for n in (f"p{s}.obj", f"p{s}.o") if (tmp / "o" / n).exists())
             for o, exe in ((f"p{s}.obj", f"ref{s}.exe"), (obj, f"gpu{s}.exe")):
-                jobs.append(subprocess.Popen([*link, o, ROOT / "build/gpu2exe_rt.lib", f"/out:{exe}"], cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+                jobs.append(subprocess.Popen([*link, o, toolchain_paths.rt_lib_path(ROOT / "build"), f"/out:{exe}"], cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
         for j in jobs:
             out = j.communicate()[0]
             if j.returncode:
