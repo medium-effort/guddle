@@ -169,11 +169,11 @@ struct Front {
         file = path; char b[65536]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) text.append(b, n); fclose(f);
         text += "\ntemplate <class... T> struct __gpu2exe_caps {}; template <class H> struct __gpu2exe_caps<H> { H h; }; template <class H, class N, class... T> struct __gpu2exe_caps<H, N, T...> { H h; __gpu2exe_caps<N, T...> t; };\n"; // what lambdas capture
         // Functions of Microsoft's C++ library that would throw an exception. Exceptions are not supported yet: these print the message and stop the program.
-        std::string stops; for (const char* f : { "_Xlength_error", "_Xout_of_range", "_Xinvalid_argument", "_Xruntime_error", "_Xoverflow_error" }) if (text.find(std::string(f) + "(") != std::string::npos) stops += std::string("[[noreturn]] void ") + f + "(const char* m) { ::__gpu2exe_stop(m); }\n";
-        if (text.find("_Xbad_alloc(") != std::string::npos) stops += "[[noreturn]] void _Xbad_alloc() { ::__gpu2exe_stop(\"bad allocation\"); }\n";
-        if (text.find(" _Raise_handler;") != std::string::npos) stops += "_Prhand _Raise_handler = nullptr;\n";
-        if (text.find("_Xbad_function_call(") != std::string::npos) stops += "[[noreturn]] void _Xbad_function_call() { ::__gpu2exe_stop(\"bad function call\"); }\n";
-        if (!stops.empty()) text += "extern \"C\" int _write(int, const void*, unsigned int); extern \"C\" void abort(); inline void __gpu2exe_stop(const char* m) { unsigned int n = 0; while (m[n]) n++; _write(2, m, n); _write(2, \"\\n\", 1); ::abort(); }\nnamespace std { " + stops + "}\n";
+        std::string stops; for (const char* f : { "_Xlength_error", "_Xout_of_range", "_Xinvalid_argument", "_Xruntime_error", "_Xoverflow_error" }) if (text.find(std::string(f) + "(") != std::string::npos) stops += std::string("static void ") + f + "(const char* m) { ::__gpu2exe_stop(m); }\n";
+        if (text.find("_Xbad_alloc(") != std::string::npos) stops += "static void _Xbad_alloc() { ::__gpu2exe_stop(\"bad allocation\"); }\n";
+        if (text.find(" _Raise_handler;") != std::string::npos) stops += "static _Prhand _Raise_handler = nullptr;\n";
+        if (text.find("_Xbad_function_call(") != std::string::npos) stops += "static void _Xbad_function_call() { ::__gpu2exe_stop(\"bad function call\"); }\n";
+        if (!stops.empty()) text += "extern \"C\" int _write(int, const void*, unsigned int); extern \"C\" void abort(); static inline void __gpu2exe_stop(const char* m) { unsigned int n = 0; while (m[n]) n++; _write(2, m, n); _write(2, \"\\n\", 1); ::abort(); }\nnamespace std { " + stops + "}\n";
         h.nsrc = (u32)text.size(); text.append(16, '\0'); const u32 u = h.nsrc / 16 + 4096;
         h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u + 65536; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1 << 18; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1; h.stack = stack ? stack : m.cpu ? 4 * STACK : STACK; h.cap_memo = s / 2 + 100000; // room for every thread to add one more after the table is half full
         char* src = m.alloc<char>(text.size()); m.put(src, text.data(), text.size()); h.src = src;
@@ -291,9 +291,27 @@ struct Front {
     }
     bool compile(std::string& out) {
         const std::vector<Ent> e = m.read(h.ent, count(C_ENT)); std::vector<Inst> seed(1); u32 mn = 0;
+        struct FileMark { size_t pos; std::string name; };
+        std::vector<FileMark> marks;
+        for (size_t i = 0; i < text.size();) {
+            size_t z = text.find('\n', i); if (z == std::string::npos) z = text.size();
+            if (text.compare(i, 6, "#line ") == 0) {
+                const size_t q = text.find('"', i), r = text.rfind('"', z);
+                if (q != std::string::npos && r != std::string::npos && r < z && q < r) marks.push_back({ i, text.substr(q + 1, r - q - 1) });
+            }
+            i = z + 1;
+        }
+        const std::string main_file = marks.empty() ? std::string() : (marks[0].pos == 0 ? marks[0].name : file);
+        auto in_main_file = [&](u32 tok) -> bool {
+            if (marks.empty()) return true;
+            Tok t; m.get(&t, h.tok + tok, 1);
+            auto it = std::upper_bound(marks.begin(), marks.end(), (size_t)t.off, [](size_t off, const FileMark& a) { return off < a.pos; });
+            if (it == marks.begin()) return true;
+            --it; return it->name == main_file;
+        };
         for (u32 i = 0; i < e.size(); i++) { // where to start: main, and whatever else must be right
             const Ent& x = e[i]; if (x.parent >= 0 || (x.flags & (F_TEMPLATE | F_INLINE | F_CONSTEXPR | F_FULLSPEC))) continue; Inst n{};
-            if (x.flags & F_LAMBDA) continue; if (x.kind == E_FUNC && x.body && !(x.flags & F_STATIC)) n.ent = (i32)i; else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) n.ent = (i32)i | EMIT; else continue; if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size(); seed.push_back(n);
+            if (x.flags & F_LAMBDA) continue; if (x.kind == E_FUNC && x.body && !(x.flags & F_STATIC)) { if (!in_main_file(x.body)) continue; n.ent = (i32)i; } else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) { if (!in_main_file(x.name)) continue; n.ent = (i32)i | EMIT; } else continue; if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size(); seed.push_back(n);
         }
         const bool lib = !mn; // library/TU mode: emit all externally visible definitions without main
         if (lib && export_all) { // also emit out-of-line member definitions and static member variables defined in this TU
@@ -309,24 +327,6 @@ struct Front {
                 i32 cc = c; for (i32 k = cx.find(cx.en(c).scope, cx.en(c).h); k >= 0; k = cx.en(k).next) if (cx.en(k).kind == E_CLASS && cx.en(k).body) { cc = k; break; }
                 u32 own = cx.en(cc).parent >= 0 ? self(self, cx.en(cc).parent) : 0;
                 u32 t = cx.mk(K_CLASS, (u32)cc, 0, 0, own); ctype[cc] = t; return t;
-            };
-            struct FileMark { size_t pos; std::string name; };
-            std::vector<FileMark> marks;
-            for (size_t i = 0; i < text.size();) {
-                size_t z = text.find('\n', i); if (z == std::string::npos) z = text.size();
-                if (text.compare(i, 6, "#line ") == 0) {
-                    const size_t q = text.find('"', i), r = text.rfind('"', z);
-                    if (q != std::string::npos && r != std::string::npos && r < z && q < r) marks.push_back({ i, text.substr(q + 1, r - q - 1) });
-                }
-                i = z + 1;
-            }
-            const std::string main_file = marks.empty() ? std::string() : (marks[0].pos == 0 ? marks[0].name : file);
-            auto in_main_file = [&](u32 tok) -> bool {
-                if (marks.empty()) return true;
-                Tok t; m.get(&t, h.tok + tok, 1);
-                auto it = std::upper_bound(marks.begin(), marks.end(), (size_t)t.off, [](size_t off, const FileMark& a) { return off < a.pos; });
-                if (it == marks.begin()) return true;
-                --it; return it->name == main_file;
             };
             std::vector<u8> seeded(e.size(), 0); for (u32 k = 1; k < seed.size(); k++) if (seed[k].ent >= 0 && (u32)seed[k].ent < e.size()) seeded[(u32)seed[k].ent] = 1;
             for (u32 ci = 0; ci < e.size(); ci++) {

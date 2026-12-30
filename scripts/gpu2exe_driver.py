@@ -10,7 +10,8 @@ Routes each translation unit through the GPU compiler when it can handle it:
   * Unsupported TUs automatically fall back to cl.exe /c, unless --strict
     (or --no-fallback) is given.
   * TUs named in CPU_O2_TUS / --cpu-o2-list (default: bler_conditioner.cpp,
-    gdeflate_compress_avx2_msvc.c; values are comma/semicolon/whitespace
+    gdeflate_compress_avx2_msvc.c, GDeflateCompress.cpp; values are
+    comma/semicolon/whitespace
     separated or a .txt/@file list) bypass the GPU and are compiled straight
     with cl.exe /O2. Incoming /Od, /O1, /O2, /Ox, /Os, /Ot flags are replaced
     by /O2 while /arch:AVX2 and other codegen flags are preserved.
@@ -61,7 +62,7 @@ import time
 from collections import Counter
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-DEFAULT_CPU_O2_TUS = ("bler_conditioner.cpp", "gdeflate_compress_avx2_msvc.c")
+DEFAULT_CPU_O2_TUS = ("bler_conditioner.cpp", "gdeflate_compress_avx2_msvc.c", "GDeflateCompress.cpp")
 GPU_CRASH_CODES = (3221226505, -1073740791, 3221225477, -1073741819)
 COFF_MACHINE_X64 = 0x8664
 
