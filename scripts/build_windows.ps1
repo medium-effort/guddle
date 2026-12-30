@@ -93,11 +93,14 @@ $common = $target + @("-std=c++17",
             "-diag-suppress=177,550")
 # -rdc=true compiles each shared helper function once. Without it ptxas compiles a private copy
 # for every kernel that calls it, on one processor core: 9 minutes instead of 20 seconds.
-$gpu = @("-rdc=true")
-if ($Jobs -gt 1) { $gpu += "--split-compile=$Jobs" }
+$split = @(if ($Jobs -gt 1) { "--split-compile=$Jobs" })
+$parse = $split + @("-rdc=true", "-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2,--device-function-maxrregcount=64")
 $units = @(
-    @{ name = "frontend"; flags = @("-O3", "--ptxas-options=-O3") },
-    @{ name = "arch_d";   flags = $gpu + @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2,--device-function-maxrregcount=64") },
+    @{ name = "frontend"; flags = $split + @("-O3", "--ptxas-options=-O3") },
+    @{ name = "arch_d"; flags = $parse },
+    @{ name = "read_decls"; flags = $parse },
+    @{ name = "parse_to_ir_plain"; flags = $parse },
+    @{ name = "parse_to_ir_asm"; flags = $parse },
     @{ name = "optimize"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "inline_calls"; flags = @("-O3", "--ptxas-options=-O3") },
     @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") },

@@ -8,8 +8,10 @@ gpucc's documentation of the original design is in [upstream](upstream/README.md
 
 | File in `src` | What it does | Build time |
 |---|---|---:|
-| `frontend.cu`, `gpu_preprocess.cuh`, `gpu_lexer.cuh` | preprocessor and lexer | 1.7 min |
-| `arch_d.cu`, `gpu_func_codegen.cuh`, `gpu_parse_lean.cuh` | declarations, parser, intermediate code | 2.3 min |
+| `frontend.cu`, `gpu_preprocess.cuh`, `gpu_lexer.cuh` | preprocessor and lexer | 80 s |
+| `read_decls.cu`, `gpu_decl_pass.cuh` | types, declarations, values of global variables | 60 s |
+| `parse_to_ir_plain.cu`, `parse_to_ir_asm.cu`, `parse_to_ir.cuh`, `gpu_func_codegen.cuh` | functions to intermediate code; two versions, without and with inline assembly | 45 s |
+| `arch_d.cu`, `gpu_parse_lean.cuh` | runs all steps, leaves out unused and duplicate functions, a fast parser for simple functions | 55 s |
 | `inline_calls.cu` | places small functions at their calls | 20 s |
 | `optimize.cu` | optimizer, machine code | 50 s |
 | `main.cu`, `host_vfs.hpp` | command line, reading files | 20 s |
@@ -17,7 +19,7 @@ gpucc's documentation of the original design is in [upstream](upstream/README.md
 | `host_info.cpp` | `--info`: details of the computer, for reports | seconds |
 | `host_coff.cpp`, `host_link.cpp`, `host_asm_emit.hpp` | object files, linking, inline assembly | seconds |
 
-The parts compile at the same time, so a full build takes about 2 minutes. To rebuild only some of them:
+These are the times of one part on its own. All of them compile at the same time, and a full build takes about 2 minutes. To rebuild only some of them:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only optimize,main"
@@ -26,16 +28,20 @@ powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only o
 `-Arch sm_75,sm_86,sm_120` makes one program for RTX 20 to 50 cards. `scripts/package_release.ps1` does that and packs a zip
 that works without the CUDA Toolkit.
 
-`-Only` does not notice changed headers. `gpu_ir.cuh` and `gpu_x86_enc.cuh` are used by `arch_d`, `inline_calls` and `optimize`,
-`common.cuh` by all.
+`-Only` does not notice changed headers. `gpu_ir.cuh` and `gpu_x86_enc.cuh` are used by `arch_d`, `read_decls`,
+`parse_to_ir_plain`, `parse_to_ir_asm`, `inline_calls` and `optimize`, `common.cuh` by all.
 
 ## CUDA settings that matter
 
 Found by measuring, with CUDA 12.8 on one RTX 3060 Ti:
 
-- **`arch_d` needs `-rdc=true`.** Otherwise ptxas compiles a copy of the parser for every kernel that uses it. Together
+- **`arch_d`, `read_decls` and `parse_to_ir_*` need `-rdc=true`.** Otherwise ptxas compiles a copy of the parser for every kernel that uses it. Together
   with `--split-compile` and `--device-function-maxrregcount=64`, a build takes 2 minutes instead of 10.
 - **`frontend` must not use `-rdc=true`:** compiling it then never finishes.
+- **Functions for the card in shared headers are `inline`, not `static`.** With `static`, every `.cu` file adds its own copy to
+  the program, and gpu2exe starts about 12 ms later.
+- **Splitting `frontend.cu` did not help.** Three files instead of one took 3 seconds off a full build of 2 minutes, because the
+  6 processor cores are busy already.
 - **Share the work between the 32 lanes of a warp, and check that it is really shared.** For a while, one lane of
   the optimizer did nearly all the work on large functions. Nothing looked wrong, but it was four times slower. Timing
   each step with `clock64()` showed it.
