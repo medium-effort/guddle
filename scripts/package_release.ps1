@@ -20,6 +20,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build"
 if (-not $SkipBuild) {
+    $env:NVCC_APPEND_FLAGS = "--threads $(($Arch -split ',').Count)" # the generations at the same time
     & (Join-Path $PSScriptRoot "build_windows.ps1") -Arch $Arch -Jobs $Jobs -Clean
     & (Join-Path $root "cxx\build.ps1") -Arch $Arch
     if ($LASTEXITCODE -ne 0) { throw "The C++ front end was not built" }
