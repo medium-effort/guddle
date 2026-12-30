@@ -1,11 +1,16 @@
 // Converts the ELF64 relocatable objects built on the GPU into COFF (.obj) for Windows linkers.
 // Machine code is copied unchanged; sections, symbols and relocations are rewritten, and unwind
 // data (.pdata/.xdata) is added for every function with the standard frame-pointer prologue.
+// ELF STB_WEAK definitions (inline/template/constexpr and __attribute__((weak))) become COFF
+// COMDAT sections (IMAGE_COMDAT_SELECT_ANY), so lld-link/link discard duplicates across TUs.
 #include "host_coff.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <set>
+#include <utility>
 
 namespace host_coff {
 
@@ -16,6 +21,7 @@ template <typename T> inline void put(std::vector<uint8_t>& b, T v) {
 }
 
 enum : uint16_t { REL_ADDR64 = 1, REL_ADDR32 = 2, REL_ADDR32NB = 3, REL_REL32 = 4 };
+enum : uint8_t { COMDAT_SELECT_NODUPLICATES = 1, COMDAT_SELECT_ANY = 2, COMDAT_SELECT_ASSOCIATIVE = 5 };
 
 struct Reloc { uint32_t off, sym; uint16_t type; };
 struct Section {
@@ -23,6 +29,18 @@ struct Section {
     uint32_t flags = 0, bss_size = 0;
     std::vector<uint8_t> data;
     std::vector<Reloc> relocs;
+    bool comdat = false;
+    uint8_t comdat_sel = 0;
+    uint16_t assoc_sec = 0;
+    int32_t coff_sec_sym = 0;
+};
+
+struct ElfSymInfo {
+    std::string name;
+    uint8_t type = 0, bind = 0;
+    uint16_t shndx = 0;
+    uint64_t value = 0, size = 0;
+    int32_t split_csec = 0; // COFF section number of the COMDAT copy, 0 if not split
 };
 
 bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::string& err) {
@@ -71,6 +89,102 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         if (exec && text_no == 0) text_no = map[i];
     }
 
+    uint32_t symtab = 0;
+    for (uint32_t i = 1; i < shnum; i++) if (sh[i].type == 2) { symtab = i; break; }
+    if (!symtab) return fail("no symbol table");
+    const uint32_t nelf = (uint32_t)(sh[symtab].size / 24);
+    // Headers declare far more functions than a program uses. Unlike ELF linkers, Windows linkers
+    // insist on resolving every undefined symbol in the table, so keep only the referenced ones.
+    std::vector<uint8_t> used(nelf, 0);
+    for (uint32_t i = 1; i < shnum; i++) {
+        if (sh[i].type != 4 || sh[i].info >= shnum || !map[sh[i].info]) continue;
+        for (uint64_t k = 0; k + 24 <= sh[i].size; k += 24) {
+            const uint32_t sym = get<uint32_t>(d + sh[i].off + k + 12);
+            if (sym < nelf) used[sym] = 1;
+        }
+    }
+    std::vector<ElfSymInfo> es(nelf);
+    for (uint32_t k = 0; k < nelf; k++) {
+        const uint8_t* s = d + sh[symtab].off + (uint64_t)k * 24;
+        es[k].type = s[4] & 15; es[k].bind = s[4] >> 4;
+        es[k].shndx = get<uint16_t>(s + 6);
+        es[k].value = get<uint64_t>(s + 8);
+        es[k].size = get<uint64_t>(s + 16);
+        if (k) es[k].name = str(sh[symtab].link, get<uint32_t>(s));
+    }
+
+    // Function extents: the GPU ELF builder leaves st_size 0, so a function ends where the next
+    // one in the same section starts (or at the end of the section for the last one).
+    std::vector<uint64_t> func_end(nelf, 0);
+    std::vector<std::vector<uint32_t>> funcs_by_shndx(shnum);
+    for (uint32_t k = 1; k < nelf; k++) {
+        if (es[k].type == 2 && es[k].shndx != 0 && es[k].shndx < shnum && map[es[k].shndx])
+            funcs_by_shndx[es[k].shndx].push_back(k);
+    }
+    for (uint32_t si = 1; si < shnum; si++) {
+        auto& v = funcs_by_shndx[si];
+        if (v.empty()) continue;
+        std::sort(v.begin(), v.end(), [&](uint32_t a, uint32_t b) {
+            return es[a].value != es[b].value ? es[a].value < es[b].value : a < b;
+        });
+        const Section& base = secs[(size_t)map[si] - 1];
+        const uint64_t base_size = base.bss_size ? base.bss_size : base.data.size();
+        for (size_t i = 0; i < v.size(); i++) {
+            const uint32_t k = v[i];
+            if (es[k].value >= base_size) continue;
+            if (es[k].size > 0) {
+                uint64_t e = es[k].value + es[k].size;
+                if (e > base_size) e = base_size;
+                func_end[k] = e;
+                continue;
+            }
+            uint64_t e = base_size;
+            for (size_t j = i + 1; j < v.size(); j++)
+                if (es[v[j]].value > es[k].value) { e = es[v[j]].value; break; }
+            func_end[k] = e;
+        }
+    }
+
+    // Split each defined STB_WEAK function/object into its own COMDAT section (ANY).
+    // A COMDAT section is discarded as a unit, so a weak symbol must not share its section.
+    struct SplitRange { int base_coff; uint64_t start, end; int new_csec; };
+    std::vector<SplitRange> splits;
+    std::set<std::pair<int, uint64_t>> split_seen;
+    for (uint32_t k = 1; k < nelf; k++) {
+        if (es[k].bind != 2) continue; // STB_WEAK
+        if (es[k].type != 1 && es[k].type != 2) continue;
+        if (es[k].shndx == 0 || es[k].shndx >= shnum || !map[es[k].shndx]) continue;
+        const int base_no = map[es[k].shndx];
+        const Section& base = secs[(size_t)base_no - 1];
+        const uint64_t base_size = base.bss_size ? base.bss_size : base.data.size();
+        const uint64_t start = es[k].value;
+        if (start >= base_size) continue;
+        uint64_t len = 0;
+        if (es[k].type == 2) {
+            if (es[k].size > 0) len = es[k].size;
+            else if (func_end[k] > start) len = func_end[k] - start;
+        } else {
+            len = es[k].size;
+            if (!len) len = base_size - start;
+        }
+        if (start + len > base_size) len = base_size - start;
+        if (!len) continue;
+        // A weak alias shares its target's address; splitting it would create a second copy
+        // instead of an alias, so leave it as a plain symbol.
+        if (!split_seen.insert({base_no, start}).second) continue;
+        Section c;
+        c.name = base.name;
+        c.flags = base.flags | 0x00001000u; // IMAGE_SCN_LNK_COMDAT
+        c.comdat = true;
+        c.comdat_sel = COMDAT_SELECT_ANY;
+        if (base.bss_size) c.bss_size = (uint32_t)len;
+        else c.data.assign(base.data.begin() + (size_t)start, base.data.begin() + (size_t)(start + len));
+        secs.push_back(std::move(c));
+        const int new_no = (int)secs.size();
+        splits.push_back({base_no, start, start + len, new_no});
+        es[k].split_csec = new_no;
+    }
+
     // Symbols. Index 0 stays a placeholder so ELF symbol i maps to sym_no[i].
     std::vector<uint8_t> syms, strtab(4, 0);
     uint32_t nsyms = 0;
@@ -86,22 +200,27 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         put(syms, value); put(syms, sec); put(syms, type); put(syms, cls); put(syms, aux);
         return nsyms++;
     };
-    uint32_t symtab = 0;
-    for (uint32_t i = 1; i < shnum; i++) if (sh[i].type == 2) { symtab = i; break; }
-    if (!symtab) return fail("no symbol table");
-    const uint32_t nelf = (uint32_t)(sh[symtab].size / 24);
-    // Headers declare far more functions than a program uses. Unlike ELF linkers, Windows linkers
-    // insist on resolving every undefined symbol in the table, so keep only the referenced ones.
-    std::vector<uint8_t> used(nelf, 0);
-    for (uint32_t i = 1; i < shnum; i++) {
-        if (sh[i].type != 4 || sh[i].info >= shnum || !map[sh[i].info]) continue;
-        for (uint64_t k = 0; k + 24 <= sh[i].size; k += 24) {
-            const uint32_t sym = get<uint32_t>(d + sh[i].off + k + 12);
-            if (sym < nelf) used[sym] = 1;
-        }
-    }
+    struct AuxPatch { size_t off; int16_t sec_no; };
+    std::vector<AuxPatch> aux_patches;
+    // Section symbol with a COMDAT auxiliary record. Returns the COFF symbol index.
+    auto add_comdat_sec_sym = [&](int16_t sec_no, uint8_t selection, uint16_t number, uint32_t length) -> int32_t {
+        const int32_t idx = (int32_t)add_sym(secs[(size_t)sec_no - 1].name, 0, sec_no, 0, 3, 1);
+        const size_t aux_at = syms.size();
+        put(syms, length);
+        put(syms, (uint16_t)0); // NumberOfRelocations patched after all relocations are known
+        put(syms, (uint16_t)0);
+        put(syms, (uint32_t)0);
+        put(syms, number);
+        put(syms, selection); // Selection byte
+        put(syms, (uint8_t)0); // bReserved
+        put(syms, (uint16_t)0); // HighNumber
+        nsyms++;
+        aux_patches.push_back({aux_at, sec_no});
+        return idx;
+    };
+
     std::vector<uint32_t> sym_no(nelf, 0);
-    struct Func { int sec; uint32_t start, end; };
+    struct Func { int sec; uint32_t start, end; bool skip; };
     std::vector<Func> funcs;
     std::string directives; // read by the linker
     for (uint32_t k = 0; k < nelf; k++) {
@@ -109,7 +228,7 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         const uint8_t type = s[4] & 15, bind = s[4] >> 4;
         const uint32_t shndx = get<uint16_t>(s + 6);
         const uint64_t value = get<uint64_t>(s + 8), sz = get<uint64_t>(s + 16);
-        std::string nm = str(sh[symtab].link, get<uint32_t>(s));
+        std::string nm = es[k].name;
         if (k == 0) { add_sym(".null", 0, -1, 0, 3); continue; } // link.exe crashes on empty names
         if (type == 4) { sym_no[k] = add_sym(".file", 0, -2, 0, 3); continue; }
         if (type == 3) { // section symbol
@@ -129,6 +248,23 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         }
         const int no = shndx < shnum ? map[shndx] : 0;
         if (!no) { sym_no[k] = add_sym(nm, 0, -1, 0, 3); continue; }
+        if (es[k].split_csec) {
+            const int sc = es[k].split_csec;
+            Section& cs = secs[(size_t)sc - 1];
+            if (!cs.coff_sec_sym) {
+                const uint32_t len = cs.bss_size ? cs.bss_size : (uint32_t)cs.data.size();
+                cs.coff_sec_sym = add_comdat_sec_sym((int16_t)sc, COMDAT_SELECT_ANY, 0, len);
+            }
+            sym_no[k] = add_sym(nm, 0, (int16_t)sc, type == 2 ? 0x20 : 0, 2);
+            if (type == 2) {
+                // Actual function lives in the COMDAT section; leave a boundary marker in the
+                // original section so neighbouring functions keep correct unwind extents.
+                funcs.push_back({sc, 0, 0, false});
+                funcs.push_back({no, (uint32_t)value, 0, true});
+            }
+            if (s[5] & 0x80) directives += " /EXPORT:" + nm + (type == 2 ? "" : ",DATA");
+            continue;
+        }
         // `int x;` in several files is one variable, as with Microsoft's compiler. Only variables without a value are in .bss.
         // The linker aligns a common variable by its size, so not in files that ask for more, see tu_note_align.
         if (bind == 1 && type != 2 && sz && !(s[5] & 0x80) && sh[shndx].align <= 16 && secs[no - 1].name == ".bss") {
@@ -136,22 +272,30 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
             continue;
         }
         sym_no[k] = add_sym(nm, (uint32_t)value, (int16_t)no, type == 2 ? 0x20 : 0, bind ? 2 : 3);
-        if (type == 2) funcs.push_back({no, (uint32_t)value, 0});
+        if (type == 2) funcs.push_back({no, (uint32_t)value, 0, false});
         if (s[5] & 0x80) directives += " /EXPORT:" + nm + (type == 2 ? "" : ",DATA"); // __declspec(dllexport)
     }
 
     for (uint32_t i = 1; i < shnum; i++) {
         if (sh[i].type != 4 || sh[i].info >= shnum || !map[sh[i].info]) continue;
-        Section& t = secs[map[sh[i].info] - 1];
+        const int base_no = map[sh[i].info];
         const uint32_t n = (uint32_t)(sh[i].size / 24);
-        t.relocs.reserve(n);
         for (uint32_t k = 0; k < n; k++) {
             const uint8_t* r = d + sh[i].off + (uint64_t)k * 24;
             const uint64_t off = get<uint64_t>(r), info = get<uint64_t>(r + 8);
             const int64_t add = get<int64_t>(r + 16);
             const uint32_t type = (uint32_t)info, sym = (uint32_t)(info >> 32);
             if (type == 0) continue;
-            if (sym >= nelf || off + (type == 1 ? 8 : 4) > t.data.size()) {
+            Section* t = &secs[(size_t)base_no - 1];
+            uint64_t doff = off;
+            for (const SplitRange& sr : splits) {
+                if (sr.base_coff == base_no && off >= sr.start && off < sr.end) {
+                    t = &secs[(size_t)sr.new_csec - 1];
+                    doff = off - sr.start;
+                    break;
+                }
+            }
+            if (sym >= nelf || doff + (type == 1 ? 8 : 4) > t->data.size()) {
                 std::string fn = "?";
                 for (uint32_t j = 1; j < nelf; j++) { // name the function so the message is useful
                     const uint8_t* q = d + sh[symtab].off + (uint64_t)j * 24;
@@ -159,18 +303,18 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
                     if ((q[4] & 15) == 2 && get<uint16_t>(q + 6) == sh[i].info && off >= v && off < v + get<uint64_t>(q + 16))
                         fn = str(sh[symtab].link, get<uint32_t>(q));
                 }
-                return fail("damaged relocation in " + t.name + ", function " + fn + ": offset " + std::to_string(off) + " of " +
-                            std::to_string(t.data.size()) + ", type " + std::to_string(type) + ", symbol " +
+                return fail("damaged relocation in " + t->name + ", function " + fn + ": offset " + std::to_string(off) + " of " +
+                            std::to_string(t->data.size()) + ", type " + std::to_string(type) + ", symbol " +
                             std::to_string(sym) + " of " + std::to_string(nelf));
             }
-            uint8_t* at = t.data.data() + off;
+            uint8_t* at = t->data.data() + doff;
             uint16_t ct;
             if (type == 1) { memcpy(at, &add, 8); ct = REL_ADDR64; }
             else {
                 int64_t v = add;
                 if (type == 2 || type == 4) { v += 4; ct = REL_REL32; }            // PC32, PLT32
                 else if (type == 9 || type == 41 || type == 42) {                  // GOTPCREL*: mov -> lea
-                    if (off < 2 || at[-2] != 0x8B) return fail("unsupported GOT access");
+                    if (doff < 2 || at[-2] != 0x8B) return fail("unsupported GOT access");
                     at[-2] = 0x8D; v += 4; ct = REL_REL32;
                 } else if (type == 10 || type == 11) ct = REL_ADDR32;
                 else return fail("unsupported relocation type " + std::to_string(type));
@@ -178,7 +322,7 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
                 if (v32 != v) return fail("relocation addend out of range");
                 memcpy(at, &v32, 4);
             }
-            t.relocs.push_back({(uint32_t)off, sym_no[sym], ct});
+            t->relocs.push_back({(uint32_t)doff, sym_no[sym], ct});
         }
     }
 
@@ -197,15 +341,43 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         funcs[i].end = last ? (uint32_t)secs[funcs[i].sec - 1].data.size() : funcs[i + 1].start;
     }
     Section pdata;
-    std::vector<uint32_t> sec_sym(secs.size() + 1, 0);
+    std::map<int, uint32_t> sec_sym;
     for (const Func& f : funcs) {
-        const Section& s = secs[f.sec - 1];
-        if (f.end > s.data.size() || f.end - f.start < 4 || memcmp(s.data.data() + f.start, PROLOGUE, 4) != 0) continue;
-        if (!sec_sym[f.sec]) sec_sym[f.sec] = add_sym(s.name, 0, (int16_t)f.sec, 0, 3);
+        if (f.skip) continue;
+        const int fsec = f.sec;
+        const bool is_comdat = secs[(size_t)fsec - 1].comdat;
+        if (f.end > secs[(size_t)fsec - 1].data.size() || f.end - f.start < 4 ||
+            memcmp(secs[(size_t)fsec - 1].data.data() + f.start, PROLOGUE, 4) != 0) continue;
+        if (is_comdat) {
+            // Unwind sections for a COMDAT function are associative with the function section.
+            Section x;
+            x.name = ".xdata"; x.flags = 0x40300040u | 0x00001000u;
+            x.data.assign(UNWIND, UNWIND + 8);
+            x.comdat = true; x.comdat_sel = COMDAT_SELECT_ASSOCIATIVE; x.assoc_sec = (uint16_t)fsec;
+            secs.push_back(std::move(x));
+            const int xno = (int)secs.size();
+            secs[(size_t)xno - 1].coff_sec_sym = add_comdat_sec_sym((int16_t)xno, COMDAT_SELECT_ASSOCIATIVE,
+                                                                    (uint16_t)fsec, 8);
+            const uint32_t text_sym = (uint32_t)secs[(size_t)fsec - 1].coff_sec_sym;
+            Section pd;
+            pd.name = ".pdata"; pd.flags = 0x40300040u | 0x00001000u;
+            put(pd.data, 0u); put(pd.data, (uint32_t)(f.end - f.start)); put(pd.data, 0u);
+            pd.relocs.push_back({0, text_sym, REL_ADDR32NB});
+            pd.relocs.push_back({4, text_sym, REL_ADDR32NB});
+            pd.relocs.push_back({8, (uint32_t)secs[(size_t)xno - 1].coff_sec_sym, REL_ADDR32NB});
+            pd.comdat = true; pd.comdat_sel = COMDAT_SELECT_ASSOCIATIVE; pd.assoc_sec = (uint16_t)fsec;
+            secs.push_back(std::move(pd));
+            const int pdno = (int)secs.size();
+            secs[(size_t)pdno - 1].coff_sec_sym = add_comdat_sec_sym((int16_t)pdno, COMDAT_SELECT_ASSOCIATIVE,
+                                                                     (uint16_t)fsec, 12);
+            continue;
+        }
+        if (!sec_sym.count(fsec))
+            sec_sym[fsec] = add_sym(secs[(size_t)fsec - 1].name, 0, (int16_t)fsec, 0, 3);
         const uint32_t at = (uint32_t)pdata.data.size();
         put(pdata.data, f.start); put(pdata.data, f.end); put(pdata.data, (uint32_t)0);
-        pdata.relocs.push_back({at, sec_sym[f.sec], REL_ADDR32NB});
-        pdata.relocs.push_back({at + 4, sec_sym[f.sec], REL_ADDR32NB});
+        pdata.relocs.push_back({at, sec_sym[fsec], REL_ADDR32NB});
+        pdata.relocs.push_back({at + 4, sec_sym[fsec], REL_ADDR32NB});
         pdata.relocs.push_back({at + 8, 0, REL_ADDR32NB}); // .xdata symbol, filled in below
     }
     if (!pdata.data.empty()) {
@@ -223,6 +395,13 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         x.name = ".drectve"; x.flags = 0x00100A00u;
         x.data.assign(directives.begin(), directives.end());
         secs.push_back(std::move(x));
+    }
+    // Fill in NumberOfRelocations in each COMDAT section auxiliary record now that all
+    // relocations (including associative unwind sections) are known.
+    for (const AuxPatch& ap : aux_patches) {
+        const uint32_t rc = (uint32_t)secs[(size_t)ap.sec_no - 1].relocs.size();
+        const uint16_t r16 = rc > 0xFFFFu ? 0xFFFFu : (uint16_t)rc;
+        memcpy(syms.data() + ap.off + 4, &r16, 2);
     }
     if (secs.size() > 0x7FFF) return fail("too many sections");
 

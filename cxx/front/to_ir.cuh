@@ -162,7 +162,7 @@ struct Symbol {
     std::string bytes; // raw data bytes for string/guid/global symbols
     uint32_t size = 0;
     uint32_t align = 1;
-    uint32_t flags = 0; // bit 0: defined in this object, bit 1: external linkage
+    uint32_t flags = 0; // bit 0: defined in this object, bit 1: external linkage, bit 2: weak/linkonce (COMDAT)
     bool fixed = false;
     std::vector<DataReloc> relocs;
 };
@@ -385,6 +385,16 @@ private:
             } else if (s.kind == SYM_DATA) {
                 if (s.bytes.empty() && s.size == 0) { s.size = 8; s.align = 8; }
                 if (!s.flags) s.flags = 1;
+                if ((s.flags & 1) && s.inst < D->cnt[C_INST] && s.name.find('@') != std::string::npos) {
+                    const Inst& I = D->inst[s.inst];
+                    u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
+                    if (ent < D->cnt[C_ENT]) {
+                        const Ent& e = D->ent[ent];
+                        if (!(e.flags & (F_STATIC | F_ANON)) && I.args < Sema::SPECIAL &&
+                            ((e.flags & F_INLINE) || I.args != 0))
+                            s.flags |= 2 | 4; // inline/template variable definition (COMDAT)
+                    }
+                }
             } else if (s.kind == SYM_FUNC) {
                 bool has_body = s.inst < D->cnt[C_INST] && D->inst[s.inst].root != 0;
                 if (has_body) {
@@ -397,7 +407,24 @@ private:
                             if (e.h == h_main && e.scope == GLOBAL && s.name.rfind("main@", 0) == 0) is_main_fn = true;
                         }
                     }
+                    bool weak_def = false;
+                    if (I.args < Sema::SPECIAL && !((u32)I.ent & (u32)EMIT)) {
+                        u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
+                        if (ent < D->cnt[C_ENT]) {
+                            const Ent& e = D->ent[ent];
+                            if (!(e.flags & (F_STATIC | F_ANON))) {
+                                weak_def = (e.flags & (F_INLINE | F_CONSTEXPR)) != 0;
+                                if (I.args != 0) weak_def = true; // template specialization
+                                if (e.parent >= 0 && e.parent < (i32)D->cnt[C_ENT] && e.body) {
+                                    const Ent& pc = D->ent[e.parent];
+                                    if (pc.body && pc.body < D->ntok && e.body > pc.body && e.body < D->tok[pc.body].match)
+                                        weak_def = true; // member function defined inside its class is implicitly inline
+                                }
+                            }
+                        }
+                    }
                     if (is_main_fn) { s.name = "main"; s.flags = 3; }
+                    else if (weak_def) { s.flags = 1 | 2 | 4; }
                     else { s.flags = 1; }
                 } else {
                     s.name = external_func_name(s.inst);

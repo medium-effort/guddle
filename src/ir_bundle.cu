@@ -156,7 +156,7 @@ bool build_elf(const std::vector<BSymbol>& syms,
                 int fj = func_of_sym[i];
                 if (fj < 0) { err = "ir-bundle: defined function symbol has no lowered code: " + s.name; return false; }
                 e.shndx = 1; e.value = jobs[(size_t)fj].code_off; e.size = jobs[(size_t)fj].code_len;
-                e.bind = (s.flags & 2) ? 1 : 0;
+                e.bind = (s.flags & 4) ? 2 : ((s.flags & 2) ? 1 : 0);
             } else {
                 e.shndx = 0; e.bind = 1;
             }
@@ -168,7 +168,7 @@ bool build_elf(const std::vector<BSymbol>& syms,
                 e.shndx = place[i].shndx; e.value = place[i].value;
                 e.size = s.kind == 2 ? s.bytes.size() : (s.size ? s.size : 1);
                 if (s.kind == 2 && s.bytes.empty()) e.size = 1;
-                e.bind = (s.flags & 2) ? 1 : 0;
+                e.bind = (s.flags & 4) ? 2 : ((s.flags & 2) ? 1 : 0);
             }
         } else if (s.kind == 3) { // SYM_LIBRARY
             e.type = 2; e.shndx = 0; e.bind = 1;

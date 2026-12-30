@@ -255,6 +255,14 @@ def run_checks():
         (d / "fine.c").write_text(NOT_ERRORS)
         (d / "one.c").write_text("#include <stdio.h>\nint two(void);\nint main(void) { printf(\"%d\\n\", two()); return 0; }\n")
         (d / "two.c").write_text("int two(void) { return 42; }\n")
+        weak_defs = ("int helper(int);\n"
+                     "__attribute__((weak)) int shared_fn(int x) { return helper(x) * 3 + 1; }\n"
+                     "__attribute__((weak)) int shared_data = 40;\n")
+        (d / "weak1.c").write_text(weak_defs + "int from_one(void) { return shared_fn(2) + shared_data; }\n")
+        (d / "weak2.c").write_text(weak_defs + "int from_two(void) { return shared_fn(2) + shared_data; }\n")
+        (d / "weak_main.c").write_text("#include <stdio.h>\nint from_one(void); int from_two(void);\n"
+                                       "int helper(int x) { return x + 1; }\n"
+                                       "int main(void) { printf(\"%d %d\\n\", from_one(), from_two()); return 0; }\n")
         (d / "wild").mkdir()
         for f in ("one.c", "two.c"):
             (d / "wild" / f).write_text((d / f).read_text())
@@ -282,6 +290,7 @@ def run_checks():
             (builds, d, "valid code gives no errors", ["fine.c", "-O2", "-Wall"], "fine.exe", [], "2 1 3 4 8 @`#error\n"),
             (builds, d, "two files", ["one.c", "two.c", "-o", "both.exe"], "both.exe", [], "42\n"),
             (builds, d, "a variable declared in two files", ["shared1.c", "shared2.c", "-o", "shared.exe"], "shared.exe", [], "6 7 3 5\n"),
+            (builds, d, "weak duplicate definitions (COMDAT)", ["weak1.c", "weak2.c", "weak_main.c", "-o", "weak.exe"], "weak.exe", [], "50 50\n"),
             (builds, d, "wildcard", ["wild/*.c", "-o", "wild.exe"], "wild.exe", [], "42\n"),
             (builds, d, "dirent.h", ["dir.c"], "dir.exe", [], "1\n"),
             (builds, d, "Windows API", [str(TESTS / "winapi.c"), "-lws2_32", "-lshlwapi", "-o", "winapi.exe"], "winapi.exe", [],
