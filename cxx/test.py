@@ -2,6 +2,7 @@
 
     python cxx/test.py                    all tests on the GPU
     python cxx/test.py --cpu templates    tests with "templates" in the name, front end on the CPU
+    python cxx/test.py --cpu --order 1    the CPU does the work backwards (2: mixed), as a GPU might
 
 Files named x_* are not valid C++: both compilers must reject them.
 """
@@ -41,10 +42,11 @@ def reference(src, env):
 
 
 def ours(src, front, flags, env):
-    c, exe = WORK / f"{src.stem}.c", WORK / f"{src.stem}.exe"
+    name = src.stem + (f".order{flags[-1]}" if "--order" in flags else "")
+    c, exe = WORK / f"{name}.c", WORK / f"{name}.exe"
     c.unlink(missing_ok=True), exe.unlink(missing_ok=True)
     if front.stem.startswith("front"):  # the new front end reads Microsoft's headers, after cl has preprocessed them
-        pre = WORK / f"{src.stem}.i"
+        pre = WORK / f"{name}.i"
         p = subprocess.run(["cl", "/nologo", "/std:c++17", "/D_HAS_EXCEPTIONS=0", "/EP", str(src)], cwd=WORK, env=env, capture_output=True, timeout=60)
         pre.write_bytes(p.stdout)
         src = pre
@@ -61,24 +63,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("names", nargs="*")
     ap.add_argument("--cpu", action="store_true", help="run the front end on the CPU")
-    ap.add_argument("--front", default="prototype")
+    ap.add_argument("--front", default="front", help="prototype: the first, small front end")
+    ap.add_argument("--order", default="0", choices=["0", "1", "2"], help="with --cpu: 1 does the work backwards, 2 mixed")
     a = ap.parse_args()
+    flags = (["--cpu"] if a.cpu else []) + (["--order", a.order] if a.order != "0" else [])
     WORK.mkdir(parents=True, exist_ok=True)
     front = BUILD / f"{a.front}.exe"
     if a.cpu and (BUILD / f"{a.front}.cpu.exe").exists():
         front = BUILD / f"{a.front}.cpu.exe"
     print(f"testing {front.name}{' --cpu' if a.cpu and not front.stem.endswith('.cpu') else ''}")
     tests = [t for t in sorted((HERE / "tests").glob("*.cpp")) if not a.names or any(n in t.stem for n in a.names)]
-    if a.front == "prototype" and not a.names:  # h_* and later are for the new front end, which is not finished
-        later = [t for t in tests if t.stem[0] >= "h" and not t.stem.startswith("x_")]
-        tests = [t for t in tests if t not in later]
-        print(f"left out: {len(later)} tests for the unfinished new front end")
+    if a.front == "prototype" and not a.names:  # it can only do a_* to g_*
+        tests = [t for t in tests if t.stem[1] == "_" and (t.stem[0] < "h" or t.stem[0] == "x")]
     env = msvc_env()
     os.environ["PATH"] = env.get("Path", env.get("PATH", ""))
     # Two at a time on the GPU: each run reserves over a gigabyte of its memory.
     with cf.ThreadPoolExecutor(5) as cpu, cf.ThreadPoolExecutor(2) as gpu:
         refs = {t: cpu.submit(reference, t, env) for t in tests}
-        mine = {t: gpu.submit(ours, t, front, ["--cpu"] if a.cpu else [], env) for t in tests}
+        mine = {t: gpu.submit(ours, t, front, flags, env) for t in tests}
     bad = 0
     for t in tests:
         want, (got, info) = refs[t].result(), mine[t].result()

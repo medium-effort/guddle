@@ -2,6 +2,7 @@
 // once to count its length and to mark what else it needs, and once more, at its place in the output.
 // Names in the output: C12 struct, t12 other type, f12 function, g12 variable, m12 field, b0 base, v3 local.
 #pragma once
+#include <unordered_set>
 #include "sema.cuh"
 
 struct Out { char* text; u32 *ref, *used, *tag, *depth, *info; };
@@ -32,6 +33,7 @@ struct Print : Sema {
         case K_WCHAR: case K_CHAR16: case K_USHORT: s("unsigned short"); break; case K_SHORT: s("short"); break; case K_INT: s("int"); break; case K_CHAR32: case K_UINT: s("unsigned int"); break; case K_LONG: s("long"); break; case K_ULONG: s("unsigned long"); break;
         case K_LLONG: s("long long"); break; case K_ULLONG: s("unsigned long long"); break; case K_FLOAT: s("float"); break; case K_DOUBLE: case K_LDOUBLE: s("double"); break;
         case K_CLASS: tagname(t); break; case K_ENUM: type(underlying(t)); break; case K_ARR: case K_UARR: case K_FUNC: id('t', t); break;
+        case K_MEMPTR: s(ty(x.a).k == K_FUNC ? "void*" : "int"); break;
         default: err(1, "a type that cannot be written yet"); }
         if (x.k == K_NULLPTR) c('*'); for (u32 i = stars;; i--) { if (i < 8 && vol[i]) s(" volatile"); if (!i) break; c('*'); }
     }
@@ -85,8 +87,16 @@ struct Print : Sema {
         if (I.root || I.args || I.cls || (I.ent & EMIT)) return false; const Ent& x = en(I.ent); if (x.kind != E_FUNC || !(x.flags & F_EXTC)) return false; const char* a[] = { "_Interlocked", "__iso_volatile_", "_BitScan", "_ReadWriteBarrier", "_byteswap_" }; const char* p = D->src + tk(x.name).off;
         for (const char* q : a) { u32 i = 0; while (q[i] && q[i] == p[i]) i++; if (!q[i]) return true; } return false;
     }
+#ifndef __CUDA_ARCH__
+    static std::unordered_set<u32>& once_() { static thread_local std::unordered_set<u32> s; return s; } // a check in the CPU version: an expression with an effect must not be written twice in one function
+    void twice(u32 n) { const Node& x = nd(n); if ((x.op == X_ASSIGN || x.op == X_POST || x.op == X_CALL || (x.op == X_UN && (x.c == P2('+', '+') || x.c == P2('-', '-')))) && !once_().insert(n).second) err(1, "mistake in the compiler: an expression would run twice"); }
+#endif
     NI void expr_(u32 n) {
-        if (low()) { err(1, "nested too deeply"); return; } if (!n) { c('0'); return; } const Node& x = nd(n); if (x.t && !O.text) need(x.t);
+        if (low()) { err(1, "nested too deeply"); return; } if (!n) { c('0'); return; } const Node& x = nd(n);
+#ifndef __CUDA_ARCH__
+        twice(n);
+#endif
+        if (x.t && !O.text) need(x.t);
         switch (x.op) {
         case X_ICE: c('0'); return;
         case X_TYPEID: mark(O.info, x.a); s("(("); type(x.t); s(")&r"); num_(x.a); c(')'); return;
@@ -156,13 +166,14 @@ struct Print : Sema {
     }
     // The name of a type as Microsoft's typeid(T).name() gives it.
     NI void words(const Tok& t) { src(t.off, t.len); }
-    NI void path(i32 e, u32 own) { const Ent& x = en(e); if (own) { class_name(own, false); s("::"); } else if (x.ns >= 0 && x.parent < 0) { path_ns(x.ns); } else if (x.parent >= 0) { path(x.parent, 0); s("::"); } if (x.flags & F_LAMBDA) { s("<lambda_"); num_((u32)e); c('>'); } else words(tk(x.name)); }
+    NI void path(i32 e, u32 own) { const Ent& x = en(e); if (own) { class_name(own, false); s("::"); } else if (x.ns >= 0 && x.parent < 0) { path_ns(x.ns); } else if (x.parent >= 0) { path(x.parent, 0); s("::"); } if ((x.flags & F_LAMBDA) && !x.type) { s("<lambda_"); num_((u32)e); c('>'); } else words(tk(x.name)); }
     NI void path_ns(i32 n) { const Ent& x = en(n); if (x.ns >= 0) path_ns(x.ns); words(tk(x.name)); s("::"); }
     NI void class_name(u32 t, bool key) {
         const Type x = ty(t); const Ent& e = en((i32)x.a); if (key) s(x.k == K_ENUM ? "enum " : (e.flags & F_UNION) ? "union " : (e.flags & F_LAMBDA) || isk(e.type, h_class) ? "class " : "struct "); path((i32)x.a, x.own); if (x.k != K_CLASS || !x.list || (e.flags & F_LAMBDA)) return; c('<'); bool any = false; type_list(x.list, any); if (D_last == '>') c(' '); c('>');
     }
     char D_last;
     NI void type_list(u32 l, bool& any) { for (u32 i = 0; i < ln(l); i++) { const u32 t = li(l, i); if (ty(t).k == K_PACK) { type_list(ty(t).list, any); continue; } if (any) c(','); any = true; type_name(t); } }
+    NI void params_(const Type& f) { bool any = false; if (ln(f.list)) type_list(f.list, any); else if (!(f.n & FF_ELLIPSIS)) s("void"); if (f.n & FF_ELLIPSIS) s(any ? ",..." : "..."); c(')'); }
     NI void type_name(u32 t) {
         if (low()) { err(1, "nested too deeply"); return; } const Type x = ty(t); D_last = 0;
         switch (x.k) {
@@ -170,10 +181,13 @@ struct Print : Sema {
         case K_SHORT: s("short"); return; case K_USHORT: s("unsigned short"); return; case K_INT: s("int"); return; case K_UINT: s("unsigned int"); return; case K_LONG: s("long"); return; case K_ULONG: s("unsigned long"); return; case K_LLONG: s("__int64"); return; case K_ULLONG: s("unsigned __int64"); return;
         case K_FLOAT: s("float"); return; case K_DOUBLE: s("double"); return; case K_LDOUBLE: s("long double"); return; case K_NULLPTR: s("std::nullptr_t"); return;
         case K_CV: type_name(x.a); if (x.n & 1) s(" const"); if (x.n & 2) s(" volatile"); return;
-        case K_PTR: case K_LREF: case K_RREF: if (x.k == K_PTR && ty(nocv(x.a)).k == K_FUNC) { const Type f = ty(nocv(x.a)); type_name(f.a); s(" (__cdecl*)("); bool any = false; if (ln(f.list)) type_list(f.list, any); else s("void"); c(')'); D_last = 0; return; } if (ty(nocv(x.a)).k == K_FUNC || is_arr(x.a)) break; type_name(x.a); s(x.k == K_PTR ? " * __ptr64" : x.k == K_LREF ? " & __ptr64" : " && __ptr64"); return;
+        case K_PTR: case K_LREF: case K_RREF: if (x.k == K_PTR && ty(nocv(x.a)).k == K_FUNC) { const Type f = ty(nocv(x.a)); type_name(f.a); s(" (__cdecl*)("); params_(f); if (f.n & FF_NOEXCEPT) s(" noexcept"); D_last = 0; return; } if (ty(nocv(x.a)).k == K_FUNC || is_arr(x.a)) break; type_name(x.a); s(x.k == K_PTR ? " * __ptr64" : x.k == K_LREF ? " & __ptr64" : " && __ptr64"); return;
+        case K_MEMPTR: { // int (__cdecl C::*)(int)const __ptr64, int C::* __ptr64
+            const Type f = ty(x.a); if (f.k != K_FUNC) { type_name(x.a); c(' '); class_name(x.own, false); s("::* __ptr64"); D_last = 0; return; }
+            type_name(f.a); s(" (__cdecl "); class_name(x.own, false); s("::*)("); params_(f); if (f.n & FF_CONST) s("const"); if (f.n & FF_VOLATILE) s(f.n & FF_CONST ? " volatile" : "volatile"); s(" __ptr64"); if (f.n & FF_LREF) c('&'); if (f.n & FF_RREF) s("&&"); if (f.n & FF_NOEXCEPT) s(" noexcept"); D_last = 0; return; }
         case K_VALUE: if (x.val < 0) c('-'); num_(x.val < 0 ? 0 - (u64)x.val : (u64)x.val); return;
         case K_CLASS: case K_ENUM: class_name(t, true); D_last = x.k == K_CLASS && x.list && !(en((i32)x.a).flags & F_LAMBDA) ? '>' : 0; return;
-        case K_FUNC: { type_name(x.a); s(" __cdecl("); bool any = false; if (ln(x.list)) type_list(x.list, any); else s("void"); c(')'); D_last = 0; return; }
+        case K_FUNC: { type_name(x.a); s(" __cdecl("); params_(x); if (x.n & FF_NOEXCEPT) s(" noexcept"); D_last = 0; return; }
         default: break; }
         err(1, "typeid of this type is not supported yet");
     }
@@ -195,5 +209,9 @@ struct Print : Sema {
         locals_(I.vars); if (mn) s("start_();\n"); stmts(I.root); if (mn) s("return 0;\n"); s("}\n");
     }
     NI void start_line(u32 i) { const Inst& I = D->inst[i]; if (!is_var(I) || I.params != 3) return; if (I.root) { id('i', i); s("();\n"); } if (I.fini) { s("atexit("); id('d', i); s(");\n"); } } // global variables, in the order of the file
-    HD void piece(u32 kind, u32 n) { switch (kind) { case P_TAG: tagname(n); s(";\n"); break; case P_TYPE: define_type(n); break; case P_INFO: info(n); break; case P_PROTO: proto(n); break; case P_BODY: body(n); break; case P_START: start_line(n); break; } }
+    HD void piece(u32 kind, u32 n) {
+#ifndef __CUDA_ARCH__
+        once_().clear();
+#endif
+        switch (kind) { case P_TAG: tagname(n); s(";\n"); break; case P_TYPE: define_type(n); break; case P_INFO: info(n); break; case P_PROTO: proto(n); break; case P_BODY: body(n); break; case P_START: start_line(n); break; } }
 };

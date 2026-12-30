@@ -31,7 +31,7 @@ KW(virtual) KW(void) KW(volatile) KW(wchar_t) KW(while) KW(main) KW(__int64) KW(
 KW(__forceinline) KW(__inline) KW(_Pragma) KW(__cdecl) KW(__stdcall) KW(__fastcall) KW(__vectorcall) KW(__thiscall) KW(__clrcall) KW(__ptr64)
 KW(__ptr32) KW(__unaligned) KW(__restrict) KW(__w64) KW(__extension__) KW(R) KW(LR) KW(u8R) KW(uR) KW(UR) KW(L) KW(u8) KW(u) KW(U) KW(typeid) KW(throw) KW(__underlying_type)
 #undef KW
-static constexpr u64 h_dtor = H("~"), h_ctor = H("(ctor)"), h_inherit = H("(using ctor)"), h_lambda = H("(lambda)"), h_conv = H("(conversion)"), h_op = H("operator");
+static constexpr u64 h_dtor = H("~"), h_ctor = H("(ctor)"), h_inherit = H("(using ctor)"), h_lambda = H("(lambda)"), h_local = H("(local)"), h_guide = H("(guide)"), h_conv = H("(conversion)"), h_op = H("operator");
 HD u64 h_oper(u64 punct) { return mix(h_op, punct); }
 
 enum TokKind : u8 { T_EOF, T_ID, T_NUM, T_STR, T_CHR, T_P };
@@ -94,6 +94,7 @@ enum TypeKind : u32 {
 };
 enum FuncFlags : u32 { FF_ELLIPSIS = 1, FF_NOEXCEPT = 2, FF_CONST = 4, FF_VOLATILE = 8, FF_LREF = 16, FF_RREF = 32 };
 struct Type { u32 k, a, n, own, list, dep; i64 val; };
+static constexpr i32 RESULT = 0x40000000, PICK = 0x10000000; // added to the number of a function: only its return type; of a template: only which specialization fits
 static constexpr i32 EMIT = 0x20000000; // added to the number of a variable: the variable itself, not only its value
 struct Inst { i32 ent; u32 cls, args, ret, status, errtok, on, root, vars, params, sig, fini; const char* msg; }; // one function or variable to write
 enum InstStatus : u32 { I_NEW, I_DONE, I_ERROR, I_DEEP /* no thread has enough room for it */ };

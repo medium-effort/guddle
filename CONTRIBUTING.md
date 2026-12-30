@@ -37,7 +37,7 @@ that two people do not build the same thing.
 You can still work on the C++ front end. It also builds as a normal CPU program, with only Visual Studio and Python:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Name front -HostOnly
+powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -HostOnly
 python cxx\test_meta.py --cpu
 ```
 

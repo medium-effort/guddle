@@ -2,19 +2,23 @@
 
 # gpu2exe
 
-Built on [gpucc](https://github.com/kklemon/gpucc) by kklemon.
+> **C++ preview:** As far as I know, the first compiler to translate C++ into machine code on a GPU. Early prototype:
+> it supports a small part of C++, goes through C on the GPU, and links on the CPU. Built on
+> [gpucc](https://github.com/kklemon/gpucc) by kklemon.
+>
+> This preview is the start, not the end: the goal is complete C++ on the GPU, and work on it continues now.
+> See the [roadmap](#roadmap).
 
 **gpu2exe compiles C and a subset of C++ on an NVIDIA GPU into native Windows x64 programs.**
 
-The experimental C++ compiler can now turn [a program using Microsoft's `<vector>`](cxx/tests/o_vector.cpp)
-into a Windows executable. It also has tests for lambdas, strings, smart pointers and sorting.
-[Try the vector example](cxx/README.md#try-the-vector-example) or see the [roadmap](#roadmap).
+The C++ part is a preview. It compiles small programs that use Microsoft's real `<vector>`, `<string>`, `<map>`,
+`<memory>`, `<algorithm>`, `<functional>` and `<variant>`. `<iostream>` and exceptions do not work yet.
+[Try it](#use-it) or see the [roadmap](#roadmap).
 
 | | State | Command |
 |---|---|---|
 | **[C](#c)** | Compiles real projects such as Lua and SQLite | `gpu2exe hello.c -o hello.exe` |
-| **[C++ preview](#c-preview)** | Default prototype for small programs without the C++ standard library | `cxx\cpp2exe.ps1 hello.cpp -o hello.exe` |
-| **[C++ experimental](cxx/README.md#try-the-vector-example)** | Tests with Microsoft's C++ headers, exceptions off | `python cxx\test.py --front front o_vector` |
+| **[C++](#c-preview)** | Preview: small programs, with much of the standard library | `cxx\cpp2exe.ps1 hello.cpp -o hello.exe` |
 
 > kklemon wrote the original GPU C compiler, from preprocessing to machine code. gpu2exe is an
 > independent project that adds Windows support, optimization and the C++ front ends.
@@ -128,56 +132,50 @@ Details: [docs/c-progress.md](docs/c-progress.md). To work on the compiler yours
 
 ## C++ (preview)
 
-There are two C++ front ends. Both translate C++ to C on the GPU, then gpu2exe compiles the C on the GPU.
-The CPU coordinates the work and links the executable.
+Microsoft's preprocessor puts the headers together on the CPU. The GPU turns the C++ into C, and gpu2exe turns that C into
+machine code, also on the GPU. The CPU coordinates the work and links the program.
 
-- **Default prototype** (`cpp2exe.ps1`) handles small programs with classes, virtual functions, templates,
-  `auto`, range-based `for`, `new` and `delete`. It cannot use the C++ standard library.
-- **Experimental front end** (`front.cu`) handles more of the language, including lambdas and selected
-  standard library examples. Microsoft's `cl` preprocesses the headers on the CPU with exceptions disabled.
-  [Build and test it separately](cxx/README.md#try-the-vector-example).
+**Works in the tests:** classes with several base classes, virtual functions, templates with partial specialization and
+parameter packs, overloads, lambdas, `constexpr`, structured bindings, pointers to members, `new` and `delete`, and
+Microsoft's own headers for vectors, strings, maps, sets, lists, smart pointers, algorithms, `std::function`,
+`std::optional`, `std::variant` and `std::tuple`.
 
-Neither front end supports exceptions or `<iostream>`. The examples cover individual features. Larger programs
-can still fail to compile or give incorrect results.
+**Does not work yet:** `<iostream>`, exceptions, virtual base classes, `goto`, `alignas`, `dynamic_cast`, and C++20.
+Headers are read with exceptions turned off. Larger programs can still be refused or, in the worst case, give wrong results.
+
+**Speed:** this step is slow on the GPU so far. One CPU core runs the same C++ front end 15 to 25 times faster in the
+[measurements](cxx/README.md#speed). Making it fast is part of the roadmap.
 
 ### Roadmap
 
-The goal is to compile complete C++ programs on the GPU. Here is where the
-[experimental front end](cxx/front) stands.
+The goal is to compile complete C++ programs on the GPU. Here is where the [front end](cxx/front) stands.
 
 | Step | State |
 |---|---|
-| Namespaces, templates and constants | Both CPU and GPU front ends matched Microsoft's answers to 10,220 `<type_traits>` checks |
-| Overloads, constructors, `constexpr` functions and lambdas | Translated to C and tested in runnable programs |
-| Microsoft's `<vector>` | The [example](cxx/tests/o_vector.cpp) grows and copies vectors, finds primes and builds a nested vector |
-| More of the standard library | Sorting, strings and smart pointer examples passed. The [containers example](cxx/tests/t_containers.cpp) failed to compile on the GPU |
-| Compatibility with Microsoft's compiler | Work continues on class layout, symbol names and handling larger programs reliably |
-| Exceptions, `<iostream>` and direct machine code generation without going through C | Planned |
+| Namespaces, templates and constants | done: 10,220 questions about `<type_traits>` get Microsoft's answers |
+| Choosing functions, constructors, `constexpr` functions, lambdas | works in the tests |
+| Microsoft's `<vector>` | works in the tests |
+| Strings, containers, smart pointers, algorithms, `std::function`, `std::variant` | works in the tests |
+| Fewer rounds between GPU and CPU while functions are written, the largest known gain in speed | next |
+| Microsoft's `<iostream>`, which needs virtual base classes | next |
+| Exceptions | planned |
+| Straight to machine code on the GPU, without C in between | planned |
+| Larger, existing C++ projects | planned |
 
 ### Tests
 
-The default test command checks the prototype against Microsoft's compiler. For valid programs the tests compare
-output and exit status. Both compilers must reject the two invalid programs.
-
-| Program in `cxx/tests` | What it checks | Result |
-|---|---|---|
-| `a_overload` | Choosing between functions with the same name | identical |
-| `b_class` | Classes, constructors, operators | identical |
-| `c_raii` | Destructors run at the right moment | identical |
-| `d_virtual` | Virtual functions | identical |
-| `e_template` | Templates: a growing array, sorting, pairs, recursion | identical |
-| `f_smart` | A small smart pointer | identical |
-| `g_gen20` | A generated program with 20 types | identical |
-| `x_ambig`, `x_nomatch` | Invalid C++ | refused, with a message |
+Every test program is also built with Microsoft's compiler, and output and exit code must be identical. Files named
+`x_*` are not valid C++, and both compilers must refuse them.
 
 ```powershell
 python cxx\test.py
 ```
 
-The experimental front end passed **22 of 23 cases on the GPU** and **23 of 23 on the CPU**.
-Both runs used the GPU to compile the generated C. After [building the experimental front end](cxx/README.md#try-the-vector-example),
-run `python cxx\test.py --front front` for the GPU suite. See [test coverage and limits](cxx/README.md#test-coverage)
-for the results by example.
+Result: **36 of 36 on the GPU**. The same code also runs on the CPU, for finding mistakes: 36 of 36. Eight of the programs
+(`app_*`) are small everyday programs, such as a bank, a cache and a word count. They were written before the front end
+could compile them all, to see what real code needs. No existing C++ project has been compiled yet.
+
+All tests: [cxx/README.md](cxx/README.md#tests).
 
 ## What you need
 
@@ -186,7 +184,7 @@ for the results by example.
 - [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads), to build gpu2exe
 - Visual Studio 2022 or its free [Build Tools](https://visualstudio.microsoft.com/downloads/) with
   "Desktop development with C++". gpu2exe uses its linker and C library.
-- Python 3 to run the tests, including the experimental C++ examples.
+- Python 3, only to run the tests.
 
 So far it has only been tested on one computer: Windows 11, RTX 3060 Ti (8 GB), CUDA 12.8, Visual Studio 2022.
 
@@ -198,15 +196,14 @@ cd gpu2exe
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 ```
 
-For the default C++ prototype, also run
+For C++, also run (about 3 minutes):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File cxx\build.ps1
 ```
 
 The first script takes a few minutes and creates `build\gpu2exe.exe`. Keep it inside this folder so it can find
-the headers in `include` and `mingw`. For the experimental C++ build, follow the
-[vector example](cxx/README.md#try-the-vector-example).
+the headers in `include` and `mingw`.
 
 ## Use it
 
@@ -233,7 +230,7 @@ powershell -ExecutionPolicy Bypass -File cxx\cpp2exe.ps1 hello.cpp -o hello.exe 
 - **Add a test program**, or make an error message or this documentation clearer.
 - **Take a step from the [C list](docs/c-progress.md#next) or the [C++ roadmap](#roadmap).**
 
-No NVIDIA graphics card? You can [run the C++ type tests on the CPU](cxx/README.md#type-tests-without-a-gpu).
+No NVIDIA graphics card? You can [run the C++ type tests on the CPU](cxx/README.md#without-a-gpu).
 
 How to start, and what a pull request needs: [CONTRIBUTING.md](CONTRIBUTING.md).
 

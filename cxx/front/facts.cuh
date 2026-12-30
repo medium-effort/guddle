@@ -6,21 +6,25 @@
     NI u32 sizeof_type(u32 t, u32 at, u32& align) {
         t = nocv(t); const Type x = ty(t); align = 1;
         if (x.k == K_LREF || x.k == K_RREF) return sizeof_type(x.a, at, align); if (x.k == K_ARR) return x.n * sizeof_type(x.a, at, align);
-        if (x.k == K_ENUM) return align = bits_of(ty(underlying(t)).k); if (x.k == K_MEMPTR) { if (ty(x.a).k == K_FUNC) return align = 8; return align = 4; }
+        if (x.k == K_ENUM) return align = bits_of(ty(underlying(t)).k); if (x.k == K_MEMPTR) { if (several(x.own)) return err(at, "size of a pointer to a member of such a class: not supported yet"); if (ty(x.a).k == K_FUNC) return align = 8; return align = 4; }
         if (is_scalar(t)) return align = bits_of(x.k); if (x.k != K_CLASS || !define(t)) return err(at, "size of an incomplete type");
         // Microsoft's layout, for the simple cases; anything else is an error rather than a wrong size
         const i32 d = (i32)D->sel[t] - 1; if (en(d).flags & F_ALIGNED) return err(at, "size of a class with alignas"); if (low()) { return err(at, "nested too deeply"); }
         u32 off = 0, al = 1; const bool un = en(d).flags & F_UNION; u32 b[8]; const u32 nb = bases(t, b); bool any = false, pb = false; for (u32 i = 0; i < nb; i++) pb |= poly(b[i]); if (poly(t) && !pb) { off = al = 8; any = true; }
-        u32 o[8]; layout(b, nb, o); for (u32 j = 0; j < nb && !bad; j++) { const u32 i = o[j]; u32 a = 1; const u32 z = sizeof_type(b[i], at, a); if (is_empty(b[i])) { if (j) err(at, "size of a class with several empty bases"); continue; } if (a > al) al = a; off = (off + a - 1) / a * a + z; any = true; }
+        u32 o[8]; layout(b, nb, o); for (u32 j = 0; j < nb && !bad; j++) { const u32 i = o[j]; u32 a = 1; const u32 z = sizeof_type(b[i], at, a); if (t == w_cls && w_mem == -2 - (i32)i) w_off = is_empty(b[i]) ? 0 : (off + a - 1) / a * a; if (is_empty(b[i])) { if (j) err(at, "size of a class with several empty bases"); continue; } if (a > al) al = a; off = (off + a - 1) / a * a + z; any = true; }
         u32 unit = 0, filled = 0; for (i32 m = en(d).child; m >= 0 && !bad; m = en(m).sib) {
             const Ent& e = en(m); if (e.kind != E_VAR || (e.flags & F_STATIC)) continue; if (tk(e.type).adj & 2) { err(at, "size of a class with alignas"); break; }
             const u32 ft = var_type({ N_ENT, 0, m, t, 0 }); if (!ft) break; u32 a = 1; const u32 z = ty(ft).k == K_LREF || ty(ft).k == K_RREF ? (a = 8) : sizeof_type(ft, at, a); if (e.bits) { // bit-fields of types of the same size share a unit
                 const u32 w = bit_width(m, t); if (bad) break; if (!w) { unit = 0; continue; } any = true; if (a > al) al = a; if (un) { if (z > off) off = z; continue; } if (unit == z && filled + w <= 8 * z) { filled += w; continue; } unit = z; filled = w; off = (off + a - 1) / a * a + z; continue; }
-            unit = 0; if (a > al) al = a;
+            unit = 0; if (a > al) al = a; if (t == w_cls && w_mem == m) w_off = un ? 0 : (off + a - 1) / a * a;
             if (un) { if (z > off) off = z; } else off = (off + a - 1) / a * a + z; any = true;
         }
         align = al; return any ? (off + al - 1) / al * al : 1;
     }
+    // ------------------------------------------------------------ pointers to members. To data: its offset + 1, so that 0 is null; to a function: its address
+    NI bool several(u32 c) { if (def_of(c) < 0) return true; u32 b[8]; const u32 n = bases(nocv(c), b); return n > 1 || (n && several(b[0])); }
+    NI i64 offset(u32 c, i32 m, u32 at) { const u32 wc = w_cls; const i32 wm = w_mem; w_cls = nocv(c); w_mem = m; w_off = -1; u32 al = 1; sizeof_type(c, at, al); w_cls = wc; w_mem = wm; if (!bad && w_off < 0) err(at, "the place of this member is not known"); return w_off; }
+    NI i64 base_off(u32 d, u32 b, u32 at) { d = nocv(d); b = nocv(b); if (d == b) return 0; u32 x[8]; const u32 n = bases(d, x); for (u32 i = 0; i < n; i++) if (x[i] == b || derives(x[i], b)) { const i64 o = offset(d, -2 - (i32)i, at); return o + base_off(x[i], b, at); } err(at, "not a base class"); return 0; }
     // ------------------------------------------------------------ facts about classes
     HD i32 def_of(u32 t) { t = nocv(t); return ty(t).k == K_CLASS && define(t) ? (i32)D->sel[t] - 1 : -1; }
     NI bool poly(u32 t) { const i32 d = def_of(t); if (d < 0) return false; for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_FUNC && (en(m).flags & F_VIRTUAL)) return true; u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (poly(b[i])) return true; return false; }
