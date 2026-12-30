@@ -131,10 +131,39 @@ struct Print : Sema {
         const u32 u = k == K_ENUM ? underlying(t) : nocv(t); const bool us = u == K_UINT || u == K_ULONG || u == K_ULLONG || u == K_CHAR32; const char* end = u == K_ULLONG ? "ULL" : u == K_LLONG ? "LL" : u == K_ULONG ? "UL" : u == K_LONG ? "L" : us ? "U" : "";
         if (us || v >= 0) { num_((u64)v); s(end); return; } const bool low_ = u == K_LLONG ? v == INT64_MIN : v == -2147483647LL - 1; s("(-"); num_(low_ ? 0 - (u64)(v + 1) : 0 - (u64)v); s(end); if (low_) s("-1"); c(')');
     }
+    NI void u32_string(u32 p, u32 n) { // char32_t literals are not known to gpu2exe C: emit an array compound literal
+        s("((unsigned int[]){"); bool first = true;
+        auto sep = [&]() { if (!first) c(','); first = false; };
+        for (u32 i = 0; i < n; i++, p++) {
+            const Tok& t = tk(p); const char* x = D->src + t.off; u32 len = t.len, k = 0;
+            while (k < len && x[k] != '"') k++; if (k >= len) continue; k++;
+            while (k < len && x[k] != '"') {
+                u32 ch = (u8)x[k++], v = ch;
+                if (ch == '\\' && k < len) {
+                    const char e = x[k++];
+                    switch (e) {
+                    case 'n': v = '\n'; break; case 't': v = '\t'; break; case 'r': v = '\r'; break; case 'a': v = '\a'; break;
+                    case 'b': v = '\b'; break; case 'f': v = '\f'; break; case 'v': v = '\v'; break;
+                    case '\\': case '\'': case '"': case '?': v = (u8)e; break;
+                    case 'x': { v = 0; for (int q = 0; q < 2 && k < len; q++) { const char h = x[k]; int d = h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'f' ? (h | 32) - 'a' + 10 : -1; if (d < 0) break; v = v * 16 + (u32)d; k++; } break; }
+                    case 'u': case 'U': { const int want = e == 'u' ? 4 : 8; v = 0; for (int q = 0; q < want && k < len; q++) { const char h = x[k]; int d = h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'f' ? (h | 32) - 'a' + 10 : -1; if (d < 0) break; v = v * 16 + (u32)d; k++; } break; }
+                    default: if (e >= '0' && e <= '7') { v = (u32)(e - '0'); for (int q = 0; q < 2 && k < len && x[k] >= '0' && x[k] <= '7'; q++) v = v * 8 + (u32)(x[k++] - '0'); } else v = (u8)e; break;
+                    }
+                } else if (ch >= 0x80) {
+                    const int extra = ch >= 0xF0 ? 3 : ch >= 0xE0 ? 2 : ch >= 0xC0 ? 1 : 0;
+                    v = ch & (0x3F >> extra);
+                    for (int q = 0; q < extra && k < len; q++) v = (v << 6) | ((u8)x[k++] & 0x3F);
+                }
+                sep(); num_(v);
+            }
+        }
+        sep(); num_(0); s("})");
+    }
     NI void string(u32 p, u32 n) { // neighbouring strings are one string
         if (!p) { s("\"\""); return; }
+        { const Tok& t = tk(p); const char* x = D->src + t.off; u32 k = 0; while (k < t.len && x[k] != '"') k++; if (k == 1 && x[0] == 'U') { u32_string(p, n); return; } }
         for (u32 i = 0; i < n; i++, p++) {
-            const Tok& t = tk(p); if (i) c(' '); const char* x = D->src + t.off; u32 k = 0; while (x[k] != '"') { if (x[k] != 'R' && x[k] != '8' && !(x[k] == 'u' && x[k + 1] == '8')) c(x[k]); k++; } const bool raw = k && x[k - 1] == 'R';
+            const Tok& t = tk(p); if (i) c(' '); const char* x = D->src + t.off; u32 k = 0; while (x[k] != '"') { if (x[k] == 'u' && x[k + 1] == '"') { c('L'); k++; continue; } if (x[k] != 'R' && x[k] != '8' && !(x[k] == 'u' && x[k + 1] == '8')) c(x[k]); k++; } const bool raw = k && x[k - 1] == 'R';
             if (!raw) { src(t.off + k, t.len - k); continue; } u32 a = k + 1, z = t.len - 1; while (x[a] != '(') a++, z--; a++; z--; c('"'); // R"d(...)d"
             for (; a < z; a++) { const u8 y = (u8)x[a]; if (y == '\r') continue; if (y == '"' || y == '\\' || y < 32 || y == '?') { c('\\'); c((char)('0' + (y >> 6))); c((char)('0' + (y >> 3 & 7))); c((char)('0' + (y & 7))); } else c((char)y); } c('"');
         }

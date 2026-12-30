@@ -212,7 +212,13 @@
         while (!bad && (all || more()) && item(w)) { u32 st = 0; const u32 o = slot_(st); if (bad) break; const u32 c = put_item(o, st, w, at); if (!bad) step_in(vals, c); } packi = w.pk;
         Steps rest{};
         while (!bad && more()) { // the rest: its default, or zero
-            if (T.k == K_ARR && trivial(T.a, F_CTOR) && T.n - i > 8 && i == 0) { step_in(rest, node(X_ZERO, t, to)); break; } if (T.k == K_ARR && T.n - i > 256) { err(at, "large array with some values: not supported yet"); break; }
+            if (T.k == K_ARR && trivial(T.a, F_CTOR) && T.n - i > 8 && i == 0) { step_in(rest, node(X_ZERO, t, to)); break; }
+            if (T.k == K_ARR && trivial(T.a, F_CTOR) && T.n - i > 8 && i > 0) {
+                u32 al = 1; const u32 esz = sizeof_type(T.a, at, al);
+                step_in(rest, rt(3, K_VOID, arg(addr(item_at(to, T.a, i), T.a)), arg(num(K_INT, 0)), num(K_ULLONG, (u64)(T.n - i) * esz)));
+                break;
+            }
+            if (T.k == K_ARR && T.n - i > 256) { err(at, "large array with some values: not supported yet"); break; }
             u32 st = 0; cur = -1; const u32 o = slot_(st); if (bad) break; if (cur >= 0 && en(cur).init) { step_in(rest, field_default(o, st, cur, nocv(t), at)); continue; } step_in(rest, build(o, st, nullptr, 0, 1, at));
         }
         return bad ? 0 : comma(steps(vals), steps(rest));
@@ -449,6 +455,18 @@
     NI Val text(u32& p, const Scope& s) { const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; u32 n = 0; u32 len = 1; while (tk(p).kind == T_STR) { len += str_len(p); p++; n++; } const u32 t = mk(K_ARR, mkcv(T.h == h_L ? K_WCHAR : T.h == h_u ? K_CHAR16 : T.h == h_U ? K_CHAR32 : K_CHAR, 1), len); return postfix(p, s, made(t, 1, node(X_STR, t, at, n))); }
     NI Val by_name(u32& p, const Scope& s) { // T(x), T{x}, or a name
         const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; 
+        if (T.h == h_operator && self && isid(p + 1) && !isk(p + 1, h_new) && !isk(p + 1, h_delete)) { // implicit this->operator T()
+            u32 r = p + 1; u32 to = specs(r, s);
+            while (to && (isp(r, '*') || isp(r, '&') || isp(r, ANDAND) || isk(r, h_const) || isk(r, h_volatile))) {
+                if (isp(r, '*')) to = mkptr(to, r); else if (isp(r, '&')) to = mk(K_LREF, to); else if (isp(r, ANDAND)) to = mk(K_RREF, to); else if (isk(r, h_const)) to = mkcv(to, 1); else to = mkcv(to, 2);
+                r++;
+            }
+            if (bad || !to) return none();
+            if (!isp(r, '(')) { err(r, "'(' expected"); return none(); }
+            p = tk(r).match + 1;
+            Val obj = this_obj(); Pick k; if (conv_fn(obj, to, &k, true) < 0) { err(at, "no matching conversion operator"); return none(); }
+            return postfix(p, s, call_fn(k, &obj, nullptr, 0, at, false));
+        }
         if (T.h != h_operator) { const u32 sb = bad; const char* sm = msg; bad = 0; u32 q = p; const u32 t = specs(q, s); if (stopped()) { err(at, "stopped"); return none(); } if (!bad && t && (isp(q, '(') || isp(q, '{')) && q != stop) { bad = sb; msg = sm; p = q; return postfix(p, s, type_call(t, p, s, at)); } bad = sb; msg = sm; }
         const bool simple = isid(p) && !isp(p + 1, COLONS) && T.h != h_decltype; u64 h = T.h; Name n{ N_NONE, 0, -1, 0, 0 };
         if (T.h == h_operator) { h = oper_name(p); n = lookup(h, s, false); if (n.kind == N_NONE && isp(p, '(')) n.kind = N_NONE; }
@@ -511,7 +529,23 @@
             u32 q = p; while (isid(q) && !isp(q, '~')) { const u32 a = isp(q + 1, '<') ? angles(q + 1) : 0; if (a && isp(a, COLONS)) q = a + 1; else if (isp(q + 1, COLONS)) q += 2; else break; } // p.A::~A()
             if (isp(q, '~')) { u32 r = q + 1; if (isk(r, h_decltype)) r = tk(r + 1).match + 1; else { r++; if (isp(r, '<') && angles(r)) r = angles(r); } if (!isp(r, '(')) { err(r, "'(' expected"); break; } p = tk(r).match + 1; const u32 t = v.t; v = made(K_VOID, 0, emit ? destroy(as_lvalue(v), t, q == p) : 0); if (emit && !v.n) v.n = num(K_INT, 0); continue; }
             if (!is_class(v.t)) { err(at, "this is not a class"); break; } if (def_of(v.t) < 0) { err(at, "class without a definition"); break; } Name n; const u32 nt_ = p; bool direct = false;
-            if (isk(p, h_operator)) { u32 r = p; if ((isid(p + 1) && !isk(p + 1, h_new) && !isk(p + 1, h_delete))) { err(p, "calling a conversion by name is not supported yet"); break; } const u64 h = oper_name(r); p = r; n = member(v.t, h, false); }
+            if (isk(p, h_operator)) {
+                u32 r = p;
+                if (isid(r + 1) && !isk(r + 1, h_new) && !isk(r + 1, h_delete)) {
+                    p = r + 1; u32 to = specs(p, s);
+                    while (to && (isp(p, '*') || isp(p, '&') || isp(p, ANDAND) || isk(p, h_const) || isk(p, h_volatile))) {
+                        if (isp(p, '*')) to = mkptr(to, p); else if (isp(p, '&')) to = mk(K_LREF, to); else if (isp(p, ANDAND)) to = mk(K_RREF, to); else if (isk(p, h_const)) to = mkcv(to, 1); else to = mkcv(to, 2);
+                        p++;
+                    }
+                    if (bad || !to) break;
+                    if (!isp(p, '(')) { err(p, "'(' expected"); break; }
+                    p = tk(p).match + 1;
+                    Pick k; if (conv_fn(v, to, &k, true) < 0) { err(r, "no matching conversion operator"); break; }
+                    v = call_fn(k, &v, nullptr, 0, r, false); if (bad) break;
+                    continue;
+                }
+                const u64 h = oper_name(r); p = r; n = member(v.t, h, false);
+            }
             else if (q != p) { direct = true; n = name(p, Scope{ s.te, s.ta, nocv(v.t), s.ns }); }
             else { n = member(v.t, tk(p).h, false); p++; if (n.kind == N_TMPL && isp(p, '<') && angles(p)) n = apply(n, p, s); }
             if (bad) break; if (n.kind == N_NONE) { err(nt_, "this class has no such member"); break; } const Val o2 = v; v = named(n, &o2, p, s, nt_, direct, false);
