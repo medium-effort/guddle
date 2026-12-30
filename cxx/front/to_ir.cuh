@@ -149,14 +149,22 @@ constexpr uint8_t XMM_ARG[4] = { XMM0, XMM1, XMM2, XMM3 };
 
 enum SymbolKind : uint32_t { SYM_FUNC = 0, SYM_DATA = 1, SYM_STRING = 2, SYM_LIBRARY = 3 };
 
+struct DataReloc {
+    uint64_t offset = 0;
+    uint32_t target = 0;
+    int32_t addend = 0;
+};
+
 struct Symbol {
     SymbolKind kind;
     std::string name;
     uint32_t inst;
-    std::string bytes; // raw data bytes for string/guid symbols
+    std::string bytes; // raw data bytes for string/guid/global symbols
     uint32_t size = 0;
     uint32_t align = 1;
     uint32_t flags = 0; // bit 0: defined in this object, bit 1: external linkage
+    bool fixed = false;
+    std::vector<DataReloc> relocs;
 };
 
 struct OpHistogram {
@@ -170,6 +178,7 @@ struct FnReport {
     bool lowered = false;
     bool valid = false;
     bool synthetic = false;
+    bool init_fn = false;
     uint32_t sym = UINT32_MAX;
     uint32_t ops = 0;
     uint32_t frame = 0;
@@ -263,6 +272,16 @@ private:
             uint32_t n = t.len, p = 0;
             while (p < n && s[p] != '"') p++;
             if (p >= n) continue;
+            if (p > 0 && s[p - 1] == 'R') {
+                uint32_t d0 = p + 1, d1 = d0;
+                while (d1 < n && s[d1] != '(') d1++;
+                if (d1 >= n) continue;
+                std::string delim(s + d0, d1 - d0), closer = ")" + delim + "\"";
+                uint32_t c0 = d1 + 1;
+                size_t epos = std::string(s + c0, n - c0).find(closer);
+                out.append(s + c0, epos == std::string::npos ? n - c0 : epos);
+                continue;
+            }
             p++;
             while (p < n) {
                 unsigned char c = (unsigned char)s[p++];
@@ -358,6 +377,7 @@ private:
 
     void finalize_symbols() {
         for (Symbol& s : symbols_) {
+            if (s.fixed) continue;
             if (s.kind == SYM_LIBRARY) {
                 s.flags = 2; s.size = 0; s.align = 1;
             } else if (s.kind == SYM_STRING) {
@@ -380,7 +400,7 @@ private:
                     if (is_main_fn) { s.name = "main"; s.flags = 3; }
                     else { s.flags = 1; }
                 } else {
-                    s.name = raw_inst_name(s.inst);
+                    s.name = external_func_name(s.inst);
                     s.flags = 2;
                 }
             }
@@ -390,7 +410,11 @@ private:
     static void bundle_u32(std::string& o, uint32_t v) { o.append((const char*)&v, 4); }
     static void bundle_u64(std::string& o, uint64_t v) { o.append((const char*)&v, 8); }
     std::vector<Symbol> symbols_;
+    std::vector<uint32_t> global_insts_;
     std::string cur_file_;
+    char tn_last = 0;
+    bool mg_bad = false;
+    bool helper_bad = false;
 
     // ------------------------------------------------------------ diagnostics
     bool gap(FnCtx& f, const char* kind, const std::string& msg) {
@@ -424,6 +448,309 @@ private:
         return gap(f, op_name(x.op).c_str(), std::string(what) + " (" + op_name(x.op) + " node " + std::to_string(n) + ")");
     }
 
+    // ------------------------------------------------------------ typeinfo names and MSVC symbol mangling
+    void tn_append_num(std::string& o, u64 v) {
+        char b[24]; int n = 0;
+        do { b[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+        while (n) o.push_back(b[--n]);
+    }
+    void tn_words(std::string& o, const Tok& t) { o.append(D->src + t.off, t.len); }
+    void tn_path_ns(std::string& o, i32 n) {
+        const Ent& x = en(n);
+        if (x.ns >= 0) tn_path_ns(o, x.ns);
+        tn_words(o, tk(x.name)); o += "::";
+    }
+    void tn_path(std::string& o, i32 e, u32 own) {
+        const Ent& x = en(e);
+        if (own) { tn_class_name(o, own, false); o += "::"; }
+        else if (x.ns >= 0 && x.parent < 0) tn_path_ns(o, x.ns);
+        else if (x.parent >= 0) { tn_path(o, x.parent, 0); o += "::"; }
+        if ((x.flags & F_LAMBDA) && !x.type) { o += "<lambda_"; tn_append_num(o, (u32)e); o.push_back('>'); }
+        else tn_words(o, tk(x.name));
+    }
+    void tn_type_list(std::string& o, u32 l, bool& any) {
+        for (u32 i = 0; i < ln(l); i++) {
+            const u32 t = li(l, i);
+            if (ty(t).k == K_PACK) { tn_type_list(o, ty(t).list, any); continue; }
+            if (any) o.push_back(',');
+            any = true;
+            tn_type_name(o, t);
+        }
+    }
+    void tn_params(std::string& o, const Type& f) {
+        bool any = false;
+        if (ln(f.list)) tn_type_list(o, f.list, any);
+        else if (!(f.n & FF_ELLIPSIS)) o += "void";
+        if (f.n & FF_ELLIPSIS) o += (any ? ",..." : "...");
+        o.push_back(')');
+    }
+    void tn_type_name(std::string& o, u32 t) {
+        const Type x = ty(t);
+        tn_last = 0;
+        switch (x.k) {
+        case K_VOID: o += "void"; return; case K_BOOL: o += "bool"; return; case K_CHAR: o += "char"; return;
+        case K_SCHAR: o += "signed char"; return; case K_UCHAR: o += "unsigned char"; return; case K_CHAR8: o += "char8_t"; return;
+        case K_WCHAR: o += "wchar_t"; return; case K_CHAR16: o += "char16_t"; return; case K_CHAR32: o += "char32_t"; return;
+        case K_SHORT: o += "short"; return; case K_USHORT: o += "unsigned short"; return; case K_INT: o += "int"; return;
+        case K_UINT: o += "unsigned int"; return; case K_LONG: o += "long"; return; case K_ULONG: o += "unsigned long"; return;
+        case K_LLONG: o += "__int64"; return; case K_ULLONG: o += "unsigned __int64"; return;
+        case K_FLOAT: o += "float"; return; case K_DOUBLE: o += "double"; return; case K_LDOUBLE: o += "long double"; return;
+        case K_NULLPTR: o += "std::nullptr_t"; return;
+        case K_CV: tn_type_name(o, x.a); if (x.n & 1) o += " const"; if (x.n & 2) o += " volatile"; return;
+        case K_PTR: case K_LREF: case K_RREF:
+            if (x.k == K_PTR && ty(nocv(x.a)).k == K_FUNC) {
+                const Type f = ty(nocv(x.a));
+                tn_type_name(o, f.a); o += " (__cdecl*)("; tn_params(o, f);
+                if (f.n & FF_NOEXCEPT) o += " noexcept";
+                tn_last = 0; return;
+            }
+            if (ty(nocv(x.a)).k == K_FUNC || is_arr(x.a)) return;
+            tn_type_name(o, x.a);
+            o += x.k == K_PTR ? " * __ptr64" : x.k == K_LREF ? " & __ptr64" : " && __ptr64";
+            return;
+        case K_MEMPTR: {
+            const Type f = ty(x.a);
+            if (f.k != K_FUNC) { tn_type_name(o, x.a); o.push_back(' '); tn_class_name(o, x.own, false); o += "::* __ptr64"; tn_last = 0; return; }
+            tn_type_name(o, f.a); o += " (__cdecl "; tn_class_name(o, x.own, false); o += "::*)(";
+            tn_params(o, f);
+            if (f.n & FF_CONST) o += "const";
+            if (f.n & FF_VOLATILE) o += (f.n & FF_CONST) ? " volatile" : "volatile";
+            o += " __ptr64";
+            if (f.n & FF_LREF) o.push_back('&');
+            if (f.n & FF_RREF) o += "&&";
+            if (f.n & FF_NOEXCEPT) o += " noexcept";
+            tn_last = 0; return;
+        }
+        case K_VALUE:
+            if (x.val < 0) o.push_back('-');
+            tn_append_num(o, (u64)(x.val < 0 ? 0 - (u64)x.val : (u64)x.val));
+            return;
+        case K_CLASS: case K_ENUM:
+            tn_class_name(o, t, true);
+            tn_last = (x.k == K_CLASS && x.list && !(en((i32)x.a).flags & F_LAMBDA)) ? '>' : 0;
+            return;
+        case K_FUNC:
+            tn_type_name(o, x.a); o += " __cdecl("; tn_params(o, x);
+            if (x.n & FF_NOEXCEPT) o += " noexcept";
+            tn_last = 0; return;
+        default:
+            return;
+        }
+    }
+    void tn_class_name(std::string& o, u32 t, bool key) {
+        const Type x = ty(t);
+        const Ent& e = en((i32)x.a);
+        if (key) o += x.k == K_ENUM ? "enum " : (e.flags & F_UNION) ? "union " : (e.flags & F_LAMBDA) || isk(e.type, h_class) ? "class " : "struct ";
+        tn_path(o, (i32)x.a, x.own);
+        if (x.k != K_CLASS || !x.list || (e.flags & F_LAMBDA)) return;
+        o.push_back('<');
+        bool any = false;
+        tn_type_list(o, x.list, any);
+        if (tn_last == '>') o.push_back(' ');
+        o.push_back('>');
+    }
+    std::string info_type_name(u32 t) {
+        std::string o;
+        tn_type_name(o, t);
+        return o;
+    }
+
+    struct MNames { u64 name[10]; u32 type[10]; int nn = 0, nt = 0; };
+    bool mg_again(MNames& m, u64 key, std::string& o) {
+        for (int i = 0; i < m.nn; i++) if (m.name[i] == key) { o.push_back((char)('0' + i)); return true; }
+        if (m.nn < 10) m.name[m.nn++] = key;
+        return false;
+    }
+    void mg_number(i64 v, std::string& o) {
+        if (v < 0) { o.push_back('?'); v = -v; }
+        if (v > 0 && v <= 10) { o.push_back((char)('0' + v - 1)); return; }
+        char b[17]; int n = 0; u64 u = (u64)v;
+        do { b[n++] = (char)('A' + (u & 15)); } while (u >>= 4);
+        while (n) o.push_back(b[--n]);
+        o.push_back('@');
+    }
+    void mg_words(std::string& o, u32 tok) { const Tok& t = tk(tok); o.append(D->src + t.off, t.len); }
+    void mg_again_first(MNames& in, const Ent& x, std::string& o) {
+        in.name[in.nn++] = tk(x.name).h;
+        mg_words(o, x.name); o.push_back('@');
+    }
+    void mg_m_word(const Ent& x, MNames& m, std::string& o) {
+        if (!mg_again(m, tk(x.name).h, o)) { mg_words(o, x.name); o.push_back('@'); }
+    }
+    void mg_m_spaces(i32 n, MNames& m, std::string& o) {
+        for (; n >= 0; n = en(n).ns) mg_m_word(en(n), m, o);
+    }
+    void mg_m_class(i32 e, u32 own, u32 list, u32 key, MNames& m, std::string& o) {
+        if (mg_bad) return;
+        const Ent& x = en(e);
+        if (x.flags & F_LAMBDA) { mg_bad = true; return; }
+        if (list) {
+            if (!mg_again(m, mix(0x7E, key), o)) {
+                o += "?$"; MNames in; mg_again_first(in, x, o); mg_m_args(list, in, o); o.push_back('@');
+            }
+        } else mg_m_word(x, m, o);
+        if (own) {
+            const Type ot = ty(nocv(own));
+            mg_m_class((i32)ot.a, ot.own, ot.list, nocv(own), m, o);
+            return;
+        }
+        if (x.parent >= 0) { mg_m_class(x.parent, 0, 0, 0, m, o); return; }
+        mg_m_spaces(x.ns, m, o); o.push_back('@');
+    }
+    void mg_m_ptr(u32 t, const char* how, MNames& m, std::string& o) {
+        const u32 a = ty(t).a;
+        o += how;
+        if (ty(nocv(a)).k == K_FUNC) { o += "6A"; mg_m_func(nocv(a), m, o); return; }
+        o.push_back('E'); o.push_back((char)('A' + cvof(a)));
+        if (is_arr(a)) { mg_m_type(nocv(a), m, o); return; }
+        mg_m_type(a, m, o);
+    }
+    void mg_m_type(u32 t, MNames& m, std::string& o) {
+        if (mg_bad) return;
+        const Type x = ty(t);
+        switch (x.k) {
+        case K_VOID: o.push_back('X'); return;
+        case K_BOOL: o += "_N"; return;
+        case K_CHAR: o.push_back('D'); return; case K_SCHAR: o.push_back('C'); return; case K_UCHAR: o.push_back('E'); return;
+        case K_CHAR8: o += "_Q"; return; case K_WCHAR: o += "_W"; return; case K_CHAR16: o += "_S"; return; case K_CHAR32: o += "_U"; return;
+        case K_SHORT: o.push_back('F'); return; case K_USHORT: o.push_back('G'); return;
+        case K_INT: o.push_back('H'); return; case K_UINT: o.push_back('I'); return;
+        case K_LONG: o.push_back('J'); return; case K_ULONG: o.push_back('K'); return;
+        case K_LLONG: o += "_J"; return; case K_ULLONG: o += "_K"; return;
+        case K_FLOAT: o.push_back('M'); return; case K_DOUBLE: o.push_back('N'); return; case K_LDOUBLE: o.push_back('O'); return;
+        case K_NULLPTR: o += "$$T"; return;
+        case K_CV:
+            if ((x.n & 1) && ty(x.a).k == K_PTR) mg_m_ptr(x.a, "Q", m, o);
+            else mg_m_type(x.a, m, o);
+            return;
+        case K_PTR: case K_LREF: case K_RREF:
+            mg_m_ptr(t, x.k == K_PTR ? "P" : x.k == K_LREF ? "A" : "$$Q", m, o); return;
+        case K_ENUM: o += "W4"; mg_m_class((i32)x.a, x.own, 0, 0, m, o); return;
+        case K_CLASS: {
+            const Ent& e = en((i32)x.a);
+            o.push_back((e.flags & F_UNION) ? 'T' : isk(e.type, h_class) ? 'V' : 'U');
+            mg_m_class((i32)x.a, x.own, x.list, t, m, o); return;
+        }
+        case K_ARR: o += "Y0"; mg_number(x.n, o); mg_m_type(x.a, m, o); return;
+        default: mg_bad = true; return;
+        }
+    }
+    void mg_m_args(u32 l, MNames& m, std::string& o) {
+        for (u32 i = 0; i < ln(l) && !mg_bad; i++) {
+            const u32 t = li(l, i);
+            const Type x = ty(t);
+            if (x.k == K_PACK) { if (!ln(x.list)) o += "$$V"; else mg_m_args(x.list, m, o); continue; }
+            if (x.k == K_VALUE) { o += "$0"; mg_number(x.val, o); continue; }
+            if (x.k == K_TMPL) {
+                o.push_back(en((i32)x.a).kind == E_CLASS ? 'V' : 'Y');
+                mg_m_class((i32)x.a, x.own, 0, 0, m, o); continue;
+            }
+            if (x.k == K_CV) { o += "$$C"; o.push_back(x.n == 1 ? 'B' : x.n == 2 ? 'C' : 'D'); mg_m_type(x.a, m, o); continue; }
+            if (x.k == K_FUNC) { o += "$$A6A"; mg_m_func(t, m, o); continue; }
+            if (is_arr(t)) { o += "$$B"; mg_m_type(t, m, o); continue; }
+            mg_m_type(t, m, o);
+        }
+    }
+    void mg_m_func(u32 f, MNames& m, std::string& o) {
+        const Type x = ty(f);
+        mg_m_result(x.a, m, o);
+        mg_m_params(x.list, (x.n & FF_ELLIPSIS) != 0, m, o);
+        o += (x.n & FF_NOEXCEPT) ? "_E" : "Z";
+    }
+    void mg_m_result(u32 r, MNames& m, std::string& o) {
+        const u32 k = ty(nocv(r)).k;
+        if (k == K_CLASS || k == K_ENUM || cvof(r)) { o.push_back('?'); o.push_back((char)('A' + cvof(r))); }
+        mg_m_type(nocv(r), m, o);
+    }
+    void mg_m_params(u32 l, bool dots, MNames& m, std::string& o) {
+        if (!ln(l)) { o += dots ? "ZZ" : "X"; return; }
+        for (u32 i = 0; i < ln(l); i++) {
+            const u32 t = nocv(li(l, i));
+            bool old = false;
+            for (int j = 0; j < m.nt; j++) if (m.type[j] == t) { o.push_back((char)('0' + j)); old = true; break; }
+            if (old) continue;
+            const size_t a = o.size();
+            mg_m_type(t, m, o);
+            if (o.size() - a > 1 && m.nt < 10) m.type[m.nt++] = t;
+        }
+        o.push_back(dots ? 'Z' : '@');
+    }
+    void mg_m_operator(const Ent& x, std::string& o) {
+        struct Op { u64 h; const char* n; };
+        const Op l[] = { { '=', "?4" }, { P2('>', '>'), "?5" }, { P2('<', '<'), "?6" }, { '!', "?7" }, { P2('=', '='), "?8" }, { P2('!', '='), "?9" }, { '[', "?A" }, { ARROW, "?C" }, { '*', "?D" }, { P2('+', '+'), "?E" }, { P2('-', '-'), "?F" }, { '-', "?G" }, { '+', "?H" }, { '&', "?I" }, { '/', "?K" }, { '%', "?L" }, { '<', "?M" }, { P2('<', '='), "?N" }, { '>', "?O" }, { P2('>', '='), "?P" }, { '(', "?R" }, { '~', "?S" }, { '^', "?T" }, { '|', "?U" }, { P2('+', '='), "?Y" }, { P2('-', '='), "?Z" } };
+        for (const Op& op : l) if (h_oper(op.h) == x.h) { o += op.n; return; }
+        mg_bad = true;
+    }
+    u32 mg_access(const Ent& x) {
+        const Ent& o = en(x.parent);
+        u32 a = isk(o.type, h_class) ? 0 : 2;
+        for (u32 q = o.body + 1; q < x.name && tk(q).kind != T_EOF; q = skip(q))
+            if (isp(q + 1, ':')) a = isk(q, h_private) ? 0 : isk(q, h_protected) ? 1 : isk(q, h_public) ? 2 : a;
+        return a;
+    }
+    std::string mangle_symbol(const Ent& x, u32 cls, u32 args, u32 ret, u32 sig_, u32 type_, u32 at) {
+        (void)at;
+        mg_bad = false;
+        std::string o; o.push_back('?');
+        MNames m;
+        const bool fn = x.kind == E_FUNC, ctor_ = fn && (x.flags & F_CTOR), dtor_ = fn && (x.flags & F_DTOR);
+        if (args) return "";
+        if (ctor_ || dtor_) o += ctor_ ? "?0" : "?1";
+        else if (fn && isk(x.name, h_operator)) { if (x.flags & F_CONV) o += "?B"; else mg_m_operator(x, o); }
+        else mg_m_word(x, m, o);
+        if (mg_bad) return "";
+        if (cls) { const Type ot = ty(cls); mg_m_class((i32)ot.a, ot.own, ot.list, cls, m, o); }
+        else { mg_m_spaces(x.ns, m, o); o.push_back('@'); }
+        if (mg_bad) return "";
+        if (!fn) {
+            o.push_back(cls ? (char)('0' + mg_access(x)) : '3');
+            const u32 k = ty(nocv(type_)).k;
+            mg_m_type(type_, m, o);
+            const bool p = k == K_PTR || k == K_LREF || k == K_RREF;
+            if (p) o.push_back('E');
+            o.push_back((char)('A' + cvof(p ? ty(nocv(type_)).a : type_)));
+        } else {
+            if (!cls) o.push_back('Y');
+            else {
+                const u32 a = mg_access(x), k = x.flags & F_STATIC ? 1 : x.flags & F_VIRTUAL ? 2 : 0;
+                const char* t = "ACEIKMQSU";
+                o.push_back(t[a * 3 + k]);
+                if (k != 1) { o.push_back('E'); o.push_back(x.flags & F_CONST ? 'B' : 'A'); }
+            }
+            o.push_back('A');
+            if (ctor_ || dtor_) o.push_back('@');
+            else { mg_m_result(ret, m, o); mg_m_params(sig_, (x.flags & F_ELLIPSIS) != 0, m, o); }
+            o.push_back('Z');
+        }
+        return mg_bad ? std::string() : o;
+    }
+    bool is_intrinsic_helper(const Inst& I) const {
+        if (I.root || I.args || I.cls || ((u32)I.ent & (u32)EMIT)) return false;
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        if (ent >= D->cnt[C_ENT]) return false;
+        const Ent& x = D->ent[ent];
+        if (x.kind != E_FUNC || !(x.flags & F_EXTC)) return false;
+        if (x.name >= D->ntok) return false;
+        std::string p = ntext(x.name);
+        static const char* const prefixes[] = { "_Interlocked", "__iso_volatile_", "_BitScan", "_ReadWriteBarrier", "_byteswap_" };
+        for (const char* q : prefixes) {
+            size_t n = strlen(q);
+            if (p.size() >= n && p.compare(0, n, q) == 0) return true;
+        }
+        return false;
+    }
+    std::string external_func_name(uint32_t inst) {
+        const Inst& I = D->inst[inst];
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        if (ent < D->cnt[C_ENT]) {
+            const Ent& x = D->ent[ent];
+            if (x.flags & F_EXTC) return ntext(x.name);
+            std::string m = mangle_symbol(x, I.cls, I.args, I.ret, I.sig, 0, x.name);
+            if (!m.empty()) return m;
+        }
+        return raw_inst_name(inst);
+    }
+
     // ------------------------------------------------------------ symbols
     uint32_t intern_symbol(SymbolKind kind, const std::string& key, const std::string& name, uint32_t inst, const std::string& bytes = "") {
         auto it = sym_index_.find(key);
@@ -451,24 +778,128 @@ private:
         }
         return "fn_" + std::to_string(inst);
     }
+    bool is_var_inst(const Inst& I) const {
+        return I.args < Sema::SPECIAL && ((u32)I.ent & (u32)EMIT) != 0;
+    }
+    bool is_vtable_inst(const Inst& I) const {
+        return I.args >= Sema::SPECIAL && (I.args & 15) == Sema::SP_VTABLE;
+    }
     uint32_t sym_func(uint32_t inst) {
+        const Inst& I = D->inst[inst];
+        if (!I.root && I.args < Sema::SPECIAL) {
+            uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+            if (ent < D->cnt[C_ENT]) {
+                const Ent& x = D->ent[ent];
+                const u64 nw = h_oper(h_new), dl = h_oper(h_delete);
+                if (x.h == nw || x.h == h_oper(mix(h_new, '['))) return sym_library(0);
+                if (x.h == dl || x.h == h_oper(mix(h_delete, '['))) return sym_library(1);
+            }
+        }
         return intern_symbol(SYM_FUNC, "F:" + std::to_string(inst), inst_name(inst), inst);
     }
     uint32_t sym_data(uint32_t inst) {
+        std::string key = "D:" + std::to_string(inst);
+        auto it = sym_index_.find(key);
+        if (it != sym_index_.end()) return it->second;
         std::string n = "global@" + std::to_string(inst);
         uint32_t ent = (uint32_t)D->inst[inst].ent & ~(uint32_t)(EMIT | RESULT | PICK);
         if (ent < D->cnt[C_ENT]) {
             const Ent& e = D->ent[ent];
             if (e.name && e.name < D->ntok) n = ntext(e.name) + "@" + std::to_string(inst);
         }
-        return intern_symbol(SYM_DATA, "D:" + std::to_string(inst), n, inst);
+        uint32_t id = intern_symbol(SYM_DATA, key, n, inst);
+        prepare_data_symbol(id, inst);
+        return id;
+    }
+    bool type_layout(u32 t, uint32_t& out_size, uint32_t& out_align) {
+        if (isref(t)) { out_size = 8; out_align = 8; return true; }
+        bool sb = bad; bad = false; u32 al = 1;
+        u32 z = sizeof_type(t, 1, al);
+        bool failed = bad != 0; bad = sb;
+        if (failed) {
+            if (is_class(t) && is_empty(t)) { out_size = 1; out_align = 1; }
+            else { out_size = 8; out_align = 8; }
+            return false;
+        }
+        out_size = z ? z : 1;
+        out_align = al ? al : 1;
+        return true;
+    }
+    void prepare_data_symbol(uint32_t id, uint32_t inst) {
+        const Inst& I = D->inst[inst];
+        if (is_vtable_inst(I)) {
+            std::vector<uint32_t> targets;
+            for (u32 n = I.root; n; n = nd(n).next) {
+                const Node& x = nd(n);
+                if (x.op == X_FN) targets.push_back(sym_func(x.a));
+                else targets.push_back(UINT32_MAX);
+            }
+            std::vector<DataReloc> relocs;
+            for (size_t i = 0; i < targets.size(); i++)
+                if (targets[i] != UINT32_MAX) relocs.push_back(DataReloc{ (uint64_t)i * 8, targets[i], 0 });
+            Symbol& s = symbols_[id];
+            s.kind = SYM_DATA; s.name = "vtable@" + std::to_string(inst);
+            s.bytes.assign((targets.size() + 1) * 8, 0);
+            s.size = (uint32_t)s.bytes.size(); s.align = 8; s.flags = 1; s.fixed = true;
+            s.relocs.swap(relocs);
+            return;
+        }
+        if (!is_var_inst(I)) {
+            Symbol& s = symbols_[id];
+            s.size = 8; s.align = 8; s.flags = 1; s.fixed = true;
+            return;
+        }
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        uint32_t sz = 8, al = 8;
+        type_layout(I.sig, sz, al);
+        if (I.params == 2 && ent < D->cnt[C_ENT]) {
+            const Ent& x = D->ent[ent];
+            std::string nm;
+            if (x.flags & F_EXTC) nm = ntext(x.name);
+            else nm = mangle_symbol(x, I.cls, I.args, I.ret, I.sig, I.sig, x.name);
+            if (nm.empty()) nm = ntext(x.name);
+            Symbol& s = symbols_[id];
+            s.kind = SYM_DATA; s.name = nm; s.bytes.clear(); s.size = 0; s.align = 1;
+            s.flags = 2; s.fixed = true; s.relocs.clear();
+            return;
+        }
+        Symbol& s = symbols_[id];
+        s.kind = SYM_DATA; s.size = sz; s.align = al; s.flags = 1; s.fixed = true;
+        s.relocs.clear();
+        if (I.params == 1) {
+            uint64_t v = 0;
+            if (I.root) {
+                const Node& r = nd(I.root);
+                if (r.op == X_INT) v = (uint64_t)r.a | ((uint64_t)r.b << 32);
+            }
+            s.bytes.assign(sz, '\0');
+            for (uint32_t i = 0; i < sz && i < 8; i++) s.bytes[i] = (char)((v >> (8 * i)) & 0xFF);
+        } else {
+            s.bytes.clear();
+        }
     }
     uint32_t sym_string(uint32_t node, const std::string& bytes) {
         return intern_symbol(SYM_STRING, "S:" + std::to_string(node), ".str_" + std::to_string(node), node, bytes);
     }
     uint32_t sym_typeinfo(uint32_t t) {
         std::string k = "T:" + std::to_string(t);
-        return intern_symbol(SYM_DATA, k, "typeinfo@" + std::to_string(t), 0, "");
+        auto it = sym_index_.find(k);
+        if (it != sym_index_.end()) return it->second;
+        std::string tn = info_type_name(t);
+        if (tn.empty()) tn = "?";
+        std::string str_bytes = tn; str_bytes.push_back('\0');
+        uint32_t strid = intern_symbol(SYM_STRING, "TN:" + std::to_string(t), ".tn_" + std::to_string(t), 0, str_bytes);
+        symbols_[strid].fixed = true; symbols_[strid].flags = 1;
+        symbols_[strid].size = (uint32_t)str_bytes.size(); symbols_[strid].align = 1;
+        uint32_t raw_len = 16 + (uint32_t)tn.size() + 2;
+        uint32_t padded = (raw_len + 7u) & ~7u;
+        std::string db(padded, '\0');
+        db[16] = '.'; memcpy(&db[17], tn.data(), tn.size());
+        uint32_t id = intern_symbol(SYM_DATA, k, "typeinfo@" + std::to_string(t), 0, "");
+        Symbol& s = symbols_[id];
+        s.bytes = db; s.size = padded; s.align = 8; s.flags = 1; s.fixed = true;
+        s.relocs.push_back(DataReloc{ 8u, strid, 0 });
+        return id;
     }
     uint32_t sym_guid(uint32_t off, const uint8_t g[16]) {
         std::string k = "G:" + std::to_string(off);
@@ -487,6 +918,14 @@ private:
         std::string name = "d_" + std::to_string(inst) + "_" + std::to_string(d);
         return intern_symbol(SYM_FUNC, k, name, inst);
     }
+    uint32_t sym_helper(const char* name) {
+        return intern_symbol(SYM_FUNC, std::string("H:") + name, name, UINT32_MAX);
+    }
+    static bool is_gx_helper_name(const std::string& name) {
+        return name == "gx_wcslen" || name == "gx_wmemchr" || name == "gx_wmemcmp" ||
+               name == "gx_inf" || name == "gx_inff" || name == "gx_nan" ||
+               name == "gx_nanf" || name == "gx_nans" || name == "gx_nansf";
+    }
     uint32_t sym_library(uint32_t rt_index) {
         static const char* const names[] = {
             "malloc", "free", "memcpy", "memset", "strlen", "gx_wcslen", "memcmp", "memchr",
@@ -494,6 +933,7 @@ private:
             "atexit"
         };
         if (rt_index >= sizeof(names) / sizeof(names[0])) return UINT32_MAX;
+        if (rt_index == 5 || (rt_index >= 8 && rt_index <= 15)) return sym_helper(names[rt_index]);
         return intern_symbol(SYM_LIBRARY, "L:" + std::to_string(rt_index), names[rt_index], UINT32_MAX);
     }
 
@@ -536,6 +976,18 @@ private:
     void emit_ret(FnCtx& f) { emit(f, IR_RET, f.ret_kind); }
     void emit_push(FnCtx& f, uint8_t r) { emit(f, IR_PUSH, r); }
     void emit_pop(FnCtx& f, uint8_t r) { emit(f, IR_POP, r); }
+    void emit_call1(FnCtx& f, uint32_t sym, uint8_t argreg) {
+        // Matches lower_call's dynamic home-space reserve so optimizer frame shrink stays safe.
+        emit_mov_rr64(f, R11, RSP);
+        emit_sub_ri64(f, RSP, 16);
+        emit(f, IR_AND_RI64, RSP, 0, (uint64_t)(int64_t)-16);
+        emit(f, IR_MOV_MR64, RSP, R11, 0, 0);
+        emit_sub_ri64(f, RSP, 32);
+        emit_mov_rr64(f, argreg, RAX);
+        emit(f, IR_CALL_SYM, 0, 0, sym, CALL_ARGS | 1u);
+        emit_add_ri64(f, RSP, 32);
+        emit(f, IR_MOV_RM64, RSP, RSP, 0, 0);
+    }
     int64_t scratch_off(const FnCtx& f, uint32_t slot) const { return -(f.local_bytes + 8 * (int64_t)(slot + 1)); }
     int64_t argstage_off(const FnCtx& f, uint32_t slot) const { return -(f.local_bytes + 8 * (int64_t)SCRATCH_SLOTS + 8 * (int64_t)(slot + 1)); }
     int64_t retbuf_off(const FnCtx& f) const { return -(f.local_bytes + 8 * (int64_t)SCRATCH_SLOTS + 8 * (int64_t)ARGSTAGE_SLOTS + 16); }
@@ -1147,14 +1599,6 @@ private:
             ok = true;
             break;
         case X_GLOBAL: {
-            const Inst& gi = D->inst[x.a];
-            if (gi.params == 1 && gi.root && nd(gi.root).op == X_INT && x.t && !is_float(x.t) && !is_class(x.t) && !is_arr(x.t)) {
-                const Node& k = nd(gi.root);
-                emit_mov_ri64(f, RAX, (uint64_t)k.a | ((uint64_t)k.b << 32));
-                normalize(f, x.t);
-                ok = true;
-                break;
-            }
             uint32_t sid = sym_data(x.a);
             emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sid, 0);
             ok = load_address_value(f, x.t);
@@ -2162,9 +2606,8 @@ private:
                     dsym = ti->second;
                 }
                 emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, dsym, 0);
-                emit_mov_rr64(f, RCX, RAX);
                 uint32_t at_exit = sym_library(16);
-                emit(f, IR_CALL_SYM, 0, 0, at_exit, CALL_ARGS | 1u);
+                emit_call1(f, at_exit, RCX);
             }
             bind_label(f, skip);
             ok = true;
@@ -2290,57 +2733,8 @@ private:
         return true;
     }
 
-    bool prepare_function(FnCtx& f) {
-        const Inst& I = *f.I;
-        u32 ret = I.ret ? I.ret : K_VOID;
-        f.ret_type = ret;
-        f.is_main = I.args < Sema::SPECIAL && !((u32)I.ent & (u32)EMIT) &&
-                    ((u32)I.ent & ~(u32)(EMIT | RESULT | PICK)) < D->cnt[C_ENT] &&
-                    en(((u32)I.ent & ~(u32)(EMIT | RESULT | PICK))).h == h_main &&
-                    en(((u32)I.ent & ~(u32)(EMIT | RESULT | PICK))).scope == GLOBAL;
-        if (isref(ret)) {
-            f.ret_void = false; f.ret_fp = false; f.ret_kind = RET_INT;
-        } else if (is_class(ret)) {
-            if (by_ptr(ret)) {
-                f.ret_byptr = true; f.ret_void = true; f.ret_kind = RET_VOID;
-            } else if (trivial(ret, 0) && trivial(ret, F_DTOR)) {
-                int64_t sz = 0;
-                bool sb = bad; bad = false; u32 al = 1; u32 z = sizeof_type(ret, 1, al); bool failed = bad != 0; bad = sb;
-                if (failed) return gap(f, "ret-type", "could not size class return type");
-                sz = z;
-                if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
-                    f.ret_class_small = true; f.ret_void = false; f.ret_kind = RET_INT;
-                } else if (sz > 8) {
-                    f.ret_byptr = true; f.ret_class_sret_trivial = true; f.ret_void = true; f.ret_kind = RET_VOID;
-                } else {
-                    return gap(f, "class-return", "trivial class return size " + std::to_string(sz) + " is not supported");
-                }
-            } else {
-                return gap(f, "class-return", "non-trivial class by-value return");
-            }
-        } else if (nocv(ret) == K_VOID) {
-            f.ret_void = true; f.ret_kind = RET_VOID;
-        } else if (is_float(ret)) {
-            if (base_kind(ret) == K_LDOUBLE) return gap(f, "long-double", "long double return is not supported");
-            f.ret_fp = true; f.ret_void = false; f.ret_kind = RET_FP;
-        } else {
-            f.ret_void = false; f.ret_kind = RET_INT;
-        }
-
-        u32 self_cls = 0;
-        if (I.args >= Sema::SPECIAL) {
-            if ((I.args & 15) != Sema::SP_STATIC) self_cls = I.cls;
-        } else {
-            u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
-            if (ent < D->cnt[C_ENT]) {
-                const Ent& e = D->ent[ent];
-                if (I.cls && !(e.flags & (F_STATIC | F_FRIEND))) self_cls = I.cls;
-            }
-        }
-        if (!determine_self(f, self_cls)) return false;
-
-        // Pre-allocate all locals / detect unsupported storage.
-        for (u32 l = I.vars; l; l = nd(l).e) {
+    bool declare_locals(FnCtx& f, u32 vars) {
+        for (u32 l = vars; l; l = nd(l).e) {
             if (nd(l).op != L_VAR) continue;
             const Node& v = nd(l);
             if (v.c & LF_STATIC) {
@@ -2394,6 +2788,60 @@ private:
             f.local_off[l] = -f.low;
             f.local_size[l] = (uint32_t)sz;
         }
+        return true;
+    }
+
+    bool prepare_function(FnCtx& f) {
+        const Inst& I = *f.I;
+        u32 ret = I.ret ? I.ret : K_VOID;
+        f.ret_type = ret;
+        f.is_main = I.args < Sema::SPECIAL && !((u32)I.ent & (u32)EMIT) &&
+                    ((u32)I.ent & ~(u32)(EMIT | RESULT | PICK)) < D->cnt[C_ENT] &&
+                    en(((u32)I.ent & ~(u32)(EMIT | RESULT | PICK))).h == h_main &&
+                    en(((u32)I.ent & ~(u32)(EMIT | RESULT | PICK))).scope == GLOBAL;
+        if (isref(ret)) {
+            f.ret_void = false; f.ret_fp = false; f.ret_kind = RET_INT;
+        } else if (is_class(ret)) {
+            if (by_ptr(ret)) {
+                f.ret_byptr = true; f.ret_void = true; f.ret_kind = RET_VOID;
+            } else if (trivial(ret, 0) && trivial(ret, F_DTOR)) {
+                int64_t sz = 0;
+                bool sb = bad; bad = false; u32 al = 1; u32 z = sizeof_type(ret, 1, al); bool failed = bad != 0; bad = sb;
+                if (failed) return gap(f, "ret-type", "could not size class return type");
+                sz = z;
+                if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+                    f.ret_class_small = true; f.ret_void = false; f.ret_kind = RET_INT;
+                } else if (sz > 8) {
+                    f.ret_byptr = true; f.ret_class_sret_trivial = true; f.ret_void = true; f.ret_kind = RET_VOID;
+                } else {
+                    return gap(f, "class-return", "trivial class return size " + std::to_string(sz) + " is not supported");
+                }
+            } else {
+                return gap(f, "class-return", "non-trivial class by-value return");
+            }
+        } else if (nocv(ret) == K_VOID) {
+            f.ret_void = true; f.ret_kind = RET_VOID;
+        } else if (is_float(ret)) {
+            if (base_kind(ret) == K_LDOUBLE) return gap(f, "long-double", "long double return is not supported");
+            f.ret_fp = true; f.ret_void = false; f.ret_kind = RET_FP;
+        } else {
+            f.ret_void = false; f.ret_kind = RET_INT;
+        }
+
+        u32 self_cls = 0;
+        if (I.args >= Sema::SPECIAL) {
+            if ((I.args & 15) != Sema::SP_STATIC) self_cls = I.cls;
+        } else {
+            u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
+            if (ent < D->cnt[C_ENT]) {
+                const Ent& e = D->ent[ent];
+                if (I.cls && !(e.flags & (F_STATIC | F_FRIEND))) self_cls = I.cls;
+            }
+        }
+        if (!determine_self(f, self_cls)) return false;
+
+        // Pre-allocate all locals / detect unsupported storage.
+        if (!declare_locals(f, I.vars)) return false;
         // Hidden class-return pointer is the first node of I.params when by_ptr(ret).
         u32 params = I.params;
         if (f.ret_byptr && !f.ret_class_sret_trivial) {
@@ -2536,6 +2984,305 @@ private:
         return true;
     }
 
+    bool resolve_fixups(FnCtx& f) {
+        for (auto& fx : f.fixups) {
+            int64_t target = f.labels[(size_t)fx.second];
+            if (target < 0) return gap(f, "branch", "internal label was never bound");
+            if (target >= (int64_t)f.ops.size()) return gap(f, "branch", "branch target out of range");
+            f.ops[fx.first].imm = (uint64_t)target;
+            if (!(f.ops[(size_t)target].flags & 1)) f.ops[(size_t)target].flags |= 1;
+        }
+        return true;
+    }
+
+    bool lower_global_body(uint32_t gv, u32 body, bool reg_fini, uint32_t fini_sym, FnCtx& f) {
+        const Inst& I = D->inst[gv];
+        f.inst = gv; f.I = &I;
+        f.ret_type = K_VOID; f.ret_void = true; f.ret_kind = RET_VOID;
+        if (!declare_locals(f, I.vars)) return false;
+        f.local_bytes = f.low;
+        f.frame_size = align16(calltemp_base_mag(f) + 32 + STACK_ARG_BYTES);
+        emit_push(f, RBP);
+        emit_mov_rr64(f, RBP, RSP);
+        emit(f, IR_PROLOGUE_SUB_RSP, RSP, 0, (uint64_t)f.frame_size);
+        if (body && !lower_stmts(f, body)) return false;
+        if (reg_fini && fini_sym != UINT32_MAX) {
+            emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, fini_sym, 0);
+            uint32_t at_exit = sym_library(16);
+            emit_call1(f, at_exit, RCX);
+        }
+        emit_leave(f);
+        emit_ret(f);
+        if (!resolve_fixups(f)) return false;
+        f.frame_size = align16(calltemp_base_mag(f) + f.calltemp_used + 32 + STACK_ARG_BYTES);
+        if (f.ops.size() > 2 && f.ops[2].op == IR_PROLOGUE_SUB_RSP) f.ops[2].imm = (uint64_t)f.frame_size;
+        return true;
+    }
+
+    bool lower_helper_ir(FnCtx& f, const std::string& name) {
+        auto start = [&](uint8_t rk) {
+            f.ret_kind = rk;
+            f.ret_void = (rk == RET_VOID);
+            f.ret_fp = (rk == RET_FP);
+            f.local_bytes = 0; f.low = 0; f.calltemp_used = 0;
+            f.frame_size = align16(calltemp_base_mag(f) + 32 + STACK_ARG_BYTES);
+            emit_push(f, RBP);
+            emit_mov_rr64(f, RBP, RSP);
+            emit(f, IR_PROLOGUE_SUB_RSP, RSP, 0, (uint64_t)f.frame_size);
+        };
+        auto finish = [&]() -> bool {
+            emit_leave(f);
+            emit_ret(f);
+            if (!resolve_fixups(f)) return false;
+            f.frame_size = align16(calltemp_base_mag(f) + f.calltemp_used + 32 + STACK_ARG_BYTES);
+            if (f.ops.size() > 2 && f.ops[2].op == IR_PROLOGUE_SUB_RSP) f.ops[2].imm = (uint64_t)f.frame_size;
+            return true;
+        };
+
+        if (name == "gx_inf" || name == "gx_nan" || name == "gx_nans" || name == "gx_inff" || name == "gx_nanf" || name == "gx_nansf") {
+            start(RET_FP);
+            uint64_t bits = 0; bool single = false;
+            if (name == "gx_inf") bits = 0x7FF0000000000000ull;
+            else if (name == "gx_nan") bits = 0x7FF8000000000000ull;
+            else if (name == "gx_nans") bits = 0x7FF0000000000001ull;
+            else if (name == "gx_inff") { bits = 0x7F800000ull; single = true; }
+            else if (name == "gx_nanf") { bits = 0x7FC00000ull; single = true; }
+            else { bits = 0x7F800001ull; single = true; }
+            emit_mov_ri64(f, RAX, bits);
+            emit(f, single ? IR_MOVD_XR : IR_MOVQ_XR, XMM0, RAX);
+            return finish();
+        }
+        if (name == "gx_wcslen") {
+            start(RET_INT);
+            emit_mov_rr64(f, R10, RCX);
+            emit_mov_ri64(f, RAX, 0);
+            uint32_t loop = new_label(f), done = new_label(f);
+            bind_label(f, loop);
+            emit(f, IR_MOVZX_RM16, RCX, R10, 0, 0);
+            emit_test_rr64(f, RCX, RCX);
+            emit_jcc(f, CC_E, done);
+            emit_add_ri64(f, R10, 2);
+            emit_add_ri64(f, RAX, 1);
+            emit_jmp(f, loop);
+            bind_label(f, done);
+            return finish();
+        }
+        if (name == "gx_wmemchr") {
+            start(RET_INT);
+            emit_mov_rr64(f, R10, RCX);
+            emit_mov_rr64(f, R11, RDX);
+            emit(f, IR_AND_RI64, R11, 0, 0xFFFF);
+            emit_mov_rr64(f, RAX, R8);
+            uint32_t loop = new_label(f), found = new_label(f), nullp = new_label(f), done = new_label(f);
+            bind_label(f, loop);
+            emit_test_rr64(f, RAX, RAX);
+            emit_jcc(f, CC_E, nullp);
+            emit(f, IR_MOVZX_RM16, RCX, R10, 0, 0);
+            emit_cmp_rr64(f, RCX, R11);
+            emit_jcc(f, CC_E, found);
+            emit_add_ri64(f, R10, 2);
+            emit_sub_ri64(f, RAX, 1);
+            emit_jmp(f, loop);
+            bind_label(f, found);
+            emit_mov_rr64(f, RAX, R10);
+            emit_jmp(f, done);
+            bind_label(f, nullp);
+            emit_mov_ri64(f, RAX, 0);
+            bind_label(f, done);
+            return finish();
+        }
+        if (name == "gx_wmemcmp") {
+            start(RET_INT);
+            emit_mov_rr64(f, R10, RCX);
+            emit_mov_rr64(f, R11, RDX);
+            emit_mov_rr64(f, RAX, R8);
+            uint32_t loop = new_label(f), zero = new_label(f), diff = new_label(f), less = new_label(f), done = new_label(f);
+            bind_label(f, loop);
+            emit_test_rr64(f, RAX, RAX);
+            emit_jcc(f, CC_E, zero);
+            emit(f, IR_MOVZX_RM16, RCX, R10, 0, 0);
+            emit(f, IR_MOVZX_RM16, RDX, R11, 0, 0);
+            emit_cmp_rr64(f, RCX, RDX);
+            emit_jcc(f, CC_NE, diff);
+            emit_add_ri64(f, R10, 2);
+            emit_add_ri64(f, R11, 2);
+            emit_sub_ri64(f, RAX, 1);
+            emit_jmp(f, loop);
+            bind_label(f, diff);
+            emit_cmp_rr64(f, RCX, RDX);
+            emit_jcc(f, CC_B, less);
+            emit_mov_ri64(f, RAX, 1);
+            emit_jmp(f, done);
+            bind_label(f, less);
+            emit_mov_ri64(f, RAX, ~0ull);
+            emit_jmp(f, done);
+            bind_label(f, zero);
+            emit_mov_ri64(f, RAX, 0);
+            bind_label(f, done);
+            return finish();
+        }
+        if (name == "_ReadWriteBarrier") {
+            start(RET_VOID);
+            return finish();
+        }
+        if (name.rfind("__iso_volatile_", 0) == 0) {
+            bool store = name.rfind("__iso_volatile_store", 0) == 0;
+            int width = 0;
+            if (name.size() >= 2 && name.compare(name.size() - 2, 2, "64") == 0) width = 64;
+            else if (name.size() >= 2 && name.compare(name.size() - 2, 2, "16") == 0) width = 16;
+            else if (name.size() >= 1 && name.back() == '8') width = 8;
+            else width = 32;
+            if (store) {
+                start(RET_VOID);
+                emit_mov_rr64(f, RAX, RDX);
+                if (width == 64) emit(f, IR_MOV_MR64, RCX, RAX, 0, 0);
+                else if (width == 32) emit(f, IR_MOV_MR32, RCX, RAX, 0, 0);
+                else if (width == 16) emit(f, IR_MOV_MR16, RCX, RAX, 0, 0);
+                else emit(f, IR_MOV_MR8, RCX, RAX, 0, 0);
+                return finish();
+            } else {
+                start(RET_INT);
+                if (width == 64) load_scalar_from(f, K_LLONG, RCX, 0);
+                else if (width == 32) load_scalar_from(f, K_INT, RCX, 0);
+                else if (width == 16) load_scalar_from(f, K_SHORT, RCX, 0);
+                else load_scalar_from(f, K_CHAR, RCX, 0);
+                return finish();
+            }
+        }
+        if (name == "_byteswap_ushort") {
+            start(RET_INT);
+            emit_mov_rr64(f, RAX, RCX);
+            emit(f, IR_AND_RI64, RAX, 0, 0xFFFF);
+            emit_mov_rr64(f, R10, RAX);
+            emit(f, IR_SHR_I64, RAX, 8, 0, 0);
+            emit(f, IR_SHL_I64, R10, 8, 0, 0);
+            emit(f, IR_OR_RR64, RAX, R10);
+            emit(f, IR_AND_RI64, RAX, 0, 0xFFFF);
+            return finish();
+        }
+        if (name == "_byteswap_ulong") {
+            start(RET_INT);
+            emit_mov_rr32(f, RAX, RCX);
+            emit(f, IR_BSWAP32, RAX, 0, 0, 0);
+            emit_mov_rr32(f, RAX, RAX);
+            return finish();
+        }
+        if (name == "_byteswap_uint64") {
+            start(RET_INT);
+            emit_mov_rr64(f, RAX, RCX);
+            emit(f, IR_BSWAP64, RAX, 0, 0, 0);
+            return finish();
+        }
+        if (name.rfind("_BitScan", 0) == 0) {
+            bool rev = name.find("Reverse") != std::string::npos;
+            bool wide = name.size() >= 2 && name.compare(name.size() - 2, 2, "64") == 0;
+            start(RET_INT);
+            emit_mov_rr64(f, R10, RCX);
+            if (wide) emit_mov_rr64(f, R11, RDX); else emit_mov_rr32(f, R11, RDX);
+            uint32_t zero = new_label(f), loop = new_label(f), done = new_label(f), end = new_label(f);
+            emit_test_rr64(f, R11, R11);
+            emit_jcc(f, CC_E, zero);
+            emit_mov_ri64(f, RAX, 0);
+            bind_label(f, loop);
+            if (!rev) {
+                emit_mov_rr64(f, RDX, R11);
+                emit(f, IR_AND_RI64, RDX, 0, 1);
+                emit_test_rr64(f, RDX, RDX);
+                emit_jcc(f, CC_NE, done);
+                emit(f, IR_SHR_I64, R11, 1, 0, 0);
+                emit_add_ri64(f, RAX, 1);
+                emit_jmp(f, loop);
+            } else {
+                emit(f, IR_SHR_I64, R11, 1, 0, 0);
+                emit_jcc(f, CC_E, done);
+                emit_add_ri64(f, RAX, 1);
+                emit_jmp(f, loop);
+            }
+            bind_label(f, done);
+            emit(f, IR_MOV_MR32, R10, RAX, 0, 0);
+            emit_mov_ri64(f, RAX, 1);
+            emit_jmp(f, end);
+            bind_label(f, zero);
+            emit_mov_ri64(f, RAX, 0);
+            bind_label(f, end);
+            return finish();
+        }
+        if (name.rfind("_Interlocked", 0) == 0) {
+            std::string rest = name.substr(std::strlen("_Interlocked"));
+            int width = 32; bool pointer = false;
+            if (rest.size() >= 7 && rest.compare(rest.size() - 7, 7, "Pointer") == 0) {
+                pointer = true; width = 64; rest.resize(rest.size() - 7);
+            } else if (rest.size() >= 2 && rest.compare(rest.size() - 2, 2, "64") == 0) {
+                width = 64; rest.resize(rest.size() - 2);
+            } else if (rest.size() >= 2 && rest.compare(rest.size() - 2, 2, "16") == 0) {
+                width = 16; rest.resize(rest.size() - 2);
+            } else if (!rest.empty() && rest.back() == '8') {
+                width = 8; rest.pop_back();
+            }
+            u32 t = pointer ? K_ULLONG : width == 8 ? K_CHAR : width == 16 ? K_SHORT : width == 32 ? K_LONG : K_LLONG;
+            start(RET_INT);
+            if (rest == "Increment" || rest == "Decrement") {
+                load_scalar_from(f, t, RCX, 0);
+                emit(f, rest == "Increment" ? IR_ADD_RI64 : IR_SUB_RI64, RAX, 0, 1);
+                store_scalar_to(f, t, RCX, 0);
+                normalize(f, t);
+                return finish();
+            }
+            if (rest == "Exchange") {
+                load_scalar_from(f, t, RCX, 0);
+                emit_mov_rr64(f, R10, RAX);
+                emit_mov_rr64(f, RAX, RDX);
+                normalize(f, t);
+                store_scalar_to(f, t, RCX, 0);
+                emit_mov_rr64(f, RAX, R10);
+                normalize(f, t);
+                return finish();
+            }
+            if (rest == "ExchangeAdd") {
+                load_scalar_from(f, t, RCX, 0);
+                emit_mov_rr64(f, R10, RAX);
+                emit_mov_rr64(f, RAX, RDX);
+                normalize(f, t);
+                emit(f, IR_ADD_RR64, RAX, R10);
+                store_scalar_to(f, t, RCX, 0);
+                emit_mov_rr64(f, RAX, R10);
+                normalize(f, t);
+                return finish();
+            }
+            if (rest == "CompareExchange") {
+                load_scalar_from(f, t, RCX, 0);
+                emit_mov_rr64(f, R10, RAX);
+                emit_mov_rr64(f, RAX, R8);
+                normalize(f, t);
+                emit_cmp_rr64(f, RAX, R10);
+                uint32_t skip = new_label(f);
+                emit_jcc(f, CC_NE, skip);
+                emit_mov_rr64(f, RAX, RDX);
+                normalize(f, t);
+                store_scalar_to(f, t, RCX, 0);
+                bind_label(f, skip);
+                emit_mov_rr64(f, RAX, R10);
+                normalize(f, t);
+                return finish();
+            }
+            if (rest == "And" || rest == "Or" || rest == "Xor") {
+                load_scalar_from(f, t, RCX, 0);
+                emit_mov_rr64(f, R10, RAX);
+                emit_mov_rr64(f, RAX, RDX);
+                normalize(f, t);
+                if (rest == "And") emit(f, IR_AND_RR64, RAX, R10);
+                else if (rest == "Or") emit(f, IR_OR_RR64, RAX, R10);
+                else emit(f, IR_XOR_RR64, RAX, R10);
+                store_scalar_to(f, t, RCX, 0);
+                emit_mov_rr64(f, RAX, R10);
+                normalize(f, t);
+                return finish();
+            }
+            return false;
+        }
+        return false;
+    }
+
     // ------------------------------------------------------------ validation
     void add_err(FnReport& r, const std::string& e) { r.errors.push_back(e); }
     bool is_mem_op(uint8_t op) {
@@ -2641,21 +3388,46 @@ inline JsonReport ToIr::lower_all(Db* db) {
     sym_index_.clear();
     pending_thunks_.clear();
     thunk_index_.clear();
+    global_insts_.clear();
+    auto push_synth = [&](FnReport& fr, FnCtx& f) {
+        if (!f.gap_flag) {
+            fr.lowered = true;
+            fr.ops = (uint32_t)f.ops.size();
+            fr.frame = (uint32_t)f.frame_size;
+            fr.ret_kind = f.ret_kind;
+            fr.code = f.ops;
+            validate_fn(f, fr);
+            rep.total_ops += fr.ops;
+            for (const IrOp& o : f.ops) if (o.op < IR__COUNT) rep.hist.counts[o.op]++;
+            if (!fr.errors.empty()) rep.validation_errors += (uint32_t)fr.errors.size();
+        } else {
+            fr.lowered = false;
+            fr.valid = false;
+            fr.gap_kind = f.gap_kind.empty() ? "synthetic" : f.gap_kind;
+            fr.gap = f.gapmsg.empty() ? "synthetic lowering failed" : f.gapmsg;
+            rep.functions_with_gap++;
+        }
+        rep.functions.push_back(fr);
+    };
     uint32_t ni = D->cnt[C_INST];
     for (uint32_t id = 1; id < ni; id++) {
         const Inst& I = D->inst[id];
-        if (I.status != I_DONE || !I.root) continue;
+        if (I.status != I_DONE) continue;
+        if (I.args >= Sema::SPECIAL) {
+            if ((I.args & 15) == Sema::SP_VTABLE) { sym_data(id); continue; }
+        } else if ((u32)I.ent & (u32)EMIT) {
+            sym_data(id);
+            global_insts_.push_back(id);
+            continue;
+        }
+        if (!I.root) continue;
         bool is_func = false;
         if (I.args >= Sema::SPECIAL) {
             uint32_t k = (I.args - Sema::SPECIAL) & 15;
             is_func = (k != Sema::SP_VTABLE);
         } else {
-            if ((u32)I.ent & (u32)EMIT) {
-                is_func = false; // global variable initializer, not a function body
-            } else {
-                u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
-                if (ent < D->cnt[C_ENT] && D->ent[ent].kind == E_FUNC && I.root) is_func = true;
-            }
+            u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
+            if (ent < D->cnt[C_ENT] && D->ent[ent].kind == E_FUNC) is_func = true;
         }
         if (!is_func) continue;
         rep.functions_total++;
@@ -2727,6 +3499,63 @@ inline JsonReport ToIr::lower_all(Db* db) {
         }
         rep.functions.push_back(tr);
     }
+    // Global variable initializers and destructors, in the order MSVC/generated-C start_ uses.
+    std::vector<uint32_t> starts;
+    for (uint32_t gid : global_insts_) {
+        const Inst& I = D->inst[gid];
+        if (I.params == 3 && (I.root || I.fini)) starts.push_back(gid);
+    }
+    std::stable_sort(starts.begin(), starts.end(), [&](uint32_t a, uint32_t b) {
+        uint32_t ea = (uint32_t)D->inst[a].ent & ~(uint32_t)EMIT;
+        uint32_t eb = (uint32_t)D->inst[b].ent & ~(uint32_t)EMIT;
+        uint32_t na = ea < D->cnt[C_ENT] ? (uint32_t)D->ent[ea].name : 0;
+        uint32_t nb = eb < D->cnt[C_ENT] ? (uint32_t)D->ent[eb].name : 0;
+        return na < nb;
+    });
+    for (uint32_t gid : starts) {
+        const Inst& I = D->inst[gid];
+        uint32_t fini_sym = UINT32_MAX;
+        if (I.fini) {
+            fini_sym = intern_symbol(SYM_FUNC, "GF:" + std::to_string(gid), "__gfini_" + std::to_string(gid), UINT32_MAX);
+            symbols_[fini_sym].kind = SYM_FUNC; symbols_[fini_sym].flags = 1; symbols_[fini_sym].fixed = true;
+            FnCtx ff; ff.inst = gid; ff.I = &I;
+            FnReport fr; fr.inst = gid; fr.name = "__gfini_" + std::to_string(gid);
+            fr.synthetic = true; fr.sym = fini_sym;
+            bool ok = lower_global_body(gid, I.fini, false, UINT32_MAX, ff);
+            if (!ok && !ff.gap_flag) { ff.gap_flag = true; ff.gap_kind = "global-fini"; ff.gapmsg = "global destructor lowering failed"; }
+            push_synth(fr, ff);
+        }
+        uint32_t init_sym = intern_symbol(SYM_FUNC, "GI:" + std::to_string(gid), "__ginit_" + std::to_string(gid), UINT32_MAX);
+        symbols_[init_sym].kind = SYM_FUNC; symbols_[init_sym].flags = 1; symbols_[init_sym].fixed = true;
+        FnCtx fi; fi.inst = gid; fi.I = &I;
+        FnReport ir; ir.inst = gid; ir.name = "__ginit_" + std::to_string(gid);
+        ir.synthetic = true; ir.init_fn = true; ir.sym = init_sym;
+        bool ok = lower_global_body(gid, I.root, I.fini != 0, fini_sym, fi);
+        if (!ok && !fi.gap_flag) { fi.gap_flag = true; fi.gap_kind = "global-init"; fi.gapmsg = "global initializer lowering failed"; }
+        push_synth(ir, fi);
+    }
+    // Runtime helper definitions (gx_* and MSVC intrinsic helpers) emitted as local functions.
+    std::vector<uint32_t> helper_ids;
+    for (uint32_t i = 0; i < (uint32_t)symbols_.size(); i++) {
+        const Symbol& s = symbols_[i];
+        if (s.fixed || s.kind != SYM_FUNC) continue;
+        if (s.inst == UINT32_MAX) {
+            if (is_gx_helper_name(s.name)) helper_ids.push_back(i);
+        } else if (s.inst < D->cnt[C_INST] && !D->inst[s.inst].root && is_intrinsic_helper(D->inst[s.inst])) {
+            helper_ids.push_back(i);
+        }
+    }
+    for (uint32_t sid : helper_ids) {
+        std::string hname = symbols_[sid].inst == UINT32_MAX ? symbols_[sid].name : raw_inst_name(symbols_[sid].inst);
+        uint32_t hinst = symbols_[sid].inst;
+        symbols_[sid].name = hname; symbols_[sid].fixed = true; symbols_[sid].flags = 1;
+        FnCtx hf;
+        FnReport hr; hr.inst = hinst == UINT32_MAX ? 0 : hinst; hr.name = hname;
+        hr.synthetic = true; hr.sym = sid;
+        bool ok = lower_helper_ir(hf, hname);
+        if (!ok && !hf.gap_flag) { hf.gap_flag = true; hf.gap_kind = "helper"; hf.gapmsg = "unsupported runtime helper " + hname; }
+        push_synth(hr, hf);
+    }
     finalize_symbols();
     rep.symbols = symbols_;
     return rep;
@@ -2756,7 +3585,7 @@ inline std::string ToIr::to_bundle(const JsonReport& r) {
     uint32_t nf = 0, no = 0;
     for (const FnReport& f : r.functions) if (f.lowered && f.valid) { nf++; no += (uint32_t)f.code.size(); }
     o.append("GXIRBND1", 8);
-    bundle_u32(o, 1u);
+    bundle_u32(o, 2u);
     bundle_u32(o, (uint32_t)r.symbols.size());
     bundle_u32(o, nf);
     bundle_u32(o, no);
@@ -2769,14 +3598,19 @@ inline std::string ToIr::to_bundle(const JsonReport& r) {
         bundle_u32(o, s.size);
         bundle_u32(o, s.align);
         bundle_u32(o, s.flags);
-        bundle_u32(o, 0u);
+        bundle_u32(o, (uint32_t)s.relocs.size());
         o.append(s.name);
         o.append(s.bytes);
+        for (const DataReloc& rl : s.relocs) {
+            bundle_u64(o, rl.offset);
+            bundle_u32(o, rl.target);
+            bundle_u32(o, (uint32_t)rl.addend);
+        }
     }
     for (const FnReport& f : r.functions) {
         if (!(f.lowered && f.valid)) continue;
         bundle_u32(o, f.sym);
-        bundle_u32(o, (f.synthetic ? 1u : 0u));
+        bundle_u32(o, (f.synthetic ? 1u : 0u) | (f.init_fn ? 2u : 0u));
         bundle_u32(o, (uint32_t)f.code.size());
         bundle_u32(o, f.frame);
         bundle_u32(o, (uint32_t)f.ret_kind);

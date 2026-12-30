@@ -1,10 +1,11 @@
 // Binary IR-bundle loader and GPU pipeline runner for direct C++ lowering.
-// Bundle format (little-endian, version 1):
-//   header: "GXIRBND1", version=1, num_symbols, num_functions, total_ops, reserved
-//   symbol: 8 x u32 (kind, name_len, data_len, inst, size, align, flags, reserved)
-//           followed by name bytes and data bytes
+// Bundle format (little-endian, version 2):
+//   header: "GXIRBND1", version=2, num_symbols, num_functions, total_ops, reserved
+//   symbol: 8 x u32 (kind, name_len, data_len, inst, size, align, flags, num_relocs)
+//           followed by name bytes, data bytes and num_relocs x (u64 offset, u32 target, i32 addend)
 //   function: 6 x u32 (sym, flags, num_ops, frame, ret_kind, inst)
 //             followed by num_ops x (u64 lo, u64 imm) IrOp records
+//   function flags: bit 0 synthetic, bit 1 ELF init_array entry, bit 2 ELF fini_array entry
 #include "ir_bundle.hpp"
 #include "compiler_api.hpp"
 #include "optimize.hpp"
@@ -28,10 +29,17 @@ struct Buf {
     }
 };
 
+struct BReloc {
+    uint64_t offset = 0;
+    uint32_t target = 0;
+    int32_t addend = 0;
+};
+
 struct BSymbol {
     uint32_t kind = 0, inst = 0, size = 0, align = 1, flags = 0;
     std::string name;
     std::vector<uint8_t> bytes;
+    std::vector<BReloc> relocs;
 };
 
 struct BFunc {
@@ -95,7 +103,8 @@ bool build_elf(const std::vector<BSymbol>& syms,
                std::string& err) {
     // Section contents and data-symbol placement.
     std::vector<uint8_t> rodata, data;
-    uint64_t bss_size = 0;
+    uint64_t bss_size = 0, data_align = 16;
+    uint64_t max_bss_align = 16;
     struct Place { uint16_t shndx = 0; uint64_t value = 0; };
     std::vector<Place> place(syms.size());
     auto align_up = [](uint64_t v, uint64_t a) -> uint64_t {
@@ -111,13 +120,18 @@ bool build_elf(const std::vector<BSymbol>& syms,
             rodata.insert(rodata.end(), s.bytes.begin(), s.bytes.end());
             if (s.bytes.empty()) rodata.push_back(0);
         } else if (s.kind == 1) { // SYM_DATA
+            if (!(s.flags & 1)) continue; // undefined external variable
             if (!s.bytes.empty()) {
                 uint64_t a = s.align ? s.align : 1;
-                rodata.resize((size_t)align_up(rodata.size(), a), 0);
-                place[i] = { 2, rodata.size() };
-                rodata.insert(rodata.end(), s.bytes.begin(), s.bytes.end());
+                if (a > 4096) a = 4096;
+                if (a > data_align) data_align = a;
+                data.resize((size_t)align_up(data.size(), a), 0);
+                place[i] = { 3, data.size() };
+                data.insert(data.end(), s.bytes.begin(), s.bytes.end());
             } else {
                 uint64_t a = s.align ? s.align : 1;
+                if (a > 4096) a = 4096;
+                if (a > max_bss_align) max_bss_align = a;
                 uint64_t sz = s.size ? s.size : 1;
                 bss_size = align_up(bss_size, a);
                 place[i] = { 4, bss_size };
@@ -148,10 +162,14 @@ bool build_elf(const std::vector<BSymbol>& syms,
             }
         } else if (s.kind == 2 || s.kind == 1) {
             e.type = 1; // STT_OBJECT
-            e.shndx = place[i].shndx; e.value = place[i].value;
-            e.size = s.kind == 2 ? s.bytes.size() : (s.size ? s.size : 1);
-            if (s.kind == 2 && s.bytes.empty()) e.size = 1;
-            e.bind = (s.flags & 2) ? 1 : 0;
+            if (s.kind == 1 && !(s.flags & 1)) {
+                e.shndx = 0; e.value = 0; e.size = 0; e.bind = 1; // undefined external variable
+            } else {
+                e.shndx = place[i].shndx; e.value = place[i].value;
+                e.size = s.kind == 2 ? s.bytes.size() : (s.size ? s.size : 1);
+                if (s.kind == 2 && s.bytes.empty()) e.size = 1;
+                e.bind = (s.flags & 2) ? 1 : 0;
+            }
         } else if (s.kind == 3) { // SYM_LIBRARY
             e.type = 2; e.shndx = 0; e.bind = 1;
         } else {
@@ -192,6 +210,40 @@ bool build_elf(const std::vector<BSymbol>& syms,
         }
     }
 
+    // Relocations inside .data (pointers in vtables and typeinfo records).
+    std::vector<RelocEntry> rel_data_entries;
+    for (size_t i = 0; i < syms.size(); i++) {
+        const BSymbol& s = syms[i];
+        if (s.relocs.empty()) continue;
+        if (s.kind != 1 || s.bytes.empty() || place[i].shndx != 3) {
+            err = "ir-bundle: data relocation on non-data symbol " + s.name;
+            return false;
+        }
+        for (const BReloc& br : s.relocs) {
+            if (br.offset > s.bytes.size() || s.bytes.size() - br.offset < 8) {
+                err = "ir-bundle: data relocation out of bounds in " + s.name;
+                return false;
+            }
+            if (br.target >= syms.size()) {
+                err = "ir-bundle: data relocation target out of range in " + s.name;
+                return false;
+            }
+            uint64_t off = place[i].value + br.offset;
+            if (off > 0xFFFFFFFFull) { err = "ir-bundle: data section offset overflow"; return false; }
+            RelocEntry re;
+            re.offset = (uint32_t)off;
+            re.sym = elf_index[br.target];
+            re.type = 1; // R_X86_64_64
+            re.addend = br.addend;
+            rel_data_entries.push_back(re);
+        }
+    }
+    std::vector<uint32_t> init_syms, fini_syms;
+    for (size_t j = 0; j < funcs.size(); j++) {
+        if (funcs[j].flags & 2) init_syms.push_back(funcs[j].sym);
+        if (funcs[j].flags & 4) fini_syms.push_back(funcs[j].sym);
+    }
+
     // String tables.
     std::vector<uint8_t> strtab(1, 0), shstrtab(1, 0);
     std::vector<uint32_t> sym_name_off(all_syms.size(), 0);
@@ -208,6 +260,11 @@ bool build_elf(const std::vector<BSymbol>& syms,
     uint32_t n_strtab = add_shname(shstrtab, ".strtab");
     uint32_t n_shstrtab = add_shname(shstrtab, ".shstrtab");
     uint32_t n_rela = add_shname(shstrtab, ".rela.text");
+    uint32_t n_rela_data = add_shname(shstrtab, ".rela.data");
+    uint32_t n_init_array = add_shname(shstrtab, ".init_array");
+    uint32_t n_rela_init = add_shname(shstrtab, ".rela.init_array");
+    uint32_t n_fini_array = add_shname(shstrtab, ".fini_array");
+    uint32_t n_rela_fini = add_shname(shstrtab, ".rela.fini_array");
 
     // Assemble file layout.
     std::vector<uint8_t> img(64, 0);
@@ -220,8 +277,8 @@ bool build_elf(const std::vector<BSymbol>& syms,
     std::vector<uint8_t> text = code_arena;
     Shdr sh_text = place_sec(text, 16); sh_text.name = n_text; sh_text.type = 1; sh_text.flags = 0x6;
     Shdr sh_rodata = place_sec(rodata, 16); sh_rodata.name = n_rodata; sh_rodata.type = 1; sh_rodata.flags = 0x2;
-    Shdr sh_data = place_sec(data, 16); sh_data.name = n_data; sh_data.type = 1; sh_data.flags = 0x3;
-    Shdr sh_bss; sh_bss.name = n_bss; sh_bss.type = 8; sh_bss.flags = 0x3; sh_bss.off = img.size(); sh_bss.size = bss_size; sh_bss.align = 16;
+    Shdr sh_data = place_sec(data, (size_t)data_align); sh_data.name = n_data; sh_data.type = 1; sh_data.flags = 0x3; sh_data.align = data_align;
+    Shdr sh_bss; sh_bss.name = n_bss; sh_bss.type = 8; sh_bss.flags = 0x3; sh_bss.off = img.size(); sh_bss.size = bss_size; sh_bss.align = max_bss_align;
 
     std::vector<uint8_t> symtab_bytes;
     for (size_t i = 0; i < all_syms.size(); i++) {
@@ -246,6 +303,45 @@ bool build_elf(const std::vector<BSymbol>& syms,
     }
     Shdr sh_rela = place_sec(rela_bytes, 8);
     sh_rela.name = n_rela; sh_rela.type = 4; sh_rela.link = 5; sh_rela.info = 1; sh_rela.entsize = 24;
+    std::vector<uint8_t> rela_data_bytes;
+    for (const RelocEntry& r : rel_data_entries) {
+        put64(rela_data_bytes, r.offset);
+        put64(rela_data_bytes, ((uint64_t)r.sym << 32) | (uint64_t)r.type);
+        put64(rela_data_bytes, (uint64_t)r.addend);
+    }
+    Shdr sh_rela_data = place_sec(rela_data_bytes, 8);
+    sh_rela_data.name = n_rela_data; sh_rela_data.type = 4; sh_rela_data.link = 5; sh_rela_data.info = 3; sh_rela_data.entsize = 24;
+
+    Shdr sh_init, sh_fini;
+    bool has_init = !init_syms.empty(), has_fini = !fini_syms.empty();
+    uint32_t init_idx = 0, fini_idx = 0;
+    auto make_array_rela = [&](const std::vector<uint32_t>& arr_syms, std::vector<RelocEntry>& out) -> bool {
+        out.clear();
+        for (size_t i = 0; i < arr_syms.size(); i++) {
+            uint32_t s = arr_syms[i];
+            if (s >= syms.size() || elf_index[s] == 0) { err = "ir-bundle: bad init/fini function symbol"; return false; }
+            RelocEntry re;
+            re.offset = (uint32_t)(i * 8);
+            re.sym = elf_index[s];
+            re.type = 1;
+            re.addend = 0;
+            out.push_back(re);
+        }
+        return true;
+    };
+    std::vector<RelocEntry> rel_init, rel_fini;
+    if (has_init) {
+        if (!make_array_rela(init_syms, rel_init)) return false;
+        std::vector<uint8_t> init_bytes(init_syms.size() * 8, 0);
+        sh_init = place_sec(init_bytes, 8);
+        sh_init.name = n_init_array; sh_init.type = 14; sh_init.flags = 0x3; sh_init.align = 8; sh_init.entsize = 8;
+    }
+    if (has_fini) {
+        if (!make_array_rela(fini_syms, rel_fini)) return false;
+        std::vector<uint8_t> fini_bytes(fini_syms.size() * 8, 0);
+        sh_fini = place_sec(fini_bytes, 8);
+        sh_fini.name = n_fini_array; sh_fini.type = 15; sh_fini.flags = 0x3; sh_fini.align = 8; sh_fini.entsize = 8;
+    }
 
     std::vector<Shdr> shs;
     shs.push_back(Shdr{});
@@ -257,6 +353,29 @@ bool build_elf(const std::vector<BSymbol>& syms,
     shs.push_back(sh_strtab);
     shs.push_back(sh_shstrtab);
     shs.push_back(sh_rela);
+    shs.push_back(sh_rela_data);
+    if (has_init) {
+        init_idx = (uint32_t)shs.size();
+        shs.push_back(sh_init);
+        std::vector<uint8_t> rb;
+        for (const RelocEntry& r : rel_init) {
+            put64(rb, r.offset); put64(rb, ((uint64_t)r.sym << 32) | (uint64_t)r.type); put64(rb, (uint64_t)r.addend);
+        }
+        Shdr ri = place_sec(rb, 8);
+        ri.name = n_rela_init; ri.type = 4; ri.link = 5; ri.info = init_idx; ri.entsize = 24;
+        shs.push_back(ri);
+    }
+    if (has_fini) {
+        fini_idx = (uint32_t)shs.size();
+        shs.push_back(sh_fini);
+        std::vector<uint8_t> rb;
+        for (const RelocEntry& r : rel_fini) {
+            put64(rb, r.offset); put64(rb, ((uint64_t)r.sym << 32) | (uint64_t)r.type); put64(rb, (uint64_t)r.addend);
+        }
+        Shdr ri = place_sec(rb, 8);
+        ri.name = n_rela_fini; ri.type = 4; ri.link = 5; ri.info = fini_idx; ri.entsize = 24;
+        shs.push_back(ri);
+    }
     align_vec(img, 8);
     uint64_t shoff = img.size();
     for (const Shdr& s : shs) {
@@ -297,7 +416,7 @@ bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_o
     char magic[8] = {};
     if (!buf.bytes(magic, 8) || memcmp(magic, "GXIRBND1", 8) != 0) { err = "ir-bundle: bad magic"; return false; }
     uint32_t version = 0, nsyms = 0, nfuncs = 0, total_ops = 0, reserved = 0;
-    if (!buf.u32(version) || version != 1) { err = "ir-bundle: unsupported version"; return false; }
+    if (!buf.u32(version) || version != 2) { err = "ir-bundle: unsupported version"; return false; }
     if (!buf.u32(nsyms) || !buf.u32(nfuncs) || !buf.u32(total_ops) || !buf.u32(reserved)) { err = "ir-bundle: truncated header"; return false; }
     if (nsyms > 1000000u || nfuncs > 1000000u || total_ops > 50000000u) { err = "ir-bundle: unreasonable sizes"; return false; }
 
@@ -310,10 +429,18 @@ bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_o
         }
         if (name_len > (1u << 20) || data_len > (1u << 26)) { err = "ir-bundle: symbol string too large"; return false; }
         BSymbol& s = syms[i];
+        if (res > 1000000u) { err = "ir-bundle: too many data relocations"; return false; }
         s.kind = kind; s.inst = inst; s.size = size; s.align = align; s.flags = flags;
         if (!buf.str(s.name, name_len)) { err = "ir-bundle: truncated symbol name"; return false; }
         s.bytes.resize(data_len);
         if (data_len && !buf.bytes(s.bytes.data(), data_len)) { err = "ir-bundle: truncated symbol data"; return false; }
+        s.relocs.resize(res);
+        for (uint32_t k = 0; k < res; k++) {
+            uint64_t off = 0; uint32_t tgt = 0, add = 0;
+            if (!buf.u64(off) || !buf.u32(tgt) || !buf.u32(add)) { err = "ir-bundle: truncated data relocation"; return false; }
+            BReloc& br = s.relocs[k];
+            br.offset = off; br.target = tgt; br.addend = (int32_t)add;
+        }
     }
     std::vector<BFunc> funcs(nfuncs);
     for (uint32_t i = 0; i < nfuncs; i++) {
