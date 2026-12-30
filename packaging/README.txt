@@ -40,3 +40,5 @@ Please add the full message, and what "build\gpu2exe --info" prints. Reports tha
 
 
 License: MIT, see LICENSE. The headers in mingw have their own licenses, see mingw\README.md.
+gpu2exe.exe and front.exe contain parts of NVIDIA's CUDA runtime, which fall under NVIDIA's license:
+https://docs.nvidia.com/cuda/eula/
