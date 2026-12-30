@@ -776,9 +776,10 @@ static __global__ void k_elf_emit_tus(
         // Emit Section Headers
         Elf64_Shdr_Dev* sh = (Elf64_Shdr_Dev*)(out + s_shdr_off);
         sh[1] = {1,  1, 6, 0, s_text_off,   text_sz,         0, 0, 16, 0};
-        sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, 16, 0};
-        sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, 16, 0};
-        sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, 16, 0};
+        const uint64_t dal = (env.sec_align > 16u) ? env.sec_align : 16u;
+        sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, dal, 0};
+        sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, dal, 0};
+        sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, dal, 0};
         for (uint32_t c = 0u; c < nc; c++) {
             const CustomSecRec& cs = env.custom_secs[c];
             uint32_t shtype  = cs.is_nobits ? 8u : 1u;

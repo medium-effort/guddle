@@ -21,6 +21,20 @@ Afterwards, 288,000 random `#if` conditions gave the same answers as Microsoft's
 **There is an optimizer, and it runs on the GPU.** It keeps local variables in registers, calculates constants while
 compiling, removes unneeded work, makes calls shorter and turns dense `switch` statements into jump tables.
 
+**Shortcuts that guessed a value are gone.** gpucc recognised a few expressions of Linux by how they begin and end, and
+used the answer that Linux needs. Other code of the same shape got a wrong value without any message. Someone pointed out
+one of them in the [Hacker News discussion](https://news.ycombinator.com/item?id=51079151) about gpucc. gpu2exe now calculates all of them.
+While testing this, another mistake turned up and was fixed: `sizeof(struct { ... })` in a long table gave 0.
+
+**Quake and Doom found four more mistakes.** Both games now compile, and play a recorded match with the same pictures as
+Microsoft's build. Fixed on the way:
+
+- Sums with decimals in tables, such as `{1.0, 0.5*0.8}`: the first number was used and the rest of the table became 0.
+  In whole numbers the decimals were lost too early, as in `(int)(0.29*100)`. gpucc has the same mistake.
+- `int x;` in two files is one variable, as with Microsoft's compiler.
+- Variables can ask for more than 16 bytes of alignment, and `__declspec(align(n))` works.
+- `strings.h` was missing.
+
 **Recent optimizer changes**
 
 - Small functions are placed directly where they are called, except when they are marked `noinline`.

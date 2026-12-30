@@ -129,6 +129,12 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         }
         const int no = shndx < shnum ? map[shndx] : 0;
         if (!no) { sym_no[k] = add_sym(nm, 0, -1, 0, 3); continue; }
+        // `int x;` in several files is one variable, as with Microsoft's compiler. Only variables without a value are in .bss.
+        // The linker aligns a common variable by its size, so not in files that ask for more, see tu_note_align.
+        if (bind == 1 && type != 2 && sz && !(s[5] & 0x80) && sh[shndx].align <= 16 && secs[no - 1].name == ".bss") {
+            sym_no[k] = add_sym(nm, (uint32_t)sz, 0, 0, 2);
+            continue;
+        }
         sym_no[k] = add_sym(nm, (uint32_t)value, (int16_t)no, type == 2 ? 0x20 : 0, bind ? 2 : 3);
         if (type == 2) funcs.push_back({no, (uint32_t)value, 0});
         if (s[5] & 0x80) directives += " /EXPORT:" + nm + (type == 2 ? "" : ",DATA"); // __declspec(dllexport)

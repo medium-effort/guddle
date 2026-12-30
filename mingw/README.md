@@ -1,6 +1,6 @@
 # Windows and C library headers
 
-These 270 files come from the [MinGW-w64](https://www.mingw-w64.org/) project. They were copied
+These 271 files come from the [MinGW-w64](https://www.mingw-w64.org/) project. They were copied
 unchanged from the `any-windows-any` headers of [Zig](https://ziglang.org/) 0.17.1. gpu2exe needs them
 because Microsoft's own headers may not be redistributed.
 

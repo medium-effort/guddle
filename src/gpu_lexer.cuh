@@ -145,6 +145,10 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__builtin_inf"):         return (len == 13) ? TK_BUILTIN_INF : TK_IDENT;
         case lex_kw_hash("__builtin_inff"):        return (len == 14) ? TK_BUILTIN_INF : TK_IDENT;
         case lex_kw_hash("__builtin_huge_val"):    return (len == 18) ? TK_BUILTIN_INF : TK_IDENT;
+        case lex_kw_hash("__builtin_huge_valf"):   return (len == 19) ? TK_BUILTIN_INF : TK_IDENT;
+        case lex_kw_hash("__builtin_huge_vall"):   return (len == 19) ? TK_BUILTIN_INF : TK_IDENT;
+        case lex_kw_hash("__builtin_infl"):        return (len == 14) ? TK_BUILTIN_INF : TK_IDENT;
+        case lex_kw_hash("__builtin_nanl"):        return (len == 14) ? TK_BUILTIN_NAN : TK_IDENT;
         case lex_kw_hash("__builtin_nan"):         return (len == 13) ? TK_BUILTIN_NAN : TK_IDENT;
         case lex_kw_hash("__builtin_nanf"):        return (len == 14) ? TK_BUILTIN_NAN : TK_IDENT;
         case lex_kw_hash("__builtin_choose_expr"): return (len == 21) ? TK_BUILTIN_CHOOSE_EXPR : TK_IDENT;

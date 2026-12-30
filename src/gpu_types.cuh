@@ -268,6 +268,7 @@ struct TuEnv {
     uint32_t        top_asm_lens[64];
     uint32_t        num_top_asms;
     uint32_t        has_real_asm;
+    uint32_t        sec_align;      // alignment of .rodata, .data and .bss when a variable needs more than 16, or 0
     uint32_t        bad_init_tok;   // 1 + token of an undeclared name in an initializer (top bit: shared headers), or 0
     DeclHotCache*   hot_cache;      // optional SMEM hot-cache active only during k_arch_d_decl_pass!
     const char*     wave_src;       // always points to current wave's ts.d_src!
@@ -739,15 +740,23 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
     }
 }
 
+// A variable can ask for more alignment than its size shows. The linker has to know, see also "common" in host_coff.cpp.
+__device__ __forceinline__ void tu_note_align(TuEnv& env, uint32_t bytes, uint32_t align) {
+    if (align > 16u || (align > 1u && bytes < align)) atomicMax(&env.sec_align, (align > 32u) ? align : 32u);
+}
+
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, bytes, align);
     return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, bytes, align);
     return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, bytes, align);
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
 }
 

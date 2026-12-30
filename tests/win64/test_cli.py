@@ -252,6 +252,11 @@ def main():
         (d / "int128.c").write_text(source)
         (d / "lib.c").write_text("__declspec(dllexport) int add(int a, int b) { return a + b; }\n"
                                  "int __declspec(dllexport) seven(void) { return 7; }\n")
+        (d / "shared1.c").write_text("#include <stdio.h>\n#include <strings.h>\nint both, list[100]; static int own; double real; int *p = &both, *q = &list[5];\n"
+                                     "void other(void);\nint main(void) { both = 5; list[7] = 6; own = 3; real = 2.5; other();\n"
+                                     "    printf(\"%d %d %d %g\\n\", *p, q[2], own, real); return strcasecmp(\"A\", \"a\"); }\n")
+        (d / "shared2.c").write_text("int both, list[100]; static int own; double real;\n"
+                                     "void other(void) { both++; list[7]++; own++; real *= 2; }\n")
         (d / "use.c").write_text("#include <stdio.h>\nint add(int, int); int seven(void);\n"
                                  "int main(int c, char **v) { printf(\"%d %d %s\\n\", add(2, 3), seven(), v[1]); return c + 2; }\n")
         (d / "dir.c").write_text("#include <dirent.h>\n#include <stdio.h>\n#include <string.h>\nint main(void) {\n"
@@ -263,6 +268,7 @@ def main():
             (builds, d, "byte order mark, CRLF, default name", ["bom.c"], "bom.exe", [], "hello\n"),
             (builds, d, "valid code gives no errors", ["fine.c", "-O2", "-Wall"], "fine.exe", [], "2 1 3 4 8 @`#error\n"),
             (builds, d, "two files", ["one.c", "two.c", "-o", "both.exe"], "both.exe", [], "42\n"),
+            (builds, d, "a variable declared in two files", ["shared1.c", "shared2.c", "-o", "shared.exe"], "shared.exe", [], "6 7 3 5\n"),
             (builds, d, "wildcard", ["wild/*.c", "-o", "wild.exe"], "wild.exe", [], "42\n"),
             (builds, d, "dirent.h", ["dir.c"], "dir.exe", [], "1\n"),
             (builds, d, "Windows API", [str(TESTS / "winapi.c"), "-lws2_32", "-lshlwapi", "-o", "winapi.exe"], "winapi.exe", [],
