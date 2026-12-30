@@ -83,7 +83,8 @@ if (-not $Arch) {
 
 New-Item -ItemType Directory -Force $build | Out-Null
 $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
-$target = @(if ($Arch.Count -eq 1) { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_', 'compute_'),code=$_" } })
+# sm_120 is made from the general code for sm_86. From its own, CUDA 12.8 was still busy with arch_d.cu after 25 minutes; this way takes 3.
+$target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
 Write-Host "gpu2exe build: $Arch, $nvcc"
 
 $common = $target + @("-std=c++17",

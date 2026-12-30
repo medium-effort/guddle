@@ -28,7 +28,8 @@ if ($HostOnly) {
         $nvcc = Join-Path $tk "bin\nvcc.exe"
     }
     $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
-    $target = @(if ($Arch.Count -eq 1) { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_', 'compute_'),code=$_" } })
+    # sm_120 is made from the general code for sm_86. From its own, CUDA 12.8 was still busy with arch_d.cu after 25 minutes; this way takes 3.
+    $target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
     Push-Location $PSScriptRoot # only the file name: the program should not contain the folders of this computer
     try { & $nvcc -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$Name.cu"; $code = $LASTEXITCODE } finally { Pop-Location }
     exit $code
