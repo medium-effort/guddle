@@ -1,9 +1,10 @@
 // C++ front end: turns C++ into C, on the GPU. See README.md.
 #include "front/main.cuh"
+#include "front/to_ir.cuh"
 int main(int ac, char** av) {
-    Front f{}; std::vector<const char*> a; bool tokens = false;
-    for (int i = 1; i < ac; i++) if (!strcmp(av[i], "--cpu")) f.m.cpu = true; else if (!strcmp(av[i], "--stack") && i + 1 < ac) f.stack = (u32)atoi(av[++i]); else if (!strcmp(av[i], "--order") && i + 1 < ac) f.m.order = atoi(av[++i]); else if (!strcmp(av[i], "--all")) f.show = ~0u; else if (!strcmp(av[i], "--tokens")) tokens = true; else a.push_back(av[i]);
-    if (a.empty()) { fprintf(stderr, "front [--cpu] [--all] in.cpp out.c     translates\nfront [--cpu] [--all] in.cpp           only checks the static_asserts\n"); return 2; }
+    Front f{}; std::vector<const char*> a; bool tokens = false, ir = false;
+    for (int i = 1; i < ac; i++) if (!strcmp(av[i], "--cpu")) f.m.cpu = true; else if (!strcmp(av[i], "--stack") && i + 1 < ac) f.stack = (u32)atoi(av[++i]); else if (!strcmp(av[i], "--order") && i + 1 < ac) f.m.order = atoi(av[++i]); else if (!strcmp(av[i], "--all")) f.show = ~0u; else if (!strcmp(av[i], "--tokens")) tokens = true; else if (!strcmp(av[i], "--ir")) ir = true; else a.push_back(av[i]);
+    if (a.empty()) { fprintf(stderr, "front [--cpu] [--all] in.cpp out.c     translates\nfront [--cpu] [--all] in.cpp           only checks the static_asserts\nfront [--cpu] --ir in.cpp             checks direct Node[] -> IrOp lowering (CPU prototype)\n"); return 2; }
 #ifdef __CUDACC__
     if (!f.m.cpu) CK(cudaDeviceSetLimit(cudaLimitStackSize, STACK));
 #else
@@ -13,6 +14,12 @@ int main(int ac, char** av) {
     const double t0 = now(); if (!f.tokens()) return 1; if (tokens) { printf("%u tokens, checksum %016llx\n", f.h.ntok, (unsigned long long)f.checksum()); return 0; }
     const double t1 = now(); if (!f.declarations()) return 1; f.ready(); const char* where = f.m.cpu ? "CPU" : "GPU";
     const double t2 = now();
+    if (ir) {
+        std::string c; if (!f.compile(c)) return 1;
+        toir::ToIr lower; std::string report = toir::ToIr::to_json(lower.lower_all(f.d));
+        fwrite(report.data(), 1, report.size(), stdout); fputc('\n', stdout);
+        return 0;
+    }
     if (a.size() > 1) {
         std::string c; if (!f.compile(c)) return 1; const double t3 = now(); FILE* o = fopen(a[1], "wb"); if (!o) { fprintf(stderr, "cannot write %s\n", a[1]); return 2; } fwrite(c.data(), 1, c.size(), o); fclose(o);
         printf("%s: %u tokens, %u declarations, %u functions and variables, %u waves, %zu bytes of C | read %.1f ms, translated %.1f ms\n", where, f.h.ntok, f.items, f.functions, f.waves, c.size(), t2 - t0, t3 - t2); return 0;
