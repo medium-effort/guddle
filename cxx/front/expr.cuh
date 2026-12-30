@@ -224,7 +224,7 @@
         switch (op) {
         case ',': return -1; case '=': case P2('+', '='): case P2('-', '='): case P2('*', '='): case P2('/', '='): case P2('%', '='): case P2('&', '='): case P2('|', '='): case P2('^', '='): case P3('<', '<', '='): return 1;
         case '?': return 2; case P2('|', '|'): return 3; case ANDAND: return 4; case '|': return 5; case '^': return 6; case '&': return 7; case P2('=', '='): case P2('!', '='): return 8;
-        case '<': case '>': case P2('<', '='): case P2('>', '='): return 9; case P2('<', '<'): return 11; case '+': case '-': return 12; case '*': case '/': case '%': return 13; case P2('.', '*'): case P3('-', '>', '*'): return 14;
+        case '<': case '>': case P2('<', '='): case P2('>', '='): case P3('<', '=', '>'): return 9; case P2('<', '<'): return 11; case '+': case '-': return 12; case '*': case '/': case '%': return 13; case P2('.', '*'): case P3('-', '>', '*'): return 14;
         }
         return 0;
     }
@@ -340,6 +340,7 @@
     NI Val named(const Name& n, const Val* obj, u32& p, const Scope& s, u32 at, bool direct, bool adl) { // a variable, member or function that was found
         if (n.kind == N_DEP) { while (isp(p, '(') && p != stop) p = tk(p).match + 1; return unknown(); }
         if (n.kind == N_VAL) { if (ty(n.t).k == K_TPARAM) { Val v{ n.t, 3, false, 0 }; return v; } if (ty(n.t).k != K_VALUE) return unknown(); return val(ty(n.t).a, ty(n.t).val); }
+        if ((n.kind == N_ENT || n.kind == N_TMPL) && n.e >= 0 && en(n.e).kind == E_CONCEPT) return val(K_BOOL, 1, true); // concept-ids are treated as satisfied while requirements are not evaluated
         const bool f = (n.kind == N_ENT || n.kind == N_TMPL) && en(n.e).kind == E_FUNC; if (n.kind != N_ENT && !f) { err(at, "this name is not a value"); return none(); }
         if (!f) {
             const Ent& x = en(n.e); if (x.kind == E_VAR && x.parent >= 0 && !(x.flags & F_STATIC) && n.cls) { if (obj) return field(*obj, n, at); if (!self) { if (emit || cst) { err(at, "no object for this member"); return none(); } const Val o = made(n.cls, 1, 0); return field(o, n, at); } const Val o = this_obj(); return field(o, n, at); }
@@ -442,6 +443,7 @@
     }
     NI Val unary(u32& p, const Scope& s) {
         const u32 at = p; const Tok& T = tk(p); if (low()) { err(p, "nested too deeply"); return none(); }
+        if (isk(p, h_requires)) { const u32 q = cx_skip_requires(*this, p); if (q == p) { err(p, "requires expression expected"); return none(); } p = q; return postfix(p, s, val(K_BOOL, 1, true)); }
         if (isk(p, H("typeid"))) { const Val v = typeid_(p, s); return bad ? none() : postfix(p, s, v); }
         if (isk(p, H("__uuidof"))) { const Val v = win_uuidof(p, s); return bad ? none() : postfix(p, s, v); }
         if (isp(p, '[')) { const Val v = lambda_(p, s); return bad ? none() : postfix(p, s, v); }

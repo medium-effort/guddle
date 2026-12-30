@@ -69,11 +69,11 @@ struct Sema : Index {
     HD bool is_int(u32 t) const { const u32 k = ty(nocv(t)).k; return k >= K_BOOL && k <= K_ULLONG; }
     HD bool is_float(u32 t) const { const u32 k = ty(nocv(t)).k; return k >= K_FLOAT && k <= K_LDOUBLE; }
     HD bool is_arith(u32 t) const { return is_int(t) || is_float(t); }
-    HD bool is_unsigned(u32 t) const { switch (ty(nocv(t)).k) { case K_BOOL: case K_UCHAR: case K_WCHAR: case K_CHAR16: case K_CHAR32: case K_USHORT: case K_UINT: case K_ULONG: case K_ULLONG: case K_PTR: return true; } return false; }
+    HD bool is_unsigned(u32 t) const { switch (ty(nocv(t)).k) { case K_BOOL: case K_UCHAR: case K_CHAR8: case K_WCHAR: case K_CHAR16: case K_CHAR32: case K_USHORT: case K_UINT: case K_ULONG: case K_ULLONG: case K_PTR: return true; } return false; }
     HD bool is_class(u32 t) const { return ty(nocv(t)).k == K_CLASS; }
     HD bool is_enum(u32 t) const { return ty(nocv(t)).k == K_ENUM; }
     HD bool is_scalar(u32 t) const { const u32 k = ty(nocv(t)).k; return is_arith(t) || k == K_PTR || k == K_ENUM || k == K_MEMPTR || k == K_NULLPTR; }
-    HD static u32 bits_of(u32 k) { switch (k) { case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: return 1; case K_WCHAR: case K_CHAR16: case K_SHORT: case K_USHORT: return 2; case K_LLONG: case K_ULLONG: case K_DOUBLE: case K_LDOUBLE: case K_PTR: case K_NULLPTR: return 8; } return 4; }
+    HD static u32 bits_of(u32 k) { switch (k) { case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: case K_CHAR8: return 1; case K_WCHAR: case K_CHAR16: case K_SHORT: case K_USHORT: return 2; case K_LLONG: case K_ULLONG: case K_DOUBLE: case K_LDOUBLE: case K_PTR: case K_NULLPTR: return 8; } return 4; }
     HD i64 fit(i64 v, u32 t) const { // the value after conversion to an integer type
         const u32 k = ty(nocv(t)).k; if (k == K_BOOL) return v != 0; if (k == K_ENUM) return v; const u32 b = bits_of(k); if (b == 8 || !is_int(t)) return v;
         const u64 m = ((u64)1 << (b * 8)) - 1; u64 u = (u64)v & m; if (!is_unsigned(t) && (u >> (b * 8 - 1))) u |= ~m; return (i64)u;
@@ -109,6 +109,7 @@ struct Sema : Index {
         case E_NSALIAS: { u32 p = x.type; Scope s{ -1, 0, 0, x.ns }; return name(p, s); }
         case E_USING: { u32 p = x.type; Scope s{ -1, 0, cls, x.ns }; const int pk = packi, c = using_packs(e, s); if (!c) return { N_NONE, 0, -1, 0, 0 }; if (c > 0) packi = 0; Name r = name(p, s, true); packi = pk; r.at = x.scope; r.in = cls; return r; }
         case E_VAR: case E_FUNC: if (x.flags & F_TEMPLATE) n.kind = N_TMPL; return n;
+        case E_CONCEPT: if (x.flags & F_TEMPLATE) { n.kind = N_TMPL; return n; } n.kind = N_ENT; return n;
         }
         return n;
     }
@@ -380,7 +381,7 @@ struct Sema : Index {
             else if (is_spec(p)) { if (isk(p, h_explicit) && isp(p + 1, '(')) p = tk(p + 1).match; }
             else if (h == h_unsigned) un = true; else if (h == h_signed) si = true; else if (h == h_long) lg++; else if (h == h_short) sh = true; else if (h == h_int) i = true; else if (h == h___int64) { lg = 2; }
             else if (h == h_char) b = K_CHAR; else if (h == h_bool) b = K_BOOL; else if (h == h_void) b = K_VOID; else if (h == h_float) b = K_FLOAT; else if (h == h_double) b = K_DOUBLE; else if (h == h_auto) b = K_AUTO;
-            else if (h == h_wchar_t) b = K_WCHAR; else if (h == h_char16_t) b = K_CHAR16; else if (h == h_char32_t) b = K_CHAR32;
+            else if (h == h_wchar_t) b = K_WCHAR; else if (h == h_char8_t) b = K_CHAR8; else if (h == h_char16_t) b = K_CHAR16; else if (h == h_char32_t) b = K_CHAR32;
             else if (h == h___int8) b = K_CHAR; else if (h == h___int16) b = K_SHORT; else if (h == h___int32) b = K_INT;
             else if (b || t || un || si || lg || sh || i) break;
             else if (h == h_class || h == h_struct || h == h_union || h == h_enum) {

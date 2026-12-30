@@ -49,6 +49,7 @@ struct Lexer : Core {
                     if (h == h___cdecl || h == h___stdcall || h == h___fastcall || h == h___vectorcall || h == h___thiscall || h == h___clrcall || h == h___ptr64 || h == h___ptr32 || h == h___unaligned || h == h___restrict || h == h___w64 || h == h___extension__) continue;
                     if (h == h___forceinline || h == h___inline) h = h_inline;
                     if (h == h___alignof) h = h_alignof;
+                    if (h == h___nullptr) h = h_nullptr;
                     put(T_ID, b, i - b, h); k++; continue;
                 }
                 c = s[i];
@@ -58,6 +59,7 @@ struct Lexer : Core {
             if (c == '[' && d == '[') { u32 q = 0; for (; i < n; i++) { if (s[i] == '[') q++; else if (s[i] == ']' && !--q) { i++; break; } } continue; } // [[attribute]]
             if (c == '.' && d == '.' && s[i + 2] == '.') { h = DOTS; l = 3; }
             else if (c == '-' && d == '>' && s[i + 2] == '*') { h = P3('-', '>', '*'); l = 3; }
+            else if (c == '<' && d == '=' && s[i + 2] == '>') { h = P3('<', '=', '>'); l = 3; }
             else if (c == '<' && d == '<' && s[i + 2] == '=') { h = P3('<', '<', '='); l = 3; }
             else if ((d == '=' && (c == '=' || c == '!' || c == '<' || c == '>' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^')) ||
                      (d == c && (c == '+' || c == '-' || c == '&' || c == '|' || c == '<' || c == ':')) || (c == '-' && d == '>') || (c == '.' && d == '*')) { h = P2(c, d); l = 2; }
@@ -151,9 +153,11 @@ struct Index : Core {
             else if (isk(p, h_override)) f.flags |= F_VIRTUAL; else if (isk(p, h_final)) f.flags |= F_VIRTUAL;
             else if (isk(p, h_noexcept)) { if (isp(p + 1, '(')) { f.bits = p + 2; p = tk(p + 1).match; } else f.flags |= F_NOEXCEPT; }
             else if (isk(p, h_throw)) { p = tk(p + 1).match; f.flags |= F_NOEXCEPT; }
+            else if (isk(p, h_requires)) { p = cx_skip_clause(*this, p + 1); if (tk(p).kind == T_EOF || isp(p, '{') || isp(p, ';') || isp(p, '=') || isp(p, ':') || isp(p, ARROW)) break; p--; }
             else break;
         }
         if (isp(p, ARROW)) { f.type = f.decl = p + 1; f.flags |= F_TRAILING; for (p++; tk(p).kind != T_EOF && !isp(p, '{') && !isp(p, ';') && !isp(p, '=');) { const u32 a = isp(p, '<') ? angles(p) : 0; p = a ? a : skip(p); } }
+        if (isk(p, h_requires)) p = cx_skip_clause(*this, p + 1);
         if (isp(p, '=')) { p++; if (isk(p, h_default)) f.flags |= F_DEFAULTED; else if (isk(p, h_delete)) f.flags |= F_DELETED; else f.flags |= F_PURE; p++; }
         if (isp(p, ':')) { f.init = ++p; for (;;) { while (tk(p).kind != T_EOF && !isp(p, '(') && !isp(p, '{')) { const u32 a = isp(p, '<') ? angles(p) : 0; p = a ? a : p + 1; } p = skip(p); if (isp(p, DOTS)) p++; if (isp(p, ',')) p++; else break; } }
         if (isp(p, '{')) { f.body = p; p = tk(p).match + 1; } else if (isp(p, ';')) p++; else fail(p);
@@ -209,8 +213,8 @@ struct Index : Core {
         }
         return end + 1;
     }
-    HD bool is_spec(u32 p) const { return isk(p, h_static) || isk(p, h_extern) || isk(p, h_inline) || isk(p, h_virtual) || isk(p, h_explicit) || isk(p, h_constexpr) || isk(p, h_mutable) || isk(p, h_thread_local) || isk(p, h_register); }
-    HD bool is_builtin_type(u32 p) const { const u64 h = tk(p).h; return isid(p) && (h == h_int || h == h_char || h == h_void || h == h_bool || h == h_long || h == h_short || h == h_unsigned || h == h_signed || h == h_float || h == h_double || h == h_auto || h == h_wchar_t || h == h_char16_t || h == h_char32_t || h == h___int8 || h == h___int16 || h == h___int32 || h == h___int64 || h == h_const || h == h_volatile); }
+    HD bool is_spec(u32 p) const { return isk(p, h_static) || isk(p, h_extern) || isk(p, h_inline) || isk(p, h_virtual) || isk(p, h_explicit) || isk(p, h_constexpr) || isk(p, h_consteval) || isk(p, h_constinit) || isk(p, h_mutable) || isk(p, h_thread_local) || isk(p, h_register); }
+    HD bool is_builtin_type(u32 p) const { const u64 h = tk(p).h; return isid(p) && (h == h_int || h == h_char || h == h_void || h == h_bool || h == h_long || h == h_short || h == h_unsigned || h == h_signed || h == h_float || h == h_double || h == h_auto || h == h_wchar_t || h == h_char8_t || h == h_char16_t || h == h_char32_t || h == h___int8 || h == h___int16 || h == h___int32 || h == h___int64 || h == h_const || h == h_volatile); }
 
     // One declaration. Returns the token after it.
     NI u32 item(u32 p, Where& w) {
@@ -238,8 +242,10 @@ struct Index : Core {
         if (isk(p, h_template)) {
             if (!isp(p + 1, '<')) return past(p, ';') + 1; // explicit instantiation
             p = tparams(p + 1, e.tp0, e.ntp); e.flags |= e.ntp ? F_TEMPLATE : F_FULLSPEC;
+            if (isk(p, h_requires)) p = cx_skip_clause(*this, p + 1);
             if (isk(p, h_template)) { while (tk(p).kind != T_EOF && !isp(p, ';') && !isp(p, '{')) p = skip(p); return isp(p, '{') ? tk(p).match + 1 : p + 1; } // member template defined outside its class
         }
+        if (isk(p, h_concept)) return cx_concept_decl(*this, p, e, w);
         if (isk(p, h_using)) {
             p++; if (isk(p, h_namespace)) { e.kind = E_USINGDIR; e.h = H("using namespace"); e.type = p + 1; ent(e, w); return past(p, ';') + 1; }
             if (isid(p) && isp(p + 1, '=')) { e.kind = E_TYPEDEF; e.flags |= F_ALIAS; e.name = p; e.h = tk(p).h; e.type = p + 2; ent(e, w); return past(p, ';') + 1; }
@@ -266,7 +272,7 @@ struct Index : Core {
             if (!is_spec(p)) break;
             if (tk(p).align > e.align) e.align = tk(p).align;
             const u64 h = tk(p).h;
-            e.flags |= h == h_static ? F_STATIC : h == h_extern ? F_EXTERN : h == h_virtual ? F_VIRTUAL : h == h_explicit ? F_EXPLICIT : h == h_constexpr ? F_CONSTEXPR | F_INLINE : h == h_inline ? F_INLINE : h == h_mutable ? F_MUTABLE : 0;
+            e.flags |= h == h_static ? F_STATIC : h == h_extern ? F_EXTERN : h == h_virtual ? F_VIRTUAL : h == h_explicit ? F_EXPLICIT : (h == h_constexpr || h == h_consteval) ? F_CONSTEXPR | F_INLINE : h == h_inline ? F_INLINE : h == h_mutable ? F_MUTABLE : 0;
             if (h == h_explicit && isp(p + 1, '(')) { e.flags &= ~F_EXPLICIT; e.aux = p + 2; p = tk(p + 1).match; } // explicit(condition)
             p++;
         }
@@ -318,7 +324,7 @@ struct Index : Core {
                     }
                     if ((h == h_decltype || h == h_noexcept || h == h_alignof || h == h___underlying_type) && isp(q + 1, '(')) { q = tk(q + 1).match; name = 0; continue; }
                     if (h == h_const || h == h_volatile || h == h_typename || h == h_final) continue;
-                    if (isp(q + 1, '<')) { const u32 a = angles(q + 1); if (a) { name = 0; if ((isp(a, '(') && !isp(a + 1, '*')) || isp(a, '=') || isp(a, ';') || isp(a, '{')) { name = q; e.aux = q + 1; } q = a - 1; continue; } }
+                    if (isp(q + 1, '<')) { const u32 a = angles(q + 1); if (a) { name = 0; if ((isp(a, '(') && !isp(a + 1, '*')) || isp(a, '=') || isp(a, ';') || isp(a, '{') || isp(a, '[')) { name = q; e.aux = q + 1; } q = a - 1; continue; } }
                     name = q; continue;
                 }
                 if (isp(q, '(')) {
@@ -398,12 +404,15 @@ struct Index : Core {
     }
     // Can token i be the start of a declaration? Decided from the tokens around it, so all tokens can be tested at once.
     NI bool starts(u32 i) const {
-        if (tk(i).kind == T_EOF || isp(i, ';') || isp(i, ',') || isp(i, ')') || isp(i, ']') || isp(i, '}')) return false;
+        if (tk(i).kind == T_EOF || isp(i, ';') || isp(i, ',') || isp(i, ')') || isp(i, ']') || isp(i, '}') || isp(i, '(') || isp(i, '[') || isp(i, '{')) return false;
         const u32 e = tk(i).encl; if (i == e + 1 || i == 1) return true;
         if (isp(i - 1, ';')) return true;
         if (!isp(i - 1, '}')) return false;
-        // After '}': not when it closed a class, an enum or an initializer, because its variables follow.
-        u32 q = tk(i - 1).match - 1;
+        // After '}': not when it closed a class, an enum, an initializer, or a requires-expression.
+        const u32 open = tk(i - 1).match;
+        u32 q = open - 1;
+        if (isk(q, h_requires)) return false;
+        if (isp(q, ')')) { const u32 po = tk(q).match; if (po > 0 && isk(po - 1, h_requires)) return false; }
         if (isp(q, ')') || isk(q, h_const) || isk(q, h_noexcept) || isk(q, h_override)) return true;
         for (; q > e; q--) {
             if (isp(q, ')') || isp(q, ']')) { q = tk(q).match; continue; }

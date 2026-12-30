@@ -21,7 +21,7 @@
     NI void m_type(u32 t, Names& m) {
         if (low()) { err(1, "nested too deeply"); return; } const Type x = ty(t);
         switch (x.k) {
-        case K_VOID: c('X'); return; case K_BOOL: s("_N"); return; case K_CHAR: c('D'); return; case K_SCHAR: c('C'); return; case K_UCHAR: c('E'); return; case K_WCHAR: s("_W"); return; case K_CHAR16: s("_S"); return; case K_CHAR32: s("_U"); return;
+        case K_VOID: c('X'); return; case K_BOOL: s("_N"); return; case K_CHAR: c('D'); return; case K_SCHAR: c('C'); return; case K_UCHAR: c('E'); return; case K_CHAR8: s("_Q"); return; case K_WCHAR: s("_W"); return; case K_CHAR16: s("_S"); return; case K_CHAR32: s("_U"); return;
         case K_SHORT: c('F'); return; case K_USHORT: c('G'); return; case K_INT: c('H'); return; case K_UINT: c('I'); return; case K_LONG: c('J'); return; case K_ULONG: c('K'); return; case K_LLONG: s("_J"); return; case K_ULLONG: s("_K"); return;
         case K_FLOAT: c('M'); return; case K_DOUBLE: c('N'); return; case K_LDOUBLE: c('O'); return; case K_NULLPTR: s("$$T"); return; case K_CV: if ((x.n & 1) && ty(x.a).k == K_PTR) m_ptr(x.a, "Q", m); else m_type(x.a, m); return;
         case K_PTR: case K_LREF: case K_RREF: m_ptr(t, x.k == K_PTR ? "P" : x.k == K_LREF ? "A" : "$$Q", m); return;

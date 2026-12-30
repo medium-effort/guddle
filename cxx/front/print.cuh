@@ -29,7 +29,7 @@ struct Print : Sema {
         need(t); u32 stars = 0; bool vol[8] = {}; for (;;) { const Type& x = ty(t); if (x.k == K_CV) { if ((x.n & 2) && stars < 8) vol[stars] = true; t = x.a; } else if (x.k == K_PTR || x.k == K_LREF || x.k == K_RREF) { stars++; t = x.a; } else break; }
         const Type& x = ty(t);
         switch (x.k) {
-        case K_VOID: case K_NULLPTR: s("void"); break; case K_BOOL: s("_Bool"); break; case K_CHAR: s("char"); break; case K_SCHAR: s("signed char"); break; case K_UCHAR: s("unsigned char"); break;
+        case K_VOID: case K_NULLPTR: s("void"); break; case K_BOOL: s("_Bool"); break; case K_CHAR: s("char"); break; case K_SCHAR: s("signed char"); break; case K_UCHAR: case K_CHAR8: s("unsigned char"); break;
         case K_WCHAR: case K_CHAR16: case K_USHORT: s("unsigned short"); break; case K_SHORT: s("short"); break; case K_INT: s("int"); break; case K_CHAR32: case K_UINT: s("unsigned int"); break; case K_LONG: s("long"); break; case K_ULONG: s("unsigned long"); break;
         case K_LLONG: s("long long"); break; case K_ULLONG: s("unsigned long long"); break; case K_FLOAT: s("float"); break; case K_DOUBLE: case K_LDOUBLE: s("double"); break;
         case K_CLASS: tagname(t); break; case K_ENUM: type(underlying(t)); break; case K_ARR: case K_UARR: case K_FUNC: id('t', t); break;
@@ -188,7 +188,7 @@ struct Print : Sema {
     NI void type_name(u32 t) {
         if (low()) { err(1, "nested too deeply"); return; } const Type x = ty(t); D_last = 0;
         switch (x.k) {
-        case K_VOID: s("void"); return; case K_BOOL: s("bool"); return; case K_CHAR: s("char"); return; case K_SCHAR: s("signed char"); return; case K_UCHAR: s("unsigned char"); return; case K_WCHAR: s("wchar_t"); return; case K_CHAR16: s("char16_t"); return; case K_CHAR32: s("char32_t"); return;
+        case K_VOID: s("void"); return; case K_BOOL: s("bool"); return; case K_CHAR: s("char"); return; case K_SCHAR: s("signed char"); return; case K_UCHAR: s("unsigned char"); return; case K_CHAR8: s("char8_t"); return; case K_WCHAR: s("wchar_t"); return; case K_CHAR16: s("char16_t"); return; case K_CHAR32: s("char32_t"); return;
         case K_SHORT: s("short"); return; case K_USHORT: s("unsigned short"); return; case K_INT: s("int"); return; case K_UINT: s("unsigned int"); return; case K_LONG: s("long"); return; case K_ULONG: s("unsigned long"); return; case K_LLONG: s("__int64"); return; case K_ULLONG: s("unsigned __int64"); return;
         case K_FLOAT: s("float"); return; case K_DOUBLE: s("double"); return; case K_LDOUBLE: s("long double"); return; case K_NULLPTR: s("std::nullptr_t"); return;
         case K_CV: type_name(x.a); if (x.n & 1) s(" const"); if (x.n & 2) s(" volatile"); return;

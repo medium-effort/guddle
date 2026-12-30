@@ -22,7 +22,7 @@ constexpr u64 FNV0 = 14695981039346656037ULL, FNV1 = 1099511628211ULL;
 constexpr u64 H(const char* s) { u64 h = FNV0; while (*s) { h ^= (u8)*s++; h *= FNV1; } return h; }
 HD u64 mix(u64 h, u64 v) { h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2); return h * FNV1; }
 #define KW(n) static constexpr u64 h_##n = H(#n);
-KW(alignas) KW(alignof) KW(auto) KW(bool) KW(break) KW(case) KW(char) KW(char16_t) KW(char32_t) KW(class) KW(const) KW(const_cast) KW(constexpr)
+KW(alignas) KW(alignof) KW(auto) KW(bool) KW(break) KW(case) KW(char) KW(char8_t) KW(char16_t) KW(char32_t) KW(class) KW(const) KW(const_cast) KW(constexpr)
 KW(continue) KW(decltype) KW(default) KW(delete) KW(do) KW(double) KW(else) KW(enum) KW(explicit) KW(extern) KW(false) KW(final) KW(float) KW(for)
 KW(friend) KW(goto) KW(if) KW(inline) KW(int) KW(long) KW(mutable) KW(namespace) KW(new) KW(noexcept) KW(nullptr) KW(operator) KW(override)
 KW(private) KW(protected) KW(public) KW(register) KW(reinterpret_cast) KW(return) KW(short) KW(signed) KW(sizeof) KW(static) KW(static_assert)
@@ -30,6 +30,7 @@ KW(static_cast) KW(struct) KW(switch) KW(template) KW(this) KW(thread_local) KW(
 KW(virtual) KW(void) KW(volatile) KW(wchar_t) KW(while) KW(main) KW(__int8) KW(__int16) KW(__int32) KW(__int64) KW(__alignof) KW(__pragma) KW(__declspec) KW(__attribute__)
 KW(__forceinline) KW(__inline) KW(_Pragma) KW(__cdecl) KW(__stdcall) KW(__fastcall) KW(__vectorcall) KW(__thiscall) KW(__clrcall) KW(__ptr64)
 KW(__ptr32) KW(__unaligned) KW(__restrict) KW(__w64) KW(__extension__) KW(R) KW(LR) KW(u8R) KW(uR) KW(UR) KW(L) KW(u8) KW(u) KW(U) KW(typeid) KW(throw) KW(__underlying_type)
+KW(concept) KW(requires) KW(consteval) KW(constinit) KW(__nullptr)
 #undef KW
 static constexpr u64 h_dtor = H("~"), h_ctor = H("(ctor)"), h_inherit = H("(using ctor)"), h_lambda = H("(lambda)"), h_local = H("(local)"), h_guide = H("(guide)"), h_conv = H("(conversion)"), h_op = H("operator");
 HD u64 h_oper(u64 punct) { return mix(h_op, punct); }
@@ -50,7 +51,7 @@ struct Tok {
 };
 
 // ---------------------------------------------------------------- what the declaration reader records
-enum EntKind : u32 { E_NONE, E_NS, E_USINGDIR, E_NSALIAS, E_CLASS, E_SPEC, E_ENUM, E_ENUMR, E_TYPEDEF, E_USING, E_FUNC, E_VAR, E_VARSPEC, E_OUTDEF, E_ASSERT };
+enum EntKind : u32 { E_NONE, E_NS, E_USINGDIR, E_NSALIAS, E_CLASS, E_SPEC, E_ENUM, E_ENUMR, E_TYPEDEF, E_USING, E_FUNC, E_VAR, E_VARSPEC, E_OUTDEF, E_ASSERT, E_CONCEPT };
 enum EntFlags : u32 {
     F_STATIC = 1, F_VIRTUAL = 2, F_EXPLICIT = 4, F_CONSTEXPR = 8, F_CONST = 16, F_PURE = 32, F_DELETED = 64, F_DEFAULTED = 128, F_CTOR = 256,
     F_DTOR = 512, F_CONV = 1024, F_ELLIPSIS = 2048, F_ALIAS = 4096, F_EXTERN = 8192, F_EXTC = 16384, F_FRIEND = 32768, F_ANON = 65536,
@@ -79,7 +80,7 @@ struct Par { u32 ts, te, def; };
 
 // ---------------------------------------------------------------- types
 enum TypeKind : u32 {
-    K_NONE, K_VOID, K_BOOL, K_CHAR, K_SCHAR, K_UCHAR, K_WCHAR, K_CHAR16, K_CHAR32, K_SHORT, K_USHORT, K_INT, K_UINT, K_LONG, K_ULONG, K_LLONG,
+    K_NONE, K_VOID, K_BOOL, K_CHAR, K_SCHAR, K_UCHAR, K_CHAR8, K_WCHAR, K_CHAR16, K_CHAR32, K_SHORT, K_USHORT, K_INT, K_UINT, K_LONG, K_ULONG, K_LLONG,
     K_ULLONG, K_FLOAT, K_DOUBLE, K_LDOUBLE, K_NULLPTR, K_AUTO, K_DAUTO, K_BUILTINS,
     K_CV,       // a: type, n: 1 const, 2 volatile
     K_PTR, K_LREF, K_RREF,
@@ -241,4 +242,5 @@ struct Core {
         }
     }
 };
+#include "concepts.cuh"
 static constexpr u64 GLOBAL = 1; // scope hash of the global namespace
