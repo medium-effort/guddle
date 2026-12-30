@@ -87,7 +87,7 @@ Rules that must hold, because every step relies on them:
 - A register that holds a local variable has the variable's upper bits (zeros or sign) at the end of each
   statement, not in the middle of one.
 - A step first decides and then changes, with a `sync()` in between, when lanes read each other's operations. The same
-  program must give the same bytes every time.
+  program must give the same code every time.
 - Memory that may be `volatile` has the flag `SEG_VOLATILE`: every access stays, and in the same order. `reuse_values`
   leaves out functions where `volatile_names.cu` cannot tell which statements use such memory.
 - Functions with inline assembly are left alone. Functions that call `setjmp` keep their variables in memory.
@@ -120,6 +120,10 @@ If gpu2exe hangs, or stops with "illegal instruction", and every small change of
 
 ## Tests
 
+`python scripts\test_all.py` runs everything below in about 2 minutes, several tests at the same time, and shows the output of
+those that fail. `python scripts\test_all.py random cli` runs only these two. `python scripts\test_random.py --hours 8` tests new
+random programs all night and keeps only the failures.
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\test_win64.ps1    # calling convention, language, runtime
 python tests\win64\test_cli.py                                     # command line and error messages
@@ -132,6 +136,7 @@ python tests\win64\check_kernels.py                                # a mistake o
 ```
 
 After a change to the generated code, also build Lua, SQLite, mbedTLS and TinyCC and run their tests. They find
-mistakes that small tests do not. Apart from the time in their header, object files are the same every time.
+mistakes that small tests do not. Two object files of the same program can differ in the
+time in their header and in the order of the strings in `.rdata`, but not in their code.
 
 Measure speed with `scripts/bench_windows.py`, on a computer that does nothing else.

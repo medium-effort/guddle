@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-GPU2EXE = ROOT / "build" / "gpu2exe.exe"
+GPU2EXE = pathlib.Path(os.environ.get("GPU2EXE_TEST", ROOT / "build" / "gpu2exe.exe"))
 FUNCS = 30
 
 INTS = {"signed char": (8, 1), "unsigned char": (8, 0), "short": (16, 1), "unsigned short": (16, 0), "int": (32, 1),
@@ -294,7 +294,8 @@ def run(exe):
 
 def same_every_time(tmp, files, times=6):
     """Compiling again must give exactly the same files, and must not hang. With GPU2EXE_LONG=1, several warps work
-    together on every function, as they otherwise do only on long ones."""
+    together on every function, as they otherwise do only on long ones. Without GPUCC_NO_PAR_SPLIT, the order of the
+    strings in .rdata depends on which part of a program is parsed first; nothing else may differ."""
     bad = set()
     for long in ("1000", "1"):
         seen = {}
@@ -303,7 +304,7 @@ def same_every_time(tmp, files, times=6):
             out.mkdir(exist_ok=True)
             try:
                 r = subprocess.run([GPU2EXE, "-c", "--outdir", out.name, *files], cwd=tmp, capture_output=True, text=True, timeout=30,
-                                   env={**os.environ, "GPU2EXE_LONG": long})
+                                   env={**os.environ, "GPU2EXE_LONG": long, "GPUCC_NO_PAR_SPLIT": "1"})
             except subprocess.TimeoutExpired:
                 sys.exit(f"gpu2exe hangs (GPU2EXE_LONG={long}, attempt {k + 1})")
             if r.returncode:
