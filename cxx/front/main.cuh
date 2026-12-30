@@ -7,6 +7,7 @@ static constexpr u32 ROOMS = 4096, ROOM = 65536; // how many threads read expres
 #include <chrono>
 #include <string>
 #include <typeinfo>
+#include <unordered_map>
 #include <vector>
 #ifdef __CUDACC__
 #include <thrust/copy.h>
@@ -293,11 +294,48 @@ struct Front {
             const Ent& x = e[i]; if (x.parent >= 0 || (x.flags & (F_TEMPLATE | F_INLINE | F_CONSTEXPR | F_FULLSPEC))) continue; Inst n{};
             if (x.flags & F_LAMBDA) continue; if (x.kind == E_FUNC && x.body && !(x.flags & F_STATIC)) n.ent = (i32)i; else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) n.ent = (i32)i | EMIT; else continue; if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size(); seed.push_back(n);
         }
-        const u32 ns = (u32)seed.size(); const bool lib = !mn; // library/TU mode: emit all externally visible definitions without main
-        { Inst* p = m.alloc<Inst>(ns); m.put(p, seed.data(), ns); Db* D = d; m.each(ns - 1, [=] HDL (u32 i) { Core x; x.D = D; const Inst& n = p[i + 1]; x.mkinst(n.ent, 0, 0); }); }
+        const bool lib = !mn; // library/TU mode: emit all externally visible definitions without main
+        if (lib) { // also emit out-of-line member definitions and static member variables defined in this TU
+            Core cx; cx.D = d;
+            auto outer_is_name = [&](u32 name, u64 h) -> bool {
+                u32 q = name; if (cx.isp(q - 1, '~')) q--; if (!cx.isp(q - 1, COLONS)) return false; q -= 2;
+                if (cx.isp(q, '>')) { int k = 0; for (;; q--) { if (cx.isp(q, '>')) k++; else if (cx.isp(q, '<') && !--k) { q--; break; } } }
+                return cx.isid(q) && cx.tk(q).h == h;
+            };
+            std::unordered_map<i32, u32> ctype;
+            auto get_ctype = [&](auto&& self, i32 c) -> u32 {
+                auto it = ctype.find(c); if (it != ctype.end()) return it->second;
+                i32 cc = c; for (i32 k = cx.find(cx.en(c).scope, cx.en(c).h); k >= 0; k = cx.en(k).next) if (cx.en(k).kind == E_CLASS && cx.en(k).body) { cc = k; break; }
+                u32 own = cx.en(cc).parent >= 0 ? self(self, cx.en(cc).parent) : 0;
+                u32 t = cx.mk(K_CLASS, (u32)cc, 0, 0, own); ctype[cc] = t; return t;
+            };
+            std::vector<u8> seeded(e.size(), 0); for (u32 k = 1; k < seed.size(); k++) if (seed[k].ent >= 0 && (u32)seed[k].ent < e.size()) seeded[(u32)seed[k].ent] = 1;
+            for (u32 ci = 0; ci < e.size(); ci++) {
+                const Ent& cl = e[ci]; if (cl.kind != E_CLASS || !cl.body || (cl.flags & (F_TEMPLATE | F_LAMBDA))) continue;
+                for (i32 mi = cl.child; mi >= 0; mi = cx.en(mi).sib) {
+                    const Ent& mem = cx.en(mi); if (seeded[(u32)mi]) continue;
+                    const bool isfn = mem.kind == E_FUNC && !(mem.flags & F_TEMPLATE);
+                    const bool isvar = mem.kind == E_VAR && (mem.flags & F_STATIC);
+                    if (!isfn && !isvar) continue;
+                    bool has = false;
+                    for (u32 oi = 0; oi < e.size() && !has; oi++) {
+                        const Ent& o = e[oi]; if (o.kind != E_OUTDEF || o.npar != mem.npar) continue;
+                        if (isfn ? !o.body : (u32)o.body) continue;
+                        if (isfn && ((o.flags ^ mem.flags) & (F_CONST | F_DTOR | F_LREF | F_RREF))) continue;
+                        if (!outer_is_name(o.name, cl.h)) continue;
+                        has = true;
+                    }
+                    if (!has) continue;
+                    Inst n{}; n.ent = isfn ? mi : (mi | EMIT); n.cls = get_ctype(get_ctype, (i32)ci);
+                    seeded[(u32)mi] = 1; seed.push_back(n);
+                }
+            }
+        }
+        const u32 ns = (u32)seed.size();
+        { Inst* p = m.alloc<Inst>(ns); m.put(p, seed.data(), ns); Db* D = d; m.each(ns - 1, [=] HDL (u32 i) { Core x; x.D = D; const Inst& n = p[i + 1]; x.mkinst(n.ent, n.cls, n.args); }); }
         u32 good, wrong, open_; if (!asserts(good, wrong, open_, true)) return false;
         const u32 ni = count(C_INST); std::vector<Inst> in = m.read(h.inst, ni); u32* idx = m.alloc<u32>(h.cap_type + ni); u32* kinds = m.alloc<u32>(2 * ni + 16); u32* ats = m.alloc<u32>(2 * ni + 16); Out O{}; O.ref = m.alloc<u32>(h.cap_inst); O.used = m.alloc<u32>(h.cap_type); O.info = m.alloc<u32>(h.cap_type); O.tag = m.alloc<u32>(h.cap_type); O.depth = m.alloc<u32>(h.cap_type);
-        std::vector<u32> todo, used(ni, 0); for (u32 i = 1; i < ni; i++) if (!in[i].cls && !in[i].args) for (u32 k = 1; k < ns; k++) if (seed[k].ent == in[i].ent) { const bool var = in[i].ent & EMIT; if (in[i].status != I_DONE || k == mn || (lib && (!var || (in[i].params < 3 && in[i].params != 0))) || (var && in[i].params == 3 && (in[i].root || in[i].fini))) todo.push_back(i); break; }
+        std::vector<u32> todo, used(ni, 0); for (u32 i = 1; i < ni; i++) if (!in[i].args) for (u32 k = 1; k < ns; k++) if (seed[k].ent == in[i].ent && seed[k].cls == in[i].cls) { const bool var = in[i].ent & EMIT; if (in[i].status != I_DONE || k == mn || (lib && (!var || (in[i].params < 3 && in[i].params != 0))) || (var && in[i].params == 3 && (in[i].root || in[i].fini))) todo.push_back(i); break; }
         while (!todo.empty()) { // follow what is used, starting from these
             std::vector<u32> broken; for (u32 i : todo) { used[i] = 1; if (in[i].status != I_DONE) broken.push_back(i); } if (!broken.empty()) return report(broken, in);
             std::vector<u32> k, w; for (u32 i : todo) { k.push_back(P_PROTO); w.push_back(i); k.push_back(P_BODY); w.push_back(i); }

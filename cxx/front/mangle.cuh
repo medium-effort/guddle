@@ -46,8 +46,9 @@
         for (const Op& o : l) if (h_oper(o.h) == x.h) { s(o.n); return; } err(x.name, "this operator has no name outside this file yet");
     }
     NI void m_symbol(const Ent& x, u32 cls, u32 args, u32 ret, u32 sig_, u32 type_, u32 at) { // the whole name of a function or variable
-        Names m{}; c('?'); const bool fn = x.kind == E_FUNC, ctor_ = fn && (x.flags & F_CTOR), dtor_ = fn && (x.flags & F_DTOR); if (args) { err(at, "this template has no body"); return; }
-        if (ctor_ || dtor_) s(ctor_ ? "?0" : "?1"); else if (fn && isk(x.name, h_operator)) { if (x.flags & F_CONV) s("?B"); else m_operator(x); } else m_word(x, m);
+        Names m{}; c('?'); const bool fn = x.kind == E_FUNC, ctor_ = fn && (x.flags & F_CTOR), dtor_ = fn && (x.flags & F_DTOR);
+        if (args && !ctor_ && !dtor_) { s("?$"); again_first(m, x); m_args(args, m); c('@'); }
+        else if (ctor_ || dtor_) s(ctor_ ? "?0" : "?1"); else if (fn && isk(x.name, h_operator)) { if (x.flags & F_CONV) s("?B"); else m_operator(x); } else m_word(x, m);
         if (cls) { const Type o = ty(cls); m_class((i32)o.a, o.own, o.list, cls, m); } else { m_spaces(x.ns, m); c('@'); }
         if (!fn) { c(cls ? (char)('0' + access(x)) : '3'); const u32 k = ty(nocv(type_)).k; m_type(type_, m); const bool p = k == K_PTR || k == K_LREF || k == K_RREF; if (p) c('E'); c((char)('A' + cvof(p ? ty(nocv(type_)).a : type_))); return; }
         if (!cls) c('Y'); else { const u32 a = access(x), k = x.flags & F_STATIC ? 1 : x.flags & F_VIRTUAL ? 2 : 0; const char* t = "ACEIKMQSU"; c(t[a * 3 + k]); if (k != 1) { c('E'); c(x.flags & F_CONST ? 'B' : 'A'); } } c('A');
