@@ -191,8 +191,8 @@ public:
     static std::string to_json(const JsonReport& r);
 private:
     static constexpr u32 SCRATCH_SLOTS = 64;
-    static constexpr u32 ARGSTAGE_SLOTS = 12;
-    static constexpr u32 STACK_ARG_BYTES = 64; // room for 8 stack arguments (positions 4..11)
+    static constexpr u32 ARGSTAGE_SLOTS = 32;
+    static constexpr u32 STACK_ARG_BYTES = 8 * (ARGSTAGE_SLOTS - 4); // room for stack arguments (positions 4..31)
 
     struct Flow {
         int brk = -1;
@@ -205,13 +205,17 @@ private:
         std::vector<IrOp> ops;
         std::unordered_map<uint32_t, int64_t> local_off;
         std::unordered_map<uint32_t, uint32_t> local_size;
+        std::unordered_map<uint32_t, uint32_t> local_static_sym;
+        std::unordered_map<uint32_t, bool> local_indirect;
         int64_t low = 0;        // positive byte magnitude used by locals below rbp
         int64_t local_bytes = 0;
+        int64_t calltemp_used = 0;
         int64_t self_off = 0;
         bool has_self = false;
         int64_t retv_off = 0;
         bool has_retv = false;
         uint32_t retv_local = 0;
+        bool ret_class_sret_trivial = false;
         int64_t frame_size = 0;
         uint32_t sp = 0;
         std::vector<int64_t> labels;
@@ -249,7 +253,7 @@ private:
         case X_UN: return "X_UN"; case X_POST: return "X_POST"; case X_BIN: return "X_BIN"; case X_ASSIGN: return "X_ASSIGN";
         case X_COND: return "X_COND"; case X_COMMA: return "X_COMMA"; case X_CALL: return "X_CALL"; case X_FIELD: return "X_FIELD";
         case X_BASE: return "X_BASE"; case X_DEREF: return "X_DEREF"; case X_ADDR: return "X_ADDR"; case X_CAST: return "X_CAST";
-        case X_ZERO: return "X_ZERO"; case X_TYPEID: return "X_TYPEID"; case X_ICE: return "X_ICE"; case X_HOLE: return "X_HOLE";
+        case X_ZERO: return "X_ZERO"; case X_TYPEID: return "X_TYPEID"; case X_UUIDOF: return "X_UUIDOF"; case X_ICE: return "X_ICE"; case X_HOLE: return "X_HOLE";
         case X_INIT: return "X_INIT"; case X_VPTR: return "X_VPTR"; case X_SLOT: return "X_SLOT"; case X_VTABLE: return "X_VTABLE";
         case X_COPYSTR: return "X_COPYSTR";
         case S_EXPR: return "S_EXPR"; case S_IF: return "S_IF"; case S_WHILE: return "S_WHILE"; case S_DO: return "S_DO";
@@ -310,6 +314,20 @@ private:
     uint32_t sym_string(uint32_t node, const std::string& bytes) {
         return intern_symbol(SYM_STRING, "S:" + std::to_string(node), ".str_" + std::to_string(node), node, bytes);
     }
+    uint32_t sym_typeinfo(uint32_t t) {
+        std::string k = "T:" + std::to_string(t);
+        return intern_symbol(SYM_DATA, k, "typeinfo@" + std::to_string(t), 0, "");
+    }
+    uint32_t sym_guid(uint32_t off, const uint8_t g[16]) {
+        std::string k = "G:" + std::to_string(off);
+        std::string bytes((const char*)g, 16);
+        return intern_symbol(SYM_DATA, k, "guid@" + std::to_string(off), 0, bytes);
+    }
+    uint32_t sym_static_local(uint32_t inst, uint32_t lid, const char* prefix, uint32_t d) {
+        std::string k = std::string(prefix) + ":" + std::to_string(inst) + ":" + std::to_string(lid);
+        std::string name = std::string(prefix == "LS" ? "static" : "guard") + "_" + std::to_string(inst) + "_" + std::to_string(d);
+        return intern_symbol(SYM_DATA, k, name, inst, "");
+    }
     uint32_t sym_library(uint32_t rt_index) {
         static const char* const names[] = {
             "malloc", "free", "memcpy", "memset", "strlen", "gx_wcslen", "memcmp", "memchr",
@@ -361,6 +379,17 @@ private:
     int64_t scratch_off(const FnCtx& f, uint32_t slot) const { return -(f.local_bytes + 8 * (int64_t)(slot + 1)); }
     int64_t argstage_off(const FnCtx& f, uint32_t slot) const { return -(f.local_bytes + 8 * (int64_t)SCRATCH_SLOTS + 8 * (int64_t)(slot + 1)); }
     int64_t retbuf_off(const FnCtx& f) const { return -(f.local_bytes + 8 * (int64_t)SCRATCH_SLOTS + 8 * (int64_t)ARGSTAGE_SLOTS + 16); }
+    int64_t calltemp_base_mag(const FnCtx& f) const { return f.local_bytes + 8 * (int64_t)SCRATCH_SLOTS + 8 * (int64_t)ARGSTAGE_SLOTS + 32; }
+    int64_t alloc_calltemp(FnCtx& f, int64_t size, int64_t align = 1) {
+        if (size <= 0) size = 1;
+        if (align < 1) align = 1;
+        if (align > 16) align = 16;
+        int64_t base = calltemp_base_mag(f);
+        int64_t end = base + f.calltemp_used + size;
+        int64_t mag = (end + align - 1) / align * align;
+        f.calltemp_used = mag - base;
+        return -mag;
+    }
     static int64_t align16(int64_t v) { return (v + 15) & ~(int64_t)15; }
     void save_rax(FnCtx& f, uint32_t slot) { emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)scratch_off(f, slot), 0); }
     void load_rax(FnCtx& f, uint32_t slot) { emit(f, IR_MOV_RM64, RAX, RBP, (uint64_t)scratch_off(f, slot), 0); }
@@ -384,7 +413,11 @@ private:
         if (ty(t).k == K_ENUM) t = nocv(enum_underlying(t));
         return ty(t).k;
     }
-    int scalar_bytes(u32 t) { return (int)bits_of(base_kind(t)); }
+    int scalar_bytes(u32 t) {
+        u32 u = nocv(t);
+        if (ty(u).k == K_MEMPTR) return ty(nocv(ty(u).a)).k == K_FUNC ? 8 : 4;
+        return (int)bits_of(base_kind(t));
+    }
     bool type_unsigned(u32 t) {
         t = nocv(t);
         if (ty(t).k == K_ENUM) t = nocv(enum_underlying(t));
@@ -415,13 +448,17 @@ private:
         case K_INT: case K_LONG: emit(f, IR_MOVSXD_RR, RAX, RAX); break;
         case K_UINT: case K_ULONG: case K_CHAR32: emit_mov_rr32(f, RAX, RAX); break;
         case K_BOOL: emit(f, IR_AND_RI32, RAX, 0, 1u); break;
-        case K_LLONG: case K_ULLONG: case K_PTR: case K_NULLPTR: case K_MEMPTR: break;
+        case K_LLONG: case K_ULLONG: case K_PTR: case K_NULLPTR: break;
+        case K_MEMPTR: if (scalar_bytes(t) == 4) emit_mov_rr32(f, RAX, RAX); break;
         default: break;
         }
         return true;
     }
     bool load_scalar_from(FnCtx& f, u32 t, uint8_t base, int64_t disp) {
-        if (base_kind(t) == K_MEMPTR) return gap(f, "memptr", "loading a pointer-to-member value is not supported");
+        if (base_kind(t) == K_MEMPTR) {
+            emit(f, scalar_bytes(t) == 8 ? IR_MOV_RM64 : IR_MOV_RM32, RAX, base, (uint64_t)disp, 0);
+            return true;
+        }
         if (is_float(t)) {
             uint32_t k = base_kind(t);
             if (k == K_LDOUBLE) return gap(f, "X_TOK", "long double is not supported");
@@ -451,7 +488,10 @@ private:
         return gap(f, "type", "unsupported scalar size");
     }
     bool store_scalar_to(FnCtx& f, u32 t, uint8_t base, int64_t disp) {
-        if (base_kind(t) == K_MEMPTR) return gap(f, "memptr", "storing a pointer-to-member value is not supported");
+        if (base_kind(t) == K_MEMPTR) {
+            emit(f, scalar_bytes(t) == 8 ? IR_MOV_MR64 : IR_MOV_MR32, base, RAX, (uint64_t)disp, 0);
+            return true;
+        }
         if (is_float(t)) {
             uint32_t k = base_kind(t);
             if (k == K_FLOAT) emit(f, IR_MOVSS_MX, base, XMM0, (uint64_t)disp, 0);
@@ -559,6 +599,149 @@ private:
         return normalize(f, to);
     }
 
+    // ------------------------------------------------------------ bit-fields
+    void emit_load_unit_raw(FnCtx& f, u32 t, uint8_t base, int64_t disp) {
+        int sz = scalar_bytes(t);
+        if (sz == 8) emit(f, IR_MOV_RM64, RAX, base, (uint64_t)disp, 0);
+        else if (sz == 4) emit(f, IR_MOV_RM32, RAX, base, (uint64_t)disp, 0);
+        else if (sz == 2) emit(f, IR_MOVZX_RM16, RAX, base, (uint64_t)disp, 0);
+        else emit(f, IR_MOVZX_RM8, RAX, base, (uint64_t)disp, 0);
+    }
+    bool bitfield_info(FnCtx& f, u32 cls, i32 mem, int64_t& out_off, int& out_bit, int& out_width, u32& out_type) {
+        cls = nocv(cls);
+        i32 d = def_of(cls);
+        if (d < 0) return false;
+        const bool sb = bad; bad = false;
+        const u32 pk = win_pack_of(d);
+        u32 off = 0, al = 1; bool any = false, pb = false;
+        u32 b[8]; const u32 nb = bases(cls, b);
+        for (u32 i = 0; i < nb; i++) pb |= poly(b[i]);
+        if (poly(cls) && !pb) { off = al = 8; any = true; }
+        u32 o[8]; layout(b, nb, o);
+        for (u32 j = 0; j < nb && !bad; j++) {
+            const u32 i = o[j]; u32 a = 1; const u32 z = sizeof_type(b[i], 1, a);
+            u32 ea = a;
+            if (pk) { const u32 c = a > pk ? pk : a; const u32 xa = win_xalign(b[i], 1); ea = xa > c ? xa : c; }
+            if (is_empty(b[i])) continue;
+            if (ea > al) al = ea; off = (off + ea - 1) / ea * ea + z; any = true;
+        }
+        u32 unit = 0, filled = 0;
+        bool found = false;
+        for (i32 m = en(d).child; m >= 0 && !bad; m = en(m).sib) {
+            const Ent& e = en(m);
+            if (e.kind != E_VAR || (e.flags & F_STATIC)) continue;
+            u32 ft = var_type({ N_ENT, 0, m, cls, 0 });
+            if (!ft) break;
+            u32 a = 1; const u32 z = sizeof_type(ft, 1, a);
+            if (bad) break;
+            const u32 reqm = win_req_align((u32)m, cls, 1);
+            if (bad) break;
+            u32 ea = a;
+            if (reqm) { if (reqm > ea) ea = reqm; }
+            else if (pk) { const u32 c = a > pk ? pk : a; const u32 xa = win_xalign(ft, 1); ea = xa > c ? xa : c; }
+            if (e.bits) {
+                const u32 w = bit_width(m, cls);
+                if (bad) break;
+                if (!w) { unit = 0; filled = 0; continue; }
+                any = true;
+                if (en(d).flags & F_UNION) { if (z > off) off = z; continue; }
+                if (unit == z && filled + w <= 8 * z) {
+                    if (m == mem) {
+                        out_off = (int64_t)(off - z); out_bit = (int)filled; out_width = (int)w; out_type = ft; found = true;
+                        break;
+                    }
+                    filled += w; continue;
+                }
+                if (ea > al) al = ea;
+                unit = z; filled = w; off = (off + ea - 1) / ea * ea + z;
+                if (m == mem) {
+                    out_off = (int64_t)(off - z); out_bit = 0; out_width = (int)w; out_type = ft; found = true;
+                    break;
+                }
+                continue;
+            }
+            unit = 0; filled = 0;
+            if (ea > al) al = ea;
+            off = (off + ea - 1) / ea * ea + z; any = true;
+        }
+        bool ok = found && !bad;
+        bad = sb;
+        (void)f; (void)al; (void)any;
+        return ok;
+    }
+    bool lower_bitfield_read(FnCtx& f, u32 n, const Node& x) {
+        (void)n;
+        u32 bt = nd(x.a).t;
+        if (!bt) return gap(f, "bitfield", "bit-field base has no type");
+        int64_t bo = 0; int bit = 0, width = 0; u32 ut = 0;
+        if (!bitfield_info(f, bt, (i32)x.b, bo, bit, width, ut))
+            return gap(f, "bitfield", "could not compute bit-field layout");
+        if (!lower_addr(f, x.a)) return false;
+        if (bo) emit_add_ri64(f, RAX, bo);
+        emit_mov_rr64(f, RCX, RAX);
+        emit_load_unit_raw(f, ut, RCX, 0);
+        if (bit) { emit_mov_ri64(f, RCX, bit); emit(f, IR_SHR_CL64, RAX, 0); }
+        uint64_t mask = width >= 64 ? ~0ull : ((1ull << width) - 1);
+        emit(f, IR_AND_RI64, RAX, 0, mask);
+        if (!type_unsigned(x.t) && width < 64) {
+            int sh = 64 - width;
+            emit_mov_ri64(f, RCX, sh); emit(f, IR_SHL_CL64, RAX, 0);
+            emit_mov_ri64(f, RCX, sh); emit(f, IR_SAR_CL64, RAX, 0);
+        }
+        return normalize(f, x.t);
+    }
+    bool lower_bitfield_assign(FnCtx& f, const Node& x, u64 op) {
+        if (op != '=') return gap(f, "X_ASSIGN", "bit-field compound assignment is not supported");
+        const Node y = nd(x.a);
+        u32 bt = nd(y.a).t;
+        if (!bt) return gap(f, "bitfield", "bit-field base has no type");
+        int64_t bo = 0; int bit = 0, width = 0; u32 ut = 0;
+        if (!bitfield_info(f, bt, (i32)y.b, bo, bit, width, ut))
+            return gap(f, "bitfield", "could not compute bit-field layout");
+        u32 t = x.t ? x.t : ut;
+        if (!lower_addr(f, y.a)) return false;
+        if (bo) emit_add_ri64(f, RAX, bo);
+        uint32_t a_s = 0, v_s = 0, r_s = 0;
+        if (!alloc_scratch(f, a_s)) return false;
+        if (!alloc_scratch(f, v_s)) { free_scratch(f); return false; }
+        if (!alloc_scratch(f, r_s)) { free_scratch(f); free_scratch(f); return false; }
+        save_rax(f, a_s);
+        bool ok = lower_value(f, x.b) &&
+                  convert_value(f, nd(x.b).t, t);
+        if (!ok) { free_scratch(f); free_scratch(f); free_scratch(f); return false; }
+        uint64_t fmask = width >= 64 ? ~0ull : ((1ull << width) - 1);
+        emit(f, IR_AND_RI64, RAX, 0, fmask);
+        save_rax(f, r_s);
+        if (bit) { emit_mov_ri64(f, RCX, bit); emit(f, IR_SHL_CL64, RAX, 0); }
+        save_rax(f, v_s);
+        load_rax(f, a_s);
+        emit_mov_rr64(f, RCX, RAX);
+        emit_load_unit_raw(f, ut, RCX, 0); // old unit
+        emit_mov_rr64(f, RDX, RAX);
+        load_rax(f, v_s);
+        emit_mov_rr64(f, R10, RAX); // new shifted bits
+        emit_mov_rr64(f, RAX, RDX);
+        uint64_t clear = ~(fmask << bit);
+        emit(f, IR_AND_RI64, RAX, 0, clear);
+        emit(f, IR_OR_RR64, RAX, R10);
+        emit_mov_rr64(f, RDX, RAX);
+        load_rax(f, a_s);
+        emit_mov_rr64(f, RCX, RAX);
+        emit_mov_rr64(f, RAX, RDX);
+        ok = store_scalar_to(f, ut, RCX, 0);
+        if (ok) {
+            load_rax(f, r_s);
+            if (!type_unsigned(t) && width < 64) {
+                int sh = 64 - width;
+                emit_mov_ri64(f, RCX, sh); emit(f, IR_SHL_CL64, RAX, 0);
+                emit_mov_ri64(f, RCX, sh); emit(f, IR_SAR_CL64, RAX, 0);
+            }
+            ok = normalize(f, t);
+        }
+        free_scratch(f); free_scratch(f); free_scratch(f);
+        return ok;
+    }
+
     // ------------------------------------------------------------ address lowering
     bool lower_addr(FnCtx& f, u32 n) {
         if (f.gap_flag) return false;
@@ -571,9 +754,16 @@ private:
             ok = lower_value(f, x.a);
             break;
         case X_LOCAL: {
+            auto its = f.local_static_sym.find(x.a);
+            if (its != f.local_static_sym.end()) {
+                emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, its->second, 0);
+                ok = true;
+                break;
+            }
             auto it = f.local_off.find(x.a);
             if (it == f.local_off.end()) { ok = gap(f, "X_LOCAL", "local has no stack slot (static or unsupported storage)"); break; }
-            emit_lea(f, RAX, RBP, it->second);
+            if (f.local_indirect.count(x.a)) emit_mov_rm(f, RAX, RBP, it->second);
+            else emit_lea(f, RAX, RBP, it->second);
             ok = true;
             break;
         }
@@ -586,6 +776,54 @@ private:
         case X_FIELD: {
             const Ent& m = en((i32)x.b);
             if (m.bits) { ok = gap(f, "bitfield", "bit-field access is not supported"); break; }
+            const Node& bn = nd(x.a);
+            bool bad_base = false;
+            if (bn.op == X_BASE) {
+                u32 objt = nd(bn.a).t;
+                u32 bt0 = bn.t;
+                bool sb0 = bad; bad = false;
+                bool valid = objt && bt0 && ty(nocv(objt)).k == K_CLASS && ty(nocv(bt0)).k == K_CLASS &&
+                             derives(nocv(objt), nocv(bt0));
+                bad = sb0;
+                bad_base = !valid;
+            }
+            if (bad_base) {
+                // Work around an unsequenced-argument front artifact on X_BASE nodes built by
+                // aggregate initialization: recover the base that owns the field from the object.
+                u32 objt = nd(bn.a).t;
+                u32 owner = 0; i64 boff = 0, foff = 0;
+                bool found = false;
+                if (objt && ty(nocv(objt)).k == K_CLASS) {
+                    u32 qb[16]; u32 qn = 0;
+                    u32 b[8]; const u32 nb = bases(nocv(objt), b);
+                    for (u32 i = 0; i < nb && qn < 16; i++) qb[qn++] = b[i];
+                    for (u32 qi = 0; qi < qn && !found; qi++) {
+                        u32 cand = qb[qi];
+                        bool sb = bad; bad = false;
+                        i64 fo = offset(nocv(cand), (i32)x.b, 1);
+                        bool okf = bad == 0; bad = sb;
+                        if (!okf) {
+                            u32 cb[8]; const u32 cnb = bases(nocv(cand), cb);
+                            for (u32 j = 0; j < cnb && qn < 16; j++) qb[qn++] = cb[j];
+                            continue;
+                        }
+                        sb = bad; bad = false;
+                        i64 bo = base_off(nocv(objt), nocv(cand), 1);
+                        bool okb = bad == 0; bad = sb;
+                        if (okb) { owner = cand; boff = bo; foff = fo; found = true; }
+                    }
+                }
+                if (!found) { ok = gap(f, "X_FIELD", "could not compute field offset"); break; }
+                if (!lower_addr(f, bn.a)) { ok = false; break; }
+                i64 total = boff + foff;
+                if (total) {
+                    if (total < -2147483648LL || total > 2147483647LL) { ok = gap(f, "X_FIELD", "field offset out of range"); break; }
+                    emit_add_ri64(f, RAX, total);
+                }
+                (void)owner;
+                ok = true;
+                break;
+            }
             if (!lower_addr(f, x.a)) { ok = false; break; }
             u32 bt = nd(x.a).t;
             if (!bt) { ok = gap(f, "X_FIELD", "field base has no type"); break; }
@@ -635,6 +873,13 @@ private:
             }
             uint32_t sid = sym_string(n, bytes);
             emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sid, 0);
+            ok = true;
+            break;
+        }
+        case X_UUIDOF: {
+            uint8_t g[16];
+            if (!win_guid_bytes(D->src + x.a, g)) { ok = gap(f, "X_UUIDOF", "bad uuid string"); break; }
+            emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sym_guid(x.a, g), 0);
             ok = true;
             break;
         }
@@ -722,9 +967,20 @@ private:
             break;
         }
         case X_LOCAL: {
+            const Node& lv = nd(x.a);
+            auto its = f.local_static_sym.find(x.a);
+            if (its != f.local_static_sym.end()) {
+                emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, its->second, 0);
+                ok = load_address_value(f, lv.t ? lv.t : x.t);
+                break;
+            }
             auto it = f.local_off.find(x.a);
             if (it == f.local_off.end()) { ok = gap(f, "X_LOCAL", "local has no stack slot"); break; }
-            const Node& lv = nd(x.a);
+            if (f.local_indirect.count(x.a)) {
+                emit_mov_rm(f, RAX, RBP, it->second); // slot holds the address of a by-value class parameter
+                ok = true;
+                break;
+            }
             if (lv.c & LF_BYPTR) {
                 emit_mov_rm(f, RAX, RBP, it->second); // slot holds a pointer
                 ok = true;
@@ -765,7 +1021,8 @@ private:
             ok = load_address_value(f, x.t);
             break;
         case X_FIELD:
-            ok = lower_addr(f, n) && load_address_value(f, x.t);
+            if (en((i32)x.b).bits) ok = lower_bitfield_read(f, n, x);
+            else ok = lower_addr(f, n) && load_address_value(f, x.t);
             break;
         case X_BASE:
             ok = lower_addr(f, n);
@@ -816,6 +1073,17 @@ private:
         case X_ZERO:
             ok = lower_zero(f, n);
             break;
+        case X_TYPEID:
+            emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sym_typeinfo(x.a), 0);
+            ok = true;
+            break;
+        case X_UUIDOF: {
+            uint8_t g[16];
+            if (!win_guid_bytes(D->src + x.a, g)) { ok = gap(f, "X_UUIDOF", "bad uuid string"); break; }
+            emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sym_guid(x.a, g), 0);
+            ok = true;
+            break;
+        }
         case X_COPYSTR:
             ok = lower_copystr(f, n);
             break;
@@ -1250,6 +1518,22 @@ private:
         if (!x.a || !x.b) return gap(f, "X_ASSIGN", "assignment without operands");
         u32 t = x.t;
         u64 op = x.c;
+        if (isref(t)) {
+            // Binding a reference local/parameter: the slot stores the referent address.
+            if (!lower_addr(f, x.a)) return false;
+            uint32_t s = 0;
+            if (!alloc_scratch(f, s)) return false;
+            save_rax(f, s);
+            if (!lower_value(f, x.b)) { free_scratch(f); return false; }
+            emit_mov_rr64(f, RDX, RAX);
+            load_rax(f, s); free_scratch(f);
+            emit_mov_rr64(f, RCX, RAX);
+            emit(f, IR_MOV_MR64, RCX, RDX, 0, 0);
+            emit_mov_rr64(f, RAX, RDX);
+            return true;
+        }
+        if (nd(x.a).op == X_FIELD && en((i32)nd(x.a).b).bits)
+            return lower_bitfield_assign(f, x, op);
         if (!t) {
             // vptr assignment: 8-byte pointer store
             if (!lower_addr(f, x.a)) return false;
@@ -1292,8 +1576,16 @@ private:
             emit_mov_rr64(f, RAX, RCX);
             return true;
         }
-        if (is_arr(t) || (!is_float(t) && !is_scalar(t)))
-            return gap(f, "X_ASSIGN", "assignment target is not scalar");
+        if (is_arr(t) || (!is_float(t) && !is_scalar(t))) {
+            std::string ln;
+            if (nd(x.a).op == X_LOCAL) {
+                const Node& lv = nd(nd(x.a).a);
+                ln = " local " + (lv.a && lv.a < D->ntok ? ntext(lv.a) : ("#" + std::to_string(lv.d)));
+            }
+            return gap(f, "X_ASSIGN", "assignment target is not scalar (kind " +
+                std::to_string((int)ty(nocv(t)).k) + ", node " + op_name(nd(x.a).op) + ln +
+                ", rhs " + op_name(nd(x.b).op) + ", node " + std::to_string(n) + ")");
+        }
 
         if (op == '=') {
             if (!lower_addr(f, x.a)) return false;
@@ -1432,25 +1724,54 @@ private:
         }
         indirect = !direct;
 
+        u32 rt = x.t;
+        bool ret_hidden = false;
+        int64_t ret_sz = 0;
+        if (rt && (is_class(rt) || is_arr(rt))) {
+            if (is_class(rt) && by_ptr(rt))
+                return gap(f, "class-return", "unexpected class-by-pointer call result in value context");
+            if (!size_of(f, rt, ret_sz)) return false;
+            if (ret_sz > 8) ret_hidden = true;
+            else if (ret_sz == 0 || (ret_sz != 1 && ret_sz != 2 && ret_sz != 4 && ret_sz != 8))
+                return gap(f, "class-return", "trivial class return size " + std::to_string(ret_sz) + " is not supported");
+        }
+        int shift = ret_hidden ? 1 : 0;
+
         std::vector<u32> arg_types;
         std::vector<u32> arg_nodes;
         for (u32 q = x.b; q; q = nd(q).next) {
-            if (arg_nodes.size() >= ARGSTAGE_SLOTS) return gap(f, "X_CALL", "call has too many arguments for prototype staging");
+            if (arg_nodes.size() + 1 + (size_t)shift > ARGSTAGE_SLOTS)
+                return gap(f, "X_CALL", "call has too many arguments for prototype staging");
             arg_nodes.push_back(q);
             u32 at = nd(q).t;
-            if (nd(q).op == X_CAST && at == 0 && nd(q).a) at = nd(nd(q).a).t;
-            if (!at) return gap(f, "X_CALL", "call argument has no type");
+            if (nd(q).op == X_CAST && at == 0 && nd(q).a) {
+                at = nd(nd(q).a).t;
+                if (!at && nd(nd(q).a).op == X_FN) at = K_PTR;
+            }
+            if (!at && nd(q).op == X_FN) at = K_PTR;
+            if (!at) return gap(f, "X_CALL", "call argument has no type (node " + op_name(nd(q).op) +
+                (nd(q).a ? ", inner " + op_name(nd(nd(q).a).op) : std::string()) + ")");
             if (is_float(at) && base_kind(at) == K_LDOUBLE) return gap(f, "long-double", "long double argument is not supported");
             if (is_class(at) || is_arr(at)) {
                 int64_t sz = 0;
                 if (!size_of(f, at, sz)) return false;
-                if (sz > 8 || sz == 0) return gap(f, "class-arg", "class/array passed by value larger than 8 bytes is not supported");
-                if (sz != 1 && sz != 2 && sz != 4 && sz != 8) return gap(f, "class-arg", "class/array by value size must be 1, 2, 4 or 8");
-            } else if (base_kind(at) == K_MEMPTR) {
-                return gap(f, "memptr", "pointer-to-member argument is not supported");
+                if (sz == 0) return gap(f, "class-arg", "class/array passed by value has zero size");
+                if (sz <= 8 && sz != 1 && sz != 2 && sz != 4 && sz != 8)
+                    return gap(f, "class-arg", "class/array by value size must be 1, 2, 4 or 8");
             }
             arg_types.push_back(at);
         }
+        std::vector<int64_t> arg_sizes(arg_nodes.size(), 0);
+        std::vector<bool> arg_large(arg_nodes.size(), false);
+        for (size_t i = 0; i < arg_nodes.size(); i++) {
+            u32 at = arg_types[i];
+            if (is_class(at) || is_arr(at)) {
+                if (!size_of(f, at, arg_sizes[i])) return false;
+                arg_large[i] = arg_sizes[i] > 8;
+            }
+        }
+        int64_t ret_temp_off = 0;
+        if (ret_hidden) ret_temp_off = alloc_calltemp(f, ret_sz, 16);
         for (size_t i = 0; i < arg_nodes.size(); i++) {
             u32 q = arg_nodes[i];
             u32 at = arg_types[i];
@@ -1460,38 +1781,53 @@ private:
                 if (base_kind(at) == K_FLOAT) emit(f, IR_MOVSS_MX, RBP, XMM0, (uint64_t)off, 0);
                 else emit(f, IR_MOVSD_MX, RBP, XMM0, (uint64_t)off, 0);
             } else if (is_class(at) || is_arr(at)) {
-                int64_t sz = 0;
-                if (!size_of(f, at, sz)) return false;
-                // value in RAX is the object address; load its bytes into RAX
-                if (!load_class_bits(f, sz)) return false;
-                emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)off, 0);
+                if (arg_large[i]) {
+                    int64_t toff = alloc_calltemp(f, arg_sizes[i], 16);
+                    emit_mov_rr64(f, RDX, RAX); // source object address
+                    emit_lea(f, RCX, RBP, toff);
+                    if (!emit_memcpy_const(f, RCX, RDX, arg_sizes[i])) return false;
+                    emit_lea(f, RAX, RBP, toff);
+                    emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)off, 0);
+                } else {
+                    // value in RAX is the object address; load its bytes into RAX
+                    if (!load_class_bits(f, arg_sizes[i])) return false;
+                    emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)off, 0);
+                }
             } else {
                 emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)off, 0);
             }
         }
         uint32_t mask = 0;
-        // stack arguments (positions 4..11)
-        for (size_t i = 4; i < arg_nodes.size(); i++) {
+        // stack arguments (positions 4..31)
+        for (size_t i = 0; i < arg_nodes.size(); i++) {
+            size_t pos = i + (size_t)shift;
+            if (pos < 4) continue;
             int64_t off = argstage_off(f, (uint32_t)i);
-            int64_t stackdisp = 32 + 8 * (int64_t)(i - 4);
+            int64_t stackdisp = 32 + 8 * (int64_t)(pos - 4);
             emit(f, IR_MOV_RM64, R10, RBP, (uint64_t)off, 0);
             emit(f, IR_MOV_MR64, RSP, R10, (uint64_t)stackdisp, 0);
         }
-        for (size_t i = 0; i < arg_nodes.size() && i < 4; i++) {
+        if (ret_hidden) {
+            emit_lea(f, GP_ARG[0], RBP, ret_temp_off);
+            mask |= 1u << 0;
+        }
+        for (size_t i = 0; i < arg_nodes.size(); i++) {
+            size_t pos = i + (size_t)shift;
+            if (pos >= 4) break;
             int64_t off = argstage_off(f, (uint32_t)i);
             if (is_float(arg_types[i])) {
                 if (base_kind(arg_types[i]) == K_FLOAT) {
-                    emit(f, IR_MOVSS_XM, (uint8_t)XMM_ARG[i], RBP, (uint64_t)off, 0);
+                    emit(f, IR_MOVSS_XM, (uint8_t)XMM_ARG[pos], RBP, (uint64_t)off, 0);
                     // Windows x64 duplicates floating-point varargs in the integer register slot too.
-                    emit(f, IR_MOVD_RX, GP_ARG[i], (uint8_t)XMM_ARG[i]);
+                    emit(f, IR_MOVD_RX, GP_ARG[pos], (uint8_t)XMM_ARG[pos]);
                 } else {
-                    emit(f, IR_MOVSD_XM, (uint8_t)XMM_ARG[i], RBP, (uint64_t)off, 0);
-                    emit(f, IR_MOVQ_RX, GP_ARG[i], (uint8_t)XMM_ARG[i]);
+                    emit(f, IR_MOVSD_XM, (uint8_t)XMM_ARG[pos], RBP, (uint64_t)off, 0);
+                    emit(f, IR_MOVQ_RX, GP_ARG[pos], (uint8_t)XMM_ARG[pos]);
                 }
-                mask |= (1u << (4 + i)) | (1u << i);
+                mask |= (1u << (4 + pos)) | (1u << pos);
             } else {
-                emit(f, IR_MOV_RM64, GP_ARG[i], RBP, (uint64_t)off, 0);
-                mask |= 1u << i;
+                emit(f, IR_MOV_RM64, GP_ARG[pos], RBP, (uint64_t)off, 0);
+                mask |= 1u << pos;
             }
         }
         uint32_t aux = CALL_ARGS | mask;
@@ -1502,10 +1838,13 @@ private:
             emit(f, IR_CALL_R64, RAX, 0, 0, aux);
             free_scratch(f); // target_slot
         }
-        u32 rt = x.t;
+        if (ret_hidden) {
+            emit_lea(f, RAX, RBP, ret_temp_off);
+            return true;
+        }
         if (!rt || nocv(rt) == K_VOID) return true;
         if (is_class(rt) || is_arr(rt)) {
-            if (by_ptr(rt)) return gap(f, "class-return", "unexpected class-by-pointer call result in value context");
+            if (is_class(rt) && by_ptr(rt)) return gap(f, "class-return", "unexpected class-by-pointer call result in value context");
             int64_t sz = 0;
             if (!size_of(f, rt, sz)) return false;
             if (sz > 8) return gap(f, "class-return", "trivial class return larger than 8 bytes is not supported");
@@ -1629,7 +1968,24 @@ private:
             ok = true;
             break;
         }
-        case S_ONCE:
+        case S_ONCE: {
+            const Node y = nd(x.a);
+            if (y.op != L_VAR || !(y.c & LF_STATIC)) { ok = gap_node(f, "S_ONCE without static local", n); break; }
+            if (y.c & LF_DTOR) { ok = gap(f, "static-local", "static local destructor registration is not supported"); break; }
+            uint32_t gid = sym_static_local(f.inst, x.a, "LG", y.d);
+            uint32_t skip = new_label(f);
+            emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, gid, 0);
+            emit(f, IR_MOVZX_RM8, RAX, RAX, 0, 0);
+            emit_test_rr64(f, RAX, RAX);
+            emit_jcc(f, CC_NE, skip);
+            emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, gid, 0);
+            emit_mov_ri64(f, RCX, 1);
+            emit(f, IR_MOV_MR8, RAX, RCX, 0, 0);
+            if (x.b && !lower_stmt(f, x.b)) { ok = false; break; }
+            bind_label(f, skip);
+            ok = true;
+            break;
+        }
         case S_GOTO:
         case S_LABEL:
             ok = gap_node(f, "unsupported statement", n);
@@ -1704,8 +2060,16 @@ private:
         u32 rt = f.ret_type;
         if (x.a) {
             u32 xt = nd(x.a).t;
-            if (f.ret_byptr) return gap(f, "S_RET", "value returned from hidden-pointer class return");
-            if (f.ret_void) {
+            if (f.ret_byptr) {
+                if (!f.ret_class_sret_trivial)
+                    return gap(f, "S_RET", "value returned from hidden-pointer class return");
+                int64_t sz = 0;
+                if (!size_of(f, rt, sz)) return false;
+                if (!lower_value(f, x.a)) return false;
+                emit_mov_rr64(f, RDX, RAX); // source object address
+                emit_mov_rm(f, RCX, RBP, f.retv_off); // hidden return pointer
+                if (!emit_memcpy_const(f, RCX, RDX, sz)) return false;
+            } else if (f.ret_void) {
                 if (!lower_value(f, x.a)) return false;
             } else if (isref(rt)) {
                 // Reference returns carry the referent address directly in RAX.
@@ -1760,9 +2124,13 @@ private:
                 bool sb = bad; bad = false; u32 al = 1; u32 z = sizeof_type(ret, 1, al); bool failed = bad != 0; bad = sb;
                 if (failed) return gap(f, "ret-type", "could not size class return type");
                 sz = z;
-                if (sz != 1 && sz != 2 && sz != 4 && sz != 8)
+                if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+                    f.ret_class_small = true; f.ret_void = false; f.ret_kind = RET_INT;
+                } else if (sz > 8) {
+                    f.ret_byptr = true; f.ret_class_sret_trivial = true; f.ret_void = true; f.ret_kind = RET_VOID;
+                } else {
                     return gap(f, "class-return", "trivial class return size " + std::to_string(sz) + " is not supported");
-                f.ret_class_small = true; f.ret_void = false; f.ret_kind = RET_INT;
+                }
             } else {
                 return gap(f, "class-return", "non-trivial class by-value return");
             }
@@ -1772,7 +2140,6 @@ private:
             if (base_kind(ret) == K_LDOUBLE) return gap(f, "long-double", "long double return is not supported");
             f.ret_fp = true; f.ret_void = false; f.ret_kind = RET_FP;
         } else {
-            if (base_kind(ret) == K_MEMPTR) return gap(f, "memptr", "pointer-to-member return is not supported");
             f.ret_void = false; f.ret_kind = RET_INT;
         }
 
@@ -1792,12 +2159,43 @@ private:
         for (u32 l = I.vars; l; l = nd(l).e) {
             if (nd(l).op != L_VAR) continue;
             const Node& v = nd(l);
-            if (v.c & LF_STATIC) return gap(f, "static-local", "static local variable storage is not supported");
+            if (v.c & LF_STATIC) {
+                if (v.c & LF_DTOR)
+                    return gap(f, "static-local", "static local with non-trivial destructor registration is not supported");
+                f.local_static_sym[l] = sym_static_local(f.inst, l, "LS", v.d);
+                continue;
+            }
             bool byptr = (v.c & LF_BYPTR) != 0 || isref(v.t);
             int64_t sz = 8;
-            if (!byptr) {
+            if ((v.c & LF_PARAM) && is_class(v.t) && !byptr) {
+                int64_t class_sz = 0;
+                if (!size_of(f, v.t, class_sz)) return false;
+                if (class_sz > 8) {
+                    f.local_indirect[l] = true;
+                    sz = 8;
+                } else if (class_sz == 1 || class_sz == 2 || class_sz == 4 || class_sz == 8) {
+                    sz = (class_sz + 7) & ~(int64_t)7;
+                    if (sz < 8) sz = 8;
+                } else {
+                    return gap(f, "class-arg", "class passed by value size " + std::to_string(class_sz) + " is not supported");
+                }
+            } else if (!byptr) {
                 bool sb = bad; bad = false; u32 al = 1; u32 z = sizeof_type(v.t, 1, al); bool failed = bad != 0; bad = sb;
-                if (failed) return gap(f, "local-type", "could not size local variable type");
+                if (failed) {
+                    if (is_class(v.t) && is_empty(v.t)) { z = 1; failed = false; }
+                    else {
+                        std::string ln = v.a && v.a < D->ntok ? ntext(v.a) : ("#local" + std::to_string(v.d));
+                        u32 k = ty(nocv(v.t)).k;
+                        std::string extra;
+                        if (k == K_CLASS) {
+                            u32 ent = ty(nocv(v.t)).a;
+                            if (ent < D->cnt[C_ENT] && en((i32)ent).name && en((i32)ent).name < D->ntok)
+                                extra = " class " + ntext(en((i32)ent).name);
+                        }
+                        return gap(f, "local-type", "could not size local variable type (kind " +
+                            std::to_string((int)k) + ", local " + ln + extra + ")");
+                    }
+                }
                 sz = (z + 7) & ~(int64_t)7;
                 if (sz < 8) sz = 8;
             }
@@ -1807,17 +2205,20 @@ private:
         }
         // Hidden class-return pointer is the first node of I.params when by_ptr(ret).
         u32 params = I.params;
-        if (f.ret_byptr) {
+        if (f.ret_byptr && !f.ret_class_sret_trivial) {
             if (!params) return gap(f, "ret-type", "hidden class-return parameter missing");
             u32 lid = nd(params).a;
             auto it = f.local_off.find(lid);
             if (it == f.local_off.end()) return gap(f, "ret-type", "hidden class-return local has no slot");
             f.has_retv = true; f.retv_local = lid; f.retv_off = it->second;
             params = nd(params).next;
+        } else if (f.ret_class_sret_trivial) {
+            f.low += 8;
+            f.retv_off = -f.low;
+            f.has_retv = true;
         }
         f.local_bytes = f.low;
-        int64_t total = f.local_bytes + 8 * (int64_t)SCRATCH_SLOTS + 8 * (int64_t)ARGSTAGE_SLOTS + 16;
-        f.frame_size = align16(total + 32 + STACK_ARG_BYTES);
+        f.frame_size = align16(calltemp_base_mag(f) + 32 + STACK_ARG_BYTES);
 
         // Prologue
         emit_push(f, RBP);
@@ -1866,6 +2267,8 @@ private:
             bool small_class = false;
             if (byptr) {
                 // pointer in a GP slot
+            } else if (f.local_indirect.count(lid)) {
+                // trivial class by value > 8 bytes: caller passes a pointer in a GP slot
             } else if (is_class(v.t)) {
                 int64_t sz = 0;
                 if (!size_of(f, v.t, sz)) return false;
@@ -1885,8 +2288,6 @@ private:
                 }
                 pos++;
                 continue;
-            } else {
-                if (base_kind(v.t) == K_MEMPTR) return gap(f, "memptr", "pointer-to-member parameter is not supported");
             }
             if (!store_incoming_gp(pos, lid, slot_off, small_class, csz)) return false;
             pos++;
@@ -1911,6 +2312,9 @@ private:
             f.ops[fx.first].imm = (uint64_t)target;
             if (!(f.ops[(size_t)target].flags & 1)) f.ops[(size_t)target].flags |= 1;
         }
+        // Final frame size includes call temporaries allocated during lowering.
+        f.frame_size = align16(calltemp_base_mag(f) + f.calltemp_used + 32 + STACK_ARG_BYTES);
+        if (f.ops.size() > 2 && f.ops[2].op == IR_PROLOGUE_SUB_RSP) f.ops[2].imm = (uint64_t)f.frame_size;
         return true;
     }
 
@@ -1935,7 +2339,7 @@ private:
             const int64_t disp = (int64_t)imm;
             if (disp < 0) {
                 if (-disp > frame) add_err(r, "op " + std::to_string(i) + ": RBP displacement outside frame");
-            } else if (disp >= 16 && disp <= 16 + 8 * 8) {
+            } else if (disp >= 16 && disp <= 16 + STACK_ARG_BYTES) {
                 // incoming stack arguments live above the return address and saved RBP
             } else {
                 add_err(r, "op " + std::to_string(i) + ": unexpected positive RBP displacement");
