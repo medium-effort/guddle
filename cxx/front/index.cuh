@@ -245,9 +245,14 @@ struct Index : Core {
         }
         if (isk(p, h_template)) {
             if (!isp(p + 1, '<')) return past(p, ';') + 1; // explicit instantiation
-            p = tparams(p + 1, e.tp0, e.ntp); e.flags |= e.ntp ? F_TEMPLATE : F_FULLSPEC;
+            p = tparams(p + 1, e.tp0, e.ntp);
             if (isk(p, h_requires)) p = cx_skip_clause(*this, p + 1);
-            if (isk(p, h_template)) { while (tk(p).kind != T_EOF && !isp(p, ';') && !isp(p, '{')) p = skip(p); return isp(p, '{') ? tk(p).match + 1 : p + 1; } // member template defined outside its class
+            if (isk(p, h_template)) { // member template of a class template defined outside its class: outer and inner template headers
+                if (!isp(p + 1, '<')) return past(p, ';') + 1;
+                u32 t0 = 0, n = 0; p = tparams(p + 1, t0, n); e.ntp += n;
+                if (isk(p, h_requires)) p = cx_skip_clause(*this, p + 1);
+            }
+            e.flags |= e.ntp ? F_TEMPLATE : F_FULLSPEC;
         }
         if (isk(p, h_concept)) return cx_concept_decl(*this, p, e, w);
         if (isk(p, h_using)) {

@@ -22,7 +22,7 @@
     }
     NI u32 hidden(u32 t, u32 flags = 0) { const u32 v = lnode(L_VAR, t, 0, 0, flags, nlocal++); nd(v).e = vars; vars = v; return v; } // a variable without a name
     HD u32 use(u32 v) { return node(X_LOCAL, nd(v).t, v); }
-    NI u32 temp(u32 t) { const u32 v = hidden(t); if (emit && !trivial(t, F_DTOR)) { if (ntemp >= 16) { err(1, "too many temporaries"); return v; } if (branch) nd(v).c |= LF_MAYBE; temps[ntemp++] = v; } return v; } // lives until the end of the full expression
+    NI u32 temp(u32 t) { const u32 v = hidden(t); if (emit && !trivial(t, F_DTOR)) { if (ntemp >= 64) { err(1, "too many temporaries"); return v; } if (branch) nd(v).c |= LF_MAYBE; temps[ntemp++] = v; } return v; } // lives until the end of the full expression
     NI u32 place(u32 n, u32 to) { if (!emit) return 0; if (nd(n).op != X_INIT) return assign(to, n); nd(nd(n).b).a = to; return nd(n).a; } // builds a class value in its final place
     NI u32 built(u32 v, u32 code) { return nd(v).c & LF_MAYBE ? comma(code, node(X_ASSIGN, K_BOOL, node(X_LOCAL, K_BOOL, v, 1), num(K_BOOL, 1), '=')) : code; }
     NI bool pure_(u32 n) { // may this expression be written twice?
@@ -201,7 +201,7 @@
         Items w{ p0, e, 0, 0, -1, l.pk, false, l.s }; code = fill(to, t, w, true, at); stop = ps; packi = pk0; return code;
     }
     NI u32 fill(u32 to, u32 t, Items& w, bool all, u32 at) { // the parts of an array or a simple class; all: from every item there is
-        const Type T = ty(nocv(t)); u32 code = 0; const i32 d = T.k == K_CLASS ? def_of(t) : -1; i32 m = d >= 0 ? en(d).child : -1; u32 b[8], nb = 0, ib = 0; if (d >= 0) nb = bases(nocv(t), b); u32 i = 0; if (low()) return err(at, "nested too deeply");
+        const Type T = ty(nocv(t)); Steps vals{}; const i32 d = T.k == K_CLASS ? def_of(t) : -1; i32 m = d >= 0 ? en(d).child : -1; u32 b[8], nb = 0, ib = 0; if (d >= 0) nb = bases(nocv(t), b); u32 i = 0; if (low()) return err(at, "nested too deeply");
         i32 cur = -1; // the field it was, for its default value
         auto slot_ = [&](u32& st) -> u32 { // the next part that gets a value
             if (T.k == K_ARR) { if (i >= T.n) { err(at, "too many values"); return 0; } st = T.a; return item_at(to, T.a, i++); }
@@ -209,12 +209,13 @@
             for (; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) break; if (m < 0) { err(at, "too many values"); return 0; } st = var_type(field_name(m, nocv(t))); const u32 f = node(X_FIELD, st, to, (u32)m); cur = m; m = en(d).flags & F_UNION ? -1 : en(m).sib; return f;
         };
         auto more = [&]() -> bool { return T.k == K_ARR ? i < T.n : ib < nb || (m = next_field(m)) >= 0; };
-        while (!bad && (all || more()) && item(w)) { u32 st = 0; const u32 o = slot_(st); if (bad) break; const u32 c = put_item(o, st, w, at); if (!bad) code = comma(code, c); } packi = w.pk;
+        while (!bad && (all || more()) && item(w)) { u32 st = 0; const u32 o = slot_(st); if (bad) break; const u32 c = put_item(o, st, w, at); if (!bad) step_in(vals, c); } packi = w.pk;
+        Steps rest{};
         while (!bad && more()) { // the rest: its default, or zero
-            if (T.k == K_ARR && trivial(T.a, F_CTOR) && T.n - i > 8 && i == 0) { code = comma(code, node(X_ZERO, t, to)); break; } if (T.k == K_ARR && T.n - i > 256) { err(at, "large array with some values: not supported yet"); break; }
-            u32 st = 0; cur = -1; const u32 o = slot_(st); if (bad) break; if (cur >= 0 && en(cur).init) { code = comma(code, field_default(o, st, cur, nocv(t), at)); continue; } code = comma(code, build(o, st, nullptr, 0, 1, at));
+            if (T.k == K_ARR && trivial(T.a, F_CTOR) && T.n - i > 8 && i == 0) { step_in(rest, node(X_ZERO, t, to)); break; } if (T.k == K_ARR && T.n - i > 256) { err(at, "large array with some values: not supported yet"); break; }
+            u32 st = 0; cur = -1; const u32 o = slot_(st); if (bad) break; if (cur >= 0 && en(cur).init) { step_in(rest, field_default(o, st, cur, nocv(t), at)); continue; } step_in(rest, build(o, st, nullptr, 0, 1, at));
         }
-        return code;
+        return bad ? 0 : comma(steps(vals), steps(rest));
     }
     HD i32 next_field(i32 m) const { for (; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) break; return m; }
     HD Name field_name(i32 m, u32 cls) const { return Name{ N_ENT, 0, m, cls, 0 }; }
@@ -409,7 +410,7 @@
         return two && !isp(p, '(') && !isp(p, '.') && !isp(p, ARROW) && !isp(p, '[') && !isp(p, '<');
     }
     NI Val member_ptr(const Pick& k, u32 at) { // &C::f
-        if (emit && virtual_(k)) { err(at, "a pointer to a virtual function is not supported yet"); return none(); } const u32 f = fn_type(k); if (!f) return none(); Type m{}; m.k = K_MEMPTR; m.a = f; m.own = nocv(k.cls); const u32 t = mk(m); return made(t, 0, emit ? node(X_CAST, t, fn_node(k)) : 0);
+        const u32 f = fn_type(k); if (!f) return none(); Type m{}; m.k = K_MEMPTR; m.a = f; m.own = nocv(k.cls); const u32 t = mk(m); return made(t, 0, emit ? node(X_CAST, t, virtual_(k) ? node(X_FN, 0, mkinst(k.e, k.cls, SPECIAL + SP_VFPTR)) : fn_node(k)) : 0);
     }
     NI Val field_ptr(const Name& n, u32 at) { // &C::x
         const u32 x = var_type(n); if (!x) return none(); if (ty(x).dep) return unknown(); if (isref(x) || en(n.e).bits) { err(at, "a pointer to this member is not possible"); return none(); } Type m{}; m.k = K_MEMPTR; m.a = x; m.own = nocv(n.cls); const u32 t = mk(m); const i64 o = offset(n.cls, n.e, at); return bad ? none() : val(t, o + 1);

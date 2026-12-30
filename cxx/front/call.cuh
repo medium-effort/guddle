@@ -17,7 +17,7 @@
     NI void push_params(i32 e, u32 list) { // the names of the parameters, for code that uses them
         const Ent& x = en(e); u32 k = 0; const int pk = packi;
         for (u32 i = 0; i < x.npar; i++) {
-            const Par& P = D->par[x.par0 + i]; const bool pack = par_pack(P); u32 nm = 0; for (u32 q = P.ts; q < P.te; q++) { const u32 z = isp(q, '<') && isid(q - 1) ? angles(q) : 0; if (z) { q = z - 1; nm = 0; continue; } if (isp(q, '(') && (isp(q + 1, '*') || isp(q + 1, '&') || isp(q + 1, ANDAND))) { u32 r = q + 2; while (isk(r, h_const) || isp(r, '*')) r++; nm = isid(r) ? r : 0; break; } if (isid(q)) nm = isp(q - 1, COLONS) ? 0 : q; if (isp(q, '(') && !(isp(q + 1, '*') || isp(q + 1, '&') || isp(q + 1, ANDAND))) q = tk(q).match; }
+            const Par& P = D->par[x.par0 + i]; const bool pack = par_pack(P); u32 nm = 0; for (u32 q = P.ts; q < P.te; q++) { const u32 z = isp(q, '<') && isid(q - 1) ? angles(q) : 0; if (z) { q = z - 1; nm = 0; continue; } if (isp(q, '(') && (isp(q + 1, '*') || isp(q + 1, '&') || isp(q + 1, ANDAND) || memptr_at(q + 1))) { u32 r = q + 1; if (memptr_at(r)) { while (!(isp(r, COLONS) && isp(r + 1, '*'))) { const u32 a = isp(r, '<') ? angles(r) : 0; r = a ? a : r + 1; } r += 2; } else r++; while (isk(r, h_const) || isp(r, '*')) r++; nm = isid(r) ? r : 0; break; } if (isid(q)) nm = isp(q - 1, COLONS) ? 0 : q; if (isp(q, '(') && !(isp(q + 1, '*') || isp(q + 1, '&') || isp(q + 1, ANDAND))) q = tk(q).match; }
             if (nm && (is_builtin_type(nm) || (nm == P.ts && !pack))) nm = 0; if (nm && nm + 1 < P.te && !isp(nm + 1, '[') && !isp(nm + 1, ')') && !isp(nm + 1, ',')) nm = 0;
             if (!pack) { local(nm, k < ln(list) ? li(list, k) : 0, LF_PARAM); k++; continue; }
             const u32 rest = x.npar - i - 1, c = ln(list) - k > rest ? ln(list) - k - rest : 0; const u32 at = lnode(L_PACK, 0, nm, locals, c, 0); u32 last = 0;
@@ -159,7 +159,7 @@
         if (x.flags & F_TEMPLATE) { k.args = infer(e, cls, given, a, n); ok = k.args && !bad; if (ok) { result(e, cls, k.args, false); ok = !bad; } }
         if (ok) { k.pt = sig(e, cls, k.args); ok = k.pt && !bad; }
         if (ok) for (int i = 0; i < n && ok; i++) { k.cost[i] = i < (int)ln(k.pt) ? rank(a[i], li(k.pt, i), user) : DOTDOT; ok = k.cost[i] >= 0 && !bad; }
-        k.cost[n] = 0; if (ok && obj && !(x.flags & (F_STATIC | F_CTOR))) { const u32 q = (x.flags & F_CONST ? 1 : 0) | (x.flags & F_VOLATILE ? 2 : 0), o = cvof(obj->t); if (o & ~q) ok = false; else k.cost[n] = (o != q) + ((x.flags & F_LREF) && obj->cat != 1 ? (q == 1 ? 2 : -100) : 0) + ((x.flags & F_RREF) && obj->cat == 1 ? -100 : 0); if (k.cost[n] < 0) ok = false; }
+        k.cost[n] = 0; if (ok && obj && !(x.flags & (F_STATIC | F_CTOR))) { const u32 q = (x.flags & F_CONST ? 1 : 0) | (x.flags & F_VOLATILE ? 2 : 0), o = cvof(obj->t); if (o & ~q) ok = false; else { const u32 dq = q & ~o; k.cost[n] = (dq & 1 ? 1 : 0) + (dq & 2 ? 1 : 0) + ((x.flags & F_LREF) && obj->cat != 1 ? (q == 1 ? 2 : -100) : 0) + ((x.flags & F_RREF) && obj->cat == 1 ? -100 : 0); } if (k.cost[n] < 0) ok = false; }
         emit = em; packi = pk; bad = sb; msg = sm; return ok && !stopped();
     }
     NI bool defaults_elsewhere(i32 e, int n, u32 cls) { // is e also declared with default values?

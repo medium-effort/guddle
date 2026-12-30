@@ -1,6 +1,6 @@
     // Part of struct Sema: function bodies, constructors and destructors, virtual tables, constexpr functions.
     static constexpr u32 SPECIAL = 0xFFFF0000u; // instead of template arguments: a function the compiler writes itself. + SP_x + 16 * table + 256 * place in the table
-    enum : u32 { SP_CTOR, SP_COPY, SP_MOVE, SP_ASSIGN, SP_MOVE_ASSIGN, SP_DTOR, SP_VTABLE, SP_DELETE /* destroys, and frees the memory if asked to */, SP_THUNK /* corrects `this` and calls the real function */, SP_INHERIT /* a constructor, without the base that is already there */, SP_STATIC /* a lambda as a normal function */, SP_ARR_NEW /* builds n objects in a row */, SP_ARR_DEL /* destroys them */ };
+    enum : u32 { SP_CTOR, SP_COPY, SP_MOVE, SP_ASSIGN, SP_MOVE_ASSIGN, SP_DTOR, SP_VTABLE, SP_DELETE /* destroys, and frees the memory if asked to */, SP_THUNK /* corrects `this` and calls the real function */, SP_INHERIT /* a constructor, without the base that is already there */, SP_STATIC /* a lambda as a normal function */, SP_ARR_NEW /* builds n objects in a row */, SP_ARR_DEL /* destroys them */, SP_VFPTR /* pointer to a virtual member function: looks up the slot and calls it */ };
     struct Chain { u32 first, last; };
     HD void add(Chain& c, u32 n) const { if (!n) return; if (c.last) nd(c.last).next = n; else c.first = n; while (nd(n).next) n = nd(n).next; c.last = n; }
     HD void addx(Chain& c, u32 code) { if (code) add(c, node(S_EXPR, 0, full_expr(code, 0))); }
@@ -104,6 +104,17 @@
         u32 first = 0, last = 0; auto put = [&](u32 n) { n = arg(n); if (last) nd(last).next = n; else first = n; last = n; }; u32 p = I.params; if (big) { put(node(X_LOCAL, nd(p).t, nd(p).a)); p = nd(p).next; }
         put(node(X_CAST, pt, node(X_BIN, cp, node(X_CAST, cp, node(X_SELF, mk(K_PTR, I.cls))), off, '-'))); for (; p; p = nd(p).next) put(node(X_LOCAL, nd(p).t, nd(p).a));
         const u32 call = node(X_CALL, I.ret, slot_fn(s, (int)i, I.cls), first); I.root = node(S_BLOCK, 0, big || I.ret == K_VOID ? node(S_EXPR, 0, call) : node(S_RET, 0, call)); I.vars = vars;
+    }
+    NI void run_vfptr(Inst& I) { // pointer to a virtual function: call through the object's table
+        const u32 cls = I.cls; const i32 e = I.ent; begin(I, cls, en(e).flags & F_CONST); I.sig = sig(e, cls, 0); if (bad) return; I.ret = result(e, cls, 0); if (bad) return; const bool big = !isref(I.ret) && by_ptr(I.ret);
+        const int slot = slot_index(cls, e, I.sig, true); if (slot < 0) { err(en(e).name, "this virtual function has no table slot"); return; }
+        for (u32 k = 0; k < ln(I.sig); k++) local(0, li(I.sig, k), LF_PARAM); I.params = param_nodes(0);
+        if (big) { retv = hidden(mkref(nocv(I.ret), false, 1), LF_PARAM); nd(retv).c |= LF_BYPTR; const u32 u = lnode(X_LOCAL, nd(retv).t, retv); nd(u).next = I.params; I.params = u; }
+        u32 first = 0, last = 0; auto put = [&](u32 n) { n = arg(n); if (last) nd(last).next = n; else first = n; last = n; }; u32 p = I.params;
+        if (big) { put(node(X_LOCAL, nd(p).t, nd(p).a)); p = nd(p).next; }
+        const u32 pt = mk(K_PTR, cls); put(node(X_SELF, pt)); for (; p; p = nd(p).next) put(node(X_LOCAL, nd(p).t, nd(p).a));
+        const u32 fn = node(X_SLOT, I.ret, node(X_DEREF, cls, node(X_SELF, pt)), (u32)slot, I.sig);
+        const u32 call = node(X_CALL, I.ret, fn, first); I.root = node(S_BLOCK, 0, big || I.ret == K_VOID ? node(S_EXPR, 0, call) : node(S_RET, 0, call)); I.vars = vars;
     }
     NI void run_delete(Inst& I) {
         begin(I, I.cls, false); u32 l[1] = { K_UINT }; I.sig = mklist(l, 1); I.ret = mk(K_PTR, K_VOID); const u32 f = local(0, K_UINT, LF_PARAM); I.params = param_nodes(0); Chain c{ 0, 0 }; const u32 d = destroy(me(), I.cls, false); if (d) add(c, node(S_EXPR, 0, d));
@@ -259,13 +270,13 @@
         }
         if (x.body || (x.flags & (F_DEFAULTED | F_DELETED))) return e; const u32 P = sig(e, cls, args_); if (bad) return e;
         for (i32 i = find(x.scope, x.h); i >= 0; i = en(i).next) if (i != e && en(i).kind == E_FUNC && en(i).body && en(i).npar == x.npar && en(i).ntp == x.ntp && sig(i, cls, args_) == P) return i; if (!x.name || (!cls && x.ns < 0)) return e;
-        const u64 owner = cls ? en(def_of(cls)).h : en(x.ns).h; for (i32 ns = x.ns, up = 1; up; up = ns >= 0, ns = ns >= 0 ? en(ns).ns : ns) for (i32 i = find(ns_scope(ns), tk(x.name).h); i >= 0; i = en(i).next) { const Ent& o = en(i); if (o.kind != E_OUTDEF || !o.body || o.npar != x.npar || ((o.flags ^ x.flags) & (F_CONST | F_DTOR | F_LREF | F_RREF)) || !outer_is(o.name, owner) || ns_scope(out_ns(i)) != ns_scope(x.ns)) continue; u32 a = !o.ntp ? 0 : (x.flags & F_TEMPLATE) ? args_ : cls ? D->selargs[nocv(cls)] : args_; if (o.ntp && !a) continue; const u32 sb = bad; bad = 0; const u32 Q = sig(i, cls, a); const bool ok = Q == P && !bad; bad = sb; if (ok) { args_ = a; return i; } } return e;
+        const u64 owner = cls ? en(def_of(cls)).h : en(x.ns).h; for (i32 ns = x.ns, up = 1; up; up = ns >= 0, ns = ns >= 0 ? en(ns).ns : ns) for (i32 i = find(ns_scope(ns), tk(x.name).h); i >= 0; i = en(i).next) { const Ent& o = en(i); if (o.kind != E_OUTDEF || !o.body || o.npar != x.npar || ((o.flags ^ x.flags) & (F_CONST | F_DTOR | F_LREF | F_RREF)) || !outer_is(o.name, owner) || ns_scope(out_ns(i)) != ns_scope(x.ns)) continue; u32 a = !o.ntp ? 0 : cls ? D->selargs[nocv(cls)] : 0; if (o.ntp && (x.flags & F_TEMPLATE)) { if (a) { List32 c(*this); u32 k = 0; for (u32 j = 0; j < ln(a) && k < MAXT; j++) c[k++] = li(a, j); for (u32 j = 0; j < ln(args_) && k < MAXT; j++) c[k++] = li(args_, j); a = bad ? 0 : mklist(c, k); } else a = args_; } if ((o.ntp || args_) && !a) continue; const u32 sb = bad; bad = 0; const u32 Q = sig(i, cls, a); const bool ok = Q == P && !bad; bad = sb; if (ok) { args_ = a; return i; } } return e;
     }
     NI bool outer_is(u32 name, u64 h) const { u32 q = name; if (isp(q - 1, '~')) q--; if (!isp(q - 1, COLONS)) return false; q -= 2; if (isp(q, '>')) { int d = 0; for (;; q--) { if (isp(q, '>')) d++; else if (isp(q, '<') && !--d) { q--; break; } } } return isid(q) && tk(q).h == h; }
     NI void begin(Inst& I, u32 cls, bool is_const) { emit = true; cst = false; locals = vars = 0; nlocal = 0; ntemp = 0; branch = 0; throws_ = 0; retv = selfn = 0; loop = { 0, 0 }; swtype = 0; packi = -1; stop = 0; self = cls ? mkcv(cls, is_const ? 1 : 0) : 0; (void)I; }
     NI u32 param_nodes(u32 mark) { u32 first = 0; for (u32 l = locals; l != mark; l = nd(l).b) if (nd(l).op == L_VAR) { const u32 u = lnode(X_LOCAL, nd(l).t, l); nd(u).next = first; first = u; } return first; } // in order
     NI void run_fn(Inst& I) {
-        if (I.args >= SPECIAL) { const u32 w = I.args - SPECIAL, k = w & 15; if (k == SP_VTABLE) { begin(I, I.cls, false); run_vtable(I, w >> 4 & 15); } else if (k == SP_THUNK) run_thunk(I, w >> 4 & 15, w >> 8); else if (k == SP_DELETE) run_delete(I); else if (k == SP_STATIC) run_static(I); else if (k == SP_ARR_NEW || k == SP_ARR_DEL) run_array(I, k == SP_ARR_DEL); else run_special(I, k, (int)(w >> 4 & 15)); return; }
+        if (I.args >= SPECIAL) { const u32 w = I.args - SPECIAL, k = w & 15; if (k == SP_VTABLE) { begin(I, I.cls, false); run_vtable(I, w >> 4 & 15); } else if (k == SP_THUNK) run_thunk(I, w >> 4 & 15, w >> 8); else if (k == SP_VFPTR) run_vfptr(I); else if (k == SP_DELETE) run_delete(I); else if (k == SP_STATIC) run_static(I); else if (k == SP_ARR_NEW || k == SP_ARR_DEL) run_array(I, k == SP_ARR_DEL); else run_special(I, k, (int)(w >> 4 & 15)); return; }
         u32 a = I.args; const Ent& x0 = en(I.ent); I.sig = sig(I.ent, I.cls, a); if (bad) return; const i32 e = definition(I.ent, I.cls, a); const Ent& x = en(e); u32 r = result(I.ent, I.cls, I.args, false); if (bad) return; I.ret = r;
         if (!x.body || ((x0.flags & F_EXTC) && (x0.flags & F_ELLIPSIS))) { I.params = 0; if (has_auto(r)) err(x.name, "this function has no body"); return; }
         begin(I, x0.flags & (F_STATIC | F_FRIEND) ? 0 : I.cls, x0.flags & F_CONST); const Scope s = scope_of(e, I.cls, a); rtype = r; if (!has_auto(r) && !isref(r) && by_ptr(r)) { retv = hidden(mkref(nocv(r), false, 1), LF_PARAM); nd(retv).c |= LF_BYPTR; }

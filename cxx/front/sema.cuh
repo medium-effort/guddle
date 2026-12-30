@@ -18,7 +18,7 @@ struct Sema : Index {
     const char* msg; int packi; bool waiting, full, two; // two: a name was both a type and something else
     u32 on; struct Seen { u32 p, end; Scope s; int packi; u32 type; Name n; } seen[16]; // on: the instance it waits for
     // While a function is written: emit: build its tree; cst: a constant is needed; throws_: 1 while noexcept(...) looks for calls that may throw, 2 if it found one
-    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[16], ntemp, self, nn, nend, swtype, stop, in_enum, selfn, w_cls, vb_skip_local; i32 w_mem; i64 w_off; bool keep_list; int branch; i32 using_active[8]; u32 using_n; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`
+    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[64], ntemp, self, nn, nend, swtype, stop, in_enum, selfn, w_cls, vb_skip_local; i32 w_mem; i64 w_off; bool keep_list; int branch; i32 using_active[8]; u32 using_n; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`
     struct Keep { u32 locals, self, stop, swtype; int packi, branch; bool emit, cst; u8 throws_; };
     NI Keep outside(bool c) { const Keep k{ locals, self, stop, swtype, packi, branch, emit, cst, throws_ }; locals = self = stop = 0; packi = -1; branch = 0; emit = false; cst = c; throws_ = 0; return k; } // goes on reading somewhere else, where the names of this function mean nothing
     NI void back(const Keep& k) { locals = k.locals; self = k.self; stop = k.stop; swtype = k.swtype; packi = k.packi; branch = k.branch; emit = k.emit; cst = k.cst; throws_ = k.throws_; }
