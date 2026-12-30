@@ -8,7 +8,8 @@
   a plain PowerShell prompt. Output: build\gpu2exe.exe
 
 .PARAMETER Arch
-  GPU architecture, e.g. sm_86. Default: detected via nvidia-smi (fallback sm_75).
+  GPU architecture, e.g. sm_86. Default: detected via nvidia-smi (fallback sm_75). Several, separated by commas, make a
+  program for more than one generation of cards: sm_75,sm_86,sm_120 covers RTX 20 to 50.
 
 .PARAMETER Clean
   Rebuild everything.
@@ -27,7 +28,7 @@
   powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 #>
 param(
-    [string]$Arch = "",
+    [string[]]$Arch = @(),
     [switch]$Clean,
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
     [string]$BuildDir = "build",
@@ -72,18 +73,20 @@ if (-not $nvcc) { throw "nvcc.exe not found: install the CUDA Toolkit or add its
 
 # ---- GPU architecture ----
 if (-not $Arch) {
-    $Arch = "sm_75"
+    $Arch = @("sm_75")
     $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
     if ($smi) {
         $cap = (& $smi.Source --query-gpu=compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
-        if ($cap -match '^\s*(\d+)\.(\d+)\s*$') { $Arch = "sm_$($Matches[1])$($Matches[2])" }
+        if ($cap -match '^\s*(\d+)\.(\d+)\s*$') { $Arch = @("sm_$($Matches[1])$($Matches[2])") }
     }
 }
 
 New-Item -ItemType Directory -Force $build | Out-Null
+$Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
+$target = @(if ($Arch.Count -eq 1) { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_', 'compute_'),code=$_" } })
 Write-Host "gpu2exe build: $Arch, $nvcc"
 
-$common = @("-arch=$Arch", "-std=c++17",
+$common = $target + @("-std=c++17",
             "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",
             "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
             "-diag-suppress=177,550")
@@ -116,9 +119,10 @@ foreach ($u in $units) {
         $ot = (Get-Item $obj).LastWriteTime
         if ($ot -gt (Get-Item $cu).LastWriteTime -and $ot -gt $hdrTime) { Write-Host "  up to date: $($u.name)"; continue }
     }
-    $nvArgs = @($common + $u.flags + @("-c", "`"$cu`"", "-o", "`"$obj`""))
+    # Only the file name, not its path: it ends up in error messages, and nobody else needs the folders of this computer.
+    $nvArgs = @($common + $u.flags + @("-c", (Split-Path -Leaf $cu), "-o", "`"$obj`""))
     Write-Host "  compiling:  $($u.name)"
-    $p = Start-Process -FilePath $nvcc -ArgumentList $nvArgs -NoNewWindow -PassThru `
+    $p = Start-Process -FilePath $nvcc -ArgumentList $nvArgs -WorkingDirectory $src -NoNewWindow -PassThru `
                        -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $null = $p.Handle  # Windows PowerShell 5.1 only reports ExitCode if the handle was opened early
     $procs += @{ name = $u.name; log = $log; p = $p }
@@ -140,7 +144,7 @@ if (Test-Path $exe) {
     for ($i = 0; $i -lt 50 -and (Test-Path $exe); $i++) { try { Remove-Item $exe } catch { Start-Sleep -Milliseconds 100 } }
 }
 # setargv.obj expands wildcards such as *.c, which Windows shells leave to the program.
-& $nvcc "-arch=$Arch" @($objs | ForEach-Object { $_.Trim('"') }) -Xlinker setargv.obj -Xlinker /NOIMPLIB -Xlinker /NOEXP -o $exe
+& $nvcc @target @($objs | ForEach-Object { $_.Trim('"') }) -Xlinker setargv.obj -Xlinker /NOIMPLIB -Xlinker /NOEXP -o $exe
 if ($LASTEXITCODE -ne 0) { throw "Link failed" }
 
 # The runtime functions that Microsoft's libraries lack, compiled by gpu2exe itself.
@@ -149,8 +153,9 @@ foreach ($f in Get-ChildItem (Join-Path $root "runtime") -Filter *.c) {
     $o = Join-Path $build "rt_$($f.BaseName).obj"
     & $exe -c $f.FullName -o $o
     if ($LASTEXITCODE -ne 0) { throw "gpu2exe failed on runtime\$($f.Name)" }
-    $rtObjs += $o
+    $rtObjs += Split-Path -Leaf $o
 }
-& lib.exe /nologo "/out:$(Join-Path $build 'gpu2exe_rt.lib')" @rtObjs
-if ($LASTEXITCODE -ne 0) { throw "lib.exe failed" }
+Push-Location $build # the library remembers the path of each file it is given
+try { & lib.exe /nologo "/out:gpu2exe_rt.lib" @rtObjs; $code = $LASTEXITCODE } finally { Pop-Location }
+if ($code -ne 0) { throw "lib.exe failed" }
 Write-Host "Built $exe"
