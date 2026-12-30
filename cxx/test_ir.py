@@ -15,8 +15,11 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BUILD = HERE.parent / "build"
+ROOT = HERE.parent
+BUILD = ROOT / "build"
 WORK = BUILD / "cxx_ir"
+sys.path.insert(0, str(ROOT / "scripts"))
+import gpu_guard
 DEFAULT_TESTS = ["a_overload", "b_class", "c_raii", "e_template", "f_smart", "g_gen20", "u_arrays", "zb_win_abi"]
 
 
@@ -91,6 +94,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("names", nargs="*")
     ap.add_argument("--all", action="store_true", help="run every non-x_ test (experimental)")
+    ap.add_argument("--no-global-guard", action="store_true", help="skip the machine-wide GPU guard mutex")
     a = ap.parse_args()
     for f in (BUILD / "front.cpu.exe", BUILD / "gpu2exe.exe"):
         if not f.exists():
@@ -106,9 +110,10 @@ def main():
         tests = [t for t in tests if t.stem in DEFAULT_TESTS]
     print("testing direct C++ IR pipeline (%d tests)" % len(tests))
     passed = 0
-    with cf.ThreadPoolExecutor(1) as pool:
-        ours_res = {t: pool.submit(ours, t, env) for t in tests}
-        refs = {t: reference(t, env) for t in tests}
+    with gpu_guard.acquire("gpu", workspace=ROOT, no_global_guard=a.no_global_guard, label="cxx/test_ir.py"):
+        with cf.ThreadPoolExecutor(1) as pool:
+            ours_res = {t: pool.submit(ours, t, env) for t in tests}
+            refs = {t: reference(t, env) for t in tests}
     for t in tests:
         want = refs[t]
         got, info, objsz = ours_res[t].result()

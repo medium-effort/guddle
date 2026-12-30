@@ -7,13 +7,26 @@
   Only run the MSVC/MSVC combination (checks the tests themselves).
 .PARAMETER Headers
   Folder with the MinGW-w64 C headers, e.g. lib\libc\include\any-windows-any of a Zig installation.
+.PARAMETER NoGlobalGuard
+  Skip the machine-wide GPU guard mutex (the workspace guard is still held).
 #>
-param([switch]$MsvcOnly, [string]$Headers = (Join-Path (Split-Path -Parent $PSScriptRoot) "mingw\include"))
+param([switch]$MsvcOnly, [string]$Headers = (Join-Path (Split-Path -Parent $PSScriptRoot) "mingw\include"), [switch]$NoGlobalGuard)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root "tests\win64"
 $out = Join-Path $root "build\win64"
 New-Item -ItemType Directory -Force $out | Out-Null
+
+# Serialize GPU test runs across runners with Windows named kernel mutexes.
+# The wrapper sets GPU2EXE_GUARD_HELD so the nested run does not guard twice.
+if (-not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
+    $guardArgs = @((Join-Path $root "scripts\gpu_guard.py"), "--kind", "gpu", "--workspace", $root, "--",
+        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    if ($MsvcOnly) { $guardArgs += "-MsvcOnly" }
+    if ($PSBoundParameters.ContainsKey("Headers")) { $guardArgs += @("-Headers", $Headers) }
+    & python @guardArgs
+    exit $LASTEXITCODE
+}
 if (-not $env:INCLUDE -or -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

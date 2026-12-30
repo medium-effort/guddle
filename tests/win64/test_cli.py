@@ -13,6 +13,8 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests" / "win64"
 GPU2EXE = ROOT / "build" / "gpu2exe.exe"
+sys.path.insert(0, str(ROOT / "scripts"))
+import gpu_guard
 
 # A plain environment: no developer prompt and no other settings may be needed.
 ENV = {k: v for k, v in os.environ.items() if k.upper() not in
@@ -241,7 +243,7 @@ def noinline(d):
     return "noinline", counts == [(len(NOINLINE) + 1, want), (0, want)], counts
 
 
-def main():
+def run_checks():
     temp = pathlib.Path(tempfile.gettempdir())
     before = set(temp.glob("gpu2exe_*"))
     if "--server" in sys.argv:  # run the same checks through the background process
@@ -317,6 +319,12 @@ def main():
         failed += not ok
     print(f"{len(results) - failed} of {len(results)} checks passed")
     return 1 if failed else 0
+
+
+def main():
+    no_global = "--no-global-guard" in sys.argv
+    with gpu_guard.acquire("gpu", workspace=ROOT, no_global_guard=no_global, label="test_cli.py"):
+        return run_checks()
 
 
 if __name__ == "__main__":

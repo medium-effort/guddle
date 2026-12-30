@@ -10,8 +10,41 @@ import argparse, concurrent.futures as cf, hashlib, os, subprocess, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BUILD = HERE.parent / "build"
+ROOT = HERE.parent
+BUILD = ROOT / "build"
 WORK = BUILD / "cxx"
+sys.path.insert(0, str(ROOT / "scripts"))
+import gpu_guard
+
+
+def gpu_memory_mib():
+    """Free and total VRAM of the first GPU in MiB, or (None, None) when nvidia-smi cannot answer."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    if r.returncode != 0:
+        return None, None
+    for line in r.stdout.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 2:
+            try:
+                return float(parts[0]), float(parts[1])
+            except ValueError:
+                continue
+    return None, None
+
+
+def gpu_job_count(override=None):
+    """GPU workers for the front end: each run reserves over a gigabyte of VRAM."""
+    if override is not None:
+        return max(1, override)
+    free, total = gpu_memory_mib()
+    # One worker when the card is small or free VRAM is tight; two otherwise.
+    if free is not None and total is not None and (free < 3.5 * 1024 or total <= 6 * 1024):
+        return 1
+    return 2
 
 
 def msvc_env():
@@ -65,6 +98,8 @@ def main():
     ap.add_argument("--cpu", action="store_true", help="run the front end on the CPU")
     ap.add_argument("--front", default="front", help="prototype: the first, small front end")
     ap.add_argument("--order", default="0", choices=["0", "1", "2"], help="with --cpu: 1 does the work backwards, 2 mixed")
+    ap.add_argument("--gpu-jobs", type=int, default=None, help="GPU worker count (default: from nvidia-smi free/total VRAM)")
+    ap.add_argument("--no-global-guard", action="store_true", help="skip the machine-wide GPU guard mutex")
     a = ap.parse_args()
     flags = (["--cpu"] if a.cpu else []) + (["--order", a.order] if a.order != "0" else [])
     WORK.mkdir(parents=True, exist_ok=True)
@@ -77,10 +112,11 @@ def main():
         tests = [t for t in tests if t.stem[1] == "_" and (t.stem[0] < "h" or t.stem[0] == "x")]
     env = msvc_env()
     os.environ["PATH"] = env.get("Path", env.get("PATH", ""))
-    # Two at a time on the GPU: each run reserves over a gigabyte of its memory.
-    with cf.ThreadPoolExecutor(5) as cpu, cf.ThreadPoolExecutor(2) as gpu:
-        refs = {t: cpu.submit(reference, t, env) for t in tests}
-        mine = {t: gpu.submit(ours, t, front, flags, env) for t in tests}
+    # Two at a time on a roomy GPU, one when free VRAM is tight: each run reserves over a gigabyte.
+    with gpu_guard.acquire("gpu", workspace=ROOT, no_global_guard=a.no_global_guard, label="cxx/test.py"):
+        with cf.ThreadPoolExecutor(5) as cpu, cf.ThreadPoolExecutor(gpu_job_count(a.gpu_jobs)) as gpu:
+            refs = {t: cpu.submit(reference, t, env) for t in tests}
+            mine = {t: gpu.submit(ours, t, front, flags, env) for t in tests}
     bad = 0
     for t in tests:
         want, (got, info) = refs[t].result(), mine[t].result()

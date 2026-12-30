@@ -24,6 +24,9 @@
   Rebuild just these units (e.g. main,host_coff) and link with the existing objects of the
   others. For quick host-side changes; run a normal build before relying on the result.
 
+.PARAMETER NoGlobalGuard
+  Skip the machine-wide nvcc guard mutex (the workspace guard is still held).
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 #>
@@ -32,12 +35,28 @@ param(
     [switch]$Clean,
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
     [string]$BuildDir = "build",
-    [string[]]$Only
+    [string[]]$Only,
+    [switch]$NoGlobalGuard
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root "src"
 $build = Join-Path $root $BuildDir
+if ($Only) { $Only = @($Only | ForEach-Object { $_ -split "," } | Where-Object { $_ }) }
+
+# Serialize nvcc/ptxas builds across runners with Windows named kernel mutexes.
+# The wrapper sets GPU2EXE_GUARD_HELD so the nested build does not guard twice.
+if (-not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
+    $guardArgs = @((Join-Path $PSScriptRoot "gpu_guard.py"), "--kind", "nvcc", "--workspace", $root, "--",
+        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    if ($Arch -and $Arch.Count) { $guardArgs += @("-Arch", ($Arch -join ",")) }
+    if ($Clean) { $guardArgs += "-Clean" }
+    if ($PSBoundParameters.ContainsKey("Jobs")) { $guardArgs += @("-Jobs", [string]$Jobs) }
+    if ($PSBoundParameters.ContainsKey("BuildDir")) { $guardArgs += @("-BuildDir", $BuildDir) }
+    if ($Only) { $guardArgs += @("-Only", ($Only -join ",")) }
+    & python @guardArgs
+    exit $LASTEXITCODE
+}
 
 # ---- MSVC environment (vcvars64) ----
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {

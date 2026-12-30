@@ -5,10 +5,22 @@
   Several, separated by commas, make a program for more than one generation of cards: sm_75,sm_86,sm_120.
 .PARAMETER HostOnly
   Builds only the CPU version with cl. Takes seconds, for finding mistakes.
+.PARAMETER NoGlobalGuard
+  Skip the machine-wide nvcc guard mutex (the workspace guard is still held).
 #>
-param([string]$Name = "front", [string[]]$Arch = @(), [switch]$HostOnly)
+param([string]$Name = "front", [string[]]$Arch = @(), [switch]$HostOnly, [switch]$NoGlobalGuard)
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
+
+# Serialize nvcc/ptxas builds across runners with Windows named kernel mutexes.
+# HostOnly uses cl only and takes no build guard.
+if (-not $HostOnly -and -not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
+    $guardArgs = @((Join-Path $root "scripts\gpu_guard.py"), "--kind", "nvcc", "--workspace", $root, "--",
+        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "-Name", $Name)
+    if ($Arch -and $Arch.Count) { $guardArgs += @("-Arch", ($Arch -join ",")) }
+    & python @guardArgs
+    exit $LASTEXITCODE
+}
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUDE) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

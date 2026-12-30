@@ -1,13 +1,16 @@
 """Tests what the front end knows about types: python cxx/test_meta.py [--cpu | --gpu]
 Every file in tests/meta, and Microsoft's own <type_traits> on thousands of questions whose answers come from cl.
 Files named x_* must be rejected with a message."""
-import re, subprocess, sys, time
+import contextlib, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from test import msvc_env
 
 HERE = Path(__file__).resolve().parent
-OUT = HERE.parent / "build" / "cxx"
+ROOT = HERE.parent
+OUT = ROOT / "build" / "cxx"
+sys.path.insert(0, str(ROOT / "scripts"))
+import gpu_guard
 
 
 def traits():
@@ -37,12 +40,16 @@ def run(exe, f):
 
 
 def main():
+    no_global = "--no-global-guard" in sys.argv
     files = sorted((HERE / "tests" / "meta").glob("*.cpp")) + traits(); bad = 0
     for gpu in ([False] if "--cpu" in sys.argv else [True] if "--gpu" in sys.argv else [False, True]):
-        exe = HERE.parent / "build" / ("front.exe" if gpu else "front.cpu.exe")
-        with ThreadPoolExecutor(2 if gpu else 5) as pool:
-            for f, (ok, text) in zip(files, pool.map(lambda f: run(exe, f), files)):
-                bad += not ok; print("GPU" if gpu else "CPU", "ok  " if ok else "FAIL", f.name, "|", text)
+        exe = ROOT / "build" / ("front.exe" if gpu else "front.cpu.exe")
+        guard = (gpu_guard.acquire("gpu", workspace=ROOT, no_global_guard=no_global, label="cxx/test_meta.py")
+                 if gpu else contextlib.nullcontext())
+        with guard:
+            with ThreadPoolExecutor(2 if gpu else 5) as pool:
+                for f, (ok, text) in zip(files, pool.map(lambda f: run(exe, f), files)):
+                    bad += not ok; print("GPU" if gpu else "CPU", "ok  " if ok else "FAIL", f.name, "|", text)
     print("all passed" if not bad else f"{bad} failed"); return bad != 0
 
 
