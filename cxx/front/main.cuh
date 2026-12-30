@@ -237,7 +237,7 @@ struct Front {
             j.dry = false; m.each(n, j); set(C_ENT, e0 + a); set(C_TPAR, j.t0 + b); set(C_PAR, j.p0 + c); if (!ok("this declaration is not supported")) return false;
             m.each((u32)todo.size(), [=] HDL (u32 i) { ro[r[i].body] = 0; });
             std::vector<Ent> e = m.read(h.ent + e0, a); std::vector<Range> next;
-            for (u32 i = 0; i < a; i++) if (e[i].kind == E_NS && e[i].body) next.push_back({ e[i].body, { e[i].sub, -1, (e[i].flags & F_ANON) ? e[i].ns : (i32)(e0 + i), e[i].flags & F_EXTC, 0, -1 } });
+            for (u32 i = 0; i < a; i++) if (e[i].kind == E_NS && e[i].body) next.push_back({ e[i].body, { e[i].sub, -1, (e[i].flags & F_ANON) && !e[i].name ? e[i].ns : (i32)(e0 + i), e[i].flags & (F_EXTC | F_ANON), 0, -1 } });
             todo.swap(next);
         }
         // Lambdas stand inside functions, which were skipped above.

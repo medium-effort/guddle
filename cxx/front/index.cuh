@@ -167,7 +167,7 @@ struct Index : Core {
         if (isp(p, '{')) { f.body = p; p = tk(p).match + 1; } else if (isp(p, ';')) p++; else fail(p);
         ent(f, w); return p;
     }
-    NI u32 klass(u32 p, Ent c, Where& w, bool& defined) { // p at class, struct or union
+    NI u32 klass(u32 p, Ent c, Where& w, bool& defined, u32 alias = 0) { // p at class, struct or union
         const u32 key = p; defined = false; c.kind = E_CLASS; c.type = key; if (isk(p, h_union)) c.flags |= F_UNION;
         if (tk(key).adj & 2) c.flags |= F_ALIGNED; if (tk(key).align > c.align) c.align = tk(key).align; if (tk(key).attr) c.bits = tk(key).attr;
         p++;
@@ -175,14 +175,25 @@ struct Index : Core {
             if (tk(p).adj & 2) c.flags |= F_ALIGNED; if (tk(p).align > c.align) c.align = tk(p).align; if (tk(p).attr) c.bits = tk(p).attr;
             if (!c.win) c.win = p; p = tk(p + 1).match + 1;
         }
-        if (isp(p, '{')) { c.name = 0; c.h = mix(0xA0A0, p); if (tk(p).attr) c.bits = tk(p).attr; if (tk(p).align > c.align) c.align = tk(p).align; }
+        if (isp(p, '{')) { c.name = alias; c.h = mix(0xA0A0, p); if (tk(p).attr) c.bits = tk(p).attr; if (tk(p).align > c.align) c.align = tk(p).align; }
         else {
-            while (isid(p) && isp(p + 1, COLONS)) p += 2; // A::B: a nested class defined outside
+            u32 owner = 0;
+            while (isid(p) && isp(p + 1, COLONS)) {
+                const u64 sc = owner ? en((i32)owner).sub : w.scope;
+                i32 f = -1; for (i32 i = find(sc, tk(p).h); i >= 0; i = en(i).next) if (en(i).kind == E_CLASS) { f = i; break; }
+                if (f < 0) { owner = 0; while (isid(p) && isp(p + 1, COLONS)) p += 2; break; }
+                owner = (u32)f; p += 2;
+            }
             if (!isid(p)) return key;
             if (tk(p).adj & 2) c.flags |= F_ALIGNED; if (tk(p).align > c.align) c.align = tk(p).align; if (tk(p).attr) c.bits = tk(p).attr;
             c.name = p; c.h = tk(p).h; p++;
             if (isp(p, '<')) { const u32 a = angles(p); if (!a) return key; c.kind = E_SPEC; c.decl = p; p = a; }
             if (isk(p, h_final) && !isp(p + 1, ';')) { c.flags |= F_FINAL; p++; }
+            if (owner) {
+                w.scope = en((i32)owner).sub; w.parent = (i32)owner; i32 last = -1;
+                for (i32 ch = en((i32)owner).child; ch >= 0; ch = en(ch).sib) last = ch;
+                w.last = last;
+            }
         }
         if (!isp(p, '{') && !isp(p, ':') && !isp(p, ';')) {
             if (c.name) { // an elaborated type specifier is an implicit forward declaration of its tag
@@ -200,14 +211,14 @@ struct Index : Core {
         for (p++; p < end && !bad;) p = item(p, in);
         return end + 1;
     }
-    NI u32 enumeration(u32 p, Ent e, Where& w, bool& defined) {
+    NI u32 enumeration(u32 p, Ent e, Where& w, bool& defined, u32 alias = 0) {
         const u32 key = p; e.kind = E_ENUM; e.type = key; defined = false; p++;
         if (isk(p, h_class) || isk(p, h_struct)) { e.flags |= F_SCOPED; p++; }
-        if (isid(p)) { e.name = p; e.h = tk(p).h; p++; } else e.h = 0;
+        if (isid(p)) { e.name = p; e.h = tk(p).h; p++; } else { e.name = alias; e.h = 0; }
         if (isp(p, ':')) { e.init = p + 1; while (!isp(p, '{') && !isp(p, ';')) p++; }
         if (!isp(p, '{') && !(isp(p, ';') && e.init)) return key;
         defined = true; if (isp(p, ';')) { ent(e, w); return p; }
-        if (!e.name) e.h = mix(0xA0A0, p);
+        if (!e.h) e.h = mix(0xA0A0, p);
         e.body = p; e.sub = mix(0xE101, p); const u32 end = tk(p).match, id = ent(e, w);
         u32 base = 0, delta = 0;
         for (p++; p < end;) {
@@ -288,8 +299,13 @@ struct Index : Core {
         e.type = p; bool defined = false;
         if (tk(e.type).align > e.align) e.align = tk(e.type).align;
         u32 q = p; while (isk(q, h_const) || isk(q, h_volatile)) q++;
-        if (isk(q, h_class) || isk(q, h_struct) || isk(q, h_union)) { Ent c = e; if (td) c.flags &= ~F_ALIAS; const u32 r = klass(q, c, w, defined); if (defined) p = r; }
-        else if (isk(q, h_enum)) { const u32 r = enumeration(q, e, w, defined); if (defined) p = r; }
+        u32 tag_alias = 0;
+        if (td) {
+            u32 b = q; while (b < (u32)D->ntok && !isp(b, '{') && !isp(b, ';')) { const u32 a = isp(b, '<') ? angles(b) : 0; b = a ? a : b + 1; }
+            if (isp(b, '{')) { const u32 after = tk(b).match + 1; if (isid(after)) tag_alias = after; }
+        }
+        if (isk(q, h_class) || isk(q, h_struct) || isk(q, h_union)) { Ent c = e; if (td) c.flags &= ~F_ALIAS; const u32 r = klass(q, c, w, defined, tag_alias); if (defined) p = r; }
+        else if (isk(q, h_enum)) { const u32 r = enumeration(q, e, w, defined, tag_alias); if (defined) p = r; }
         if (defined) {
             if (isp(p, ';')) {
                 if (w.parent >= 0 && isp(q + 1, '{') && !isk(q, h_enum)) { Ent a = e; a.kind = E_VAR; a.flags |= F_ANON; a.h = mix(0xA1A1, q); a.decl = p; ent(a, w); } // anonymous union

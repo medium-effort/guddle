@@ -800,10 +800,10 @@ inline __device__ __noinline__ uint32_t resolve_expr_type_id(
                         if (dsh->deferred_arr) {
                             uint32_t didx = (uint32_t)env.syms[sid].val;
                             const DeferredFuncDecl& df = dsh->deferred_arr[didx];
-                            FuncParamRec local_fp[24];
+                            FuncParamRec local_fp[64];
                             DeclScratchHdr fdsh{};
                             fdsh.pbuf         = dsh->pbuf ? dsh->pbuf : local_fp;
-                            fdsh.param_cap    = dsh->pbuf ? dsh->param_cap : 24u;
+                            fdsh.param_cap    = dsh->pbuf ? dsh->param_cap : 64u;
                             fdsh.param_sp     = dsh->pbuf ? dsh->param_sp : 0u;
                             fdsh.fbuf         = dsh->fbuf;
                             fdsh.field_cap    = dsh->field_cap;
@@ -8600,12 +8600,12 @@ inline __device__ __noinline__ void run_deferred_func_decl_slow(
     FuncJob* my_jobs,
     DeferredFuncDecl* all_deferred = nullptr)
 {
-    FuncParamRec local_p[24];
+    FuncParamRec local_p[64];
     DeclScratchHdr dsh{};
     dsh.field_sp     = 0;
     dsh.param_sp     = 0;
     dsh.pbuf         = local_p;
-    dsh.param_cap    = 24u;
+    dsh.param_cap    = 64u;
     dsh.deferred_arr = all_deferred;
     dsh.is_hdr_only  = 1u;
     TokCursor cur{&ts, df.start_pos, df.end_pos, &dsh};

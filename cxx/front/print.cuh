@@ -258,16 +258,16 @@ struct Print : Sema {
     HD bool is_main(const Inst& I) const { return I.args < SPECIAL && !(I.ent & EMIT) && en(I.ent).h == h_main && en(I.ent).scope == GLOBAL; }
     HD bool lib_mode() const { return find(GLOBAL, h_main) < 0; }
     HD bool internal_scope(const Ent& x) const {
+        if (x.flags & F_ANON) return true;
         for (i32 ns = x.ns; ns >= 0; ns = en(ns).ns) if (en(ns).flags & F_ANON) return true;
-        for (i32 p = x.parent; p >= 0; p = en(p).parent) for (i32 ns = en(p).ns; ns >= 0; ns = en(ns).ns) if (en(ns).flags & F_ANON) return true;
+        for (i32 p = x.parent; p >= 0; p = en(p).parent) { if (en(p).flags & F_ANON) return true; for (i32 ns = en(p).ns; ns >= 0; ns = en(ns).ns) if (en(ns).flags & F_ANON) return true; }
         return false;
     }
     HD bool weak_def(const Inst& I) const {
         if (I.args >= SPECIAL) return false;
         const Ent& x = en(I.ent & ~(i32)(EMIT | RESULT | PICK));
         if (x.flags & (F_INLINE | F_CONSTEXPR | F_TEMPLATE)) return true;
-        const bool member = I.cls != 0 || x.parent >= 0;
-        if (member && x.kind == E_FUNC && x.body) return true;
+        if (x.parent >= 0 && x.kind == E_FUNC) return true;
         if (I.cls) { const Type& ct = ty(I.cls); if (ct.list || (ct.own && ty(nocv(ct.own)).list)) return true; }
         return I.args != 0;
     }
@@ -276,7 +276,7 @@ struct Print : Sema {
         const Ent& x = en(I.ent & ~(i32)(EMIT | RESULT | PICK));
         if (x.kind != E_FUNC || helper(I) || internal_scope(x)) return false;
         if ((x.flags & F_TEMPLATE) && !I.args) return false;
-        const bool member = I.cls != 0 || x.parent >= 0;
+        const bool member = x.parent >= 0;
         if (!member && (x.flags & F_STATIC)) return false;
         if (!m_ok_symbol(x, I.cls, I.args, I.ret, I.sig, 0)) return false;
         return true;
@@ -285,7 +285,7 @@ struct Print : Sema {
         if (!lib_mode() || I.args >= SPECIAL || I.args || !((u32)I.ent & (u32)EMIT) || I.params == 2) return false;
         const Ent& x = en(I.ent & ~(i32)(EMIT | RESULT | PICK));
         if (x.kind != E_VAR || internal_scope(x) || (x.flags & F_TEMPLATE)) return false;
-        const bool member = I.cls != 0 || x.parent >= 0;
+        const bool member = x.parent >= 0;
         if (!member && (x.flags & F_STATIC)) return false;
         if (!m_ok_symbol(x, I.cls, I.args, 0, 0, I.sig)) return false;
         return true;
