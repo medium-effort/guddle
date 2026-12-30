@@ -104,7 +104,7 @@ $units = @(
     @{ name = "host_coff"; ext = ".cpp"; flags = @("-O2") },
     @{ name = "host_link"; ext = ".cpp"; flags = @("-O2") },
     @{ name = "host_server"; ext = ".cpp"; flags = @("-O2") },
-    @{ name = "host_info"; ext = ".cpp"; flags = @("-O2") }
+    @{ name = "host_info"; ext = ".cpp"; flags = @("-O2", "-DGPU2EXE_BUILT_FOR=$($Arch -join '/')") }
 )
 
 # Any header change rebuilds every unit.

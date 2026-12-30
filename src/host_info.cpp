@@ -111,20 +111,19 @@ void print_processor() {
                           ", " + gigabytes(m.ullTotalPhys) + " memory");
 }
 
-// The generations of cards this program was built for, such as sm_75, sm_86.
-std::string built_for() {
-    std::string r;
-#ifdef __CUDA_ARCH_LIST__
-    for (int a : {__CUDA_ARCH_LIST__}) r += (r.empty() ? "" : ", ") + ("sm_" + std::to_string(a / 10));
+// The generations of cards this program was built for, such as sm_75/sm_86. The build script sets it, because CUDA's own
+// __CUDA_ARCH_LIST__ leaves out sm_120 when that is made from the general code for sm_86.
+#ifndef GPU2EXE_BUILT_FOR
+#define GPU2EXE_BUILT_FOR unknown cards
 #endif
-    return r.empty() ? "unknown" : r;
-}
+#define TEXT_OF(x) #x
+#define VALUE_OF(x) TEXT_OF(x)
 
 } // namespace
 
 int print(const char* version) {
     line("gpu2exe", std::string(version) + ", built with CUDA " + dotted(CUDART_VERSION / 1000, CUDART_VERSION % 1000 / 10) +
-                        " for " + built_for());
+                        " for " VALUE_OF(GPU2EXE_BUILT_FOR));
     print_cards();
     print_driver();
     print_visual_studio();
