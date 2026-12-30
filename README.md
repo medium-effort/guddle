@@ -104,8 +104,7 @@ See [benchmark details](docs/benchmarks.md) for the workloads, timing ranges and
 ### Known limits
 
 - C99, C11 and common GNU extensions only.
-- The optimizer always runs and is much simpler than that of `cl /O2`. Options such as `-O0` and `-O2` change nothing,
-  and `noinline` is ignored.
+- The optimizer always runs and is much simpler than that of `cl /O2`. Options such as `-O0` and `-O2` change nothing.
 - It does not reject all invalid C. Test your code with another compiler too.
 - Not supported: SSE/AVX intrinsics, computed `goto`, 128-bit division, weak symbols, `u""` and `U""`
   strings, importing variables with `__declspec(dllimport)`, `#pragma comment(lib, ...)`.

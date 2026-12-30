@@ -79,7 +79,7 @@ __global__ void k_find_small(const FuncJob* __restrict__ jobs, const TuEnv* __re
         if (lane == 0u) found[j] = Candidate{0u, 0u, 0u};
         if ((fj.func_flags & 512u) || fj.error_code != 0 || n < HEAD + TAIL + 1u || n > limit.leaf + HEAD + TAIL) continue;
         const TuEnv& env = envs[fj.tu_id];
-        if (fj.sym_id >= env.num_syms || (env.syms[fj.sym_id].is_weak & 1u) || env.syms[fj.sym_id].is_alias) continue;
+        if (fj.sym_id >= env.num_syms || (env.syms[fj.sym_id].is_weak & (1u | 4u)) || env.syms[fj.sym_id].is_alias) continue;
         const IrOp* ops = ir + fm.ir_off;
         if (ops[0].op != IR_PUSH || ops[0].r1 != RBP || ops[1].op != IR_MOV_RR64 || ops[1].r1 != RBP || ops[1].r2 != RSP ||
             ops[2].op != IR_PROLOGUE_SUB_RSP || ops[2].imm > MAX_FRAME || ops[n - 2u].op != IR_LEAVE || ops[n - 1u].op != IR_RET) continue;

@@ -560,7 +560,7 @@ static inline void emit_data_section_body(
             const SymRec& s = ti.syms[sid];
             std::string nm = sym_name_of(ti, h_src, sid);
             if (s.linkage == LINK_GLOBAL) {
-                out.append(s.is_weak ? "\t.weak " : "\t.globl ");
+                out.append((s.is_weak & 1u) ? "\t.weak " : "\t.globl ");
                 out.append(nm); out.push_back('\n');
             }
             out.append("\t.type ", 7); out.append(nm); out.append(", @object\n", 10);
@@ -713,7 +713,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
         out.append("\t.p2align 4\n");
         std::string fnm = sym_name_of(ti, h_src, fj.sym_id);
         if (fs.linkage == LINK_GLOBAL) {
-            out.append(fs.is_weak ? "\t.weak " : "\t.globl ");
+            out.append((fs.is_weak & 1u) ? "\t.weak " : "\t.globl ");
             out.append(fnm); out.push_back('\n');
         }
         out.append("\t.type "); out.append(fnm); out.append(", @function\n");
@@ -732,7 +732,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
         std::string nm = sym_name_of(ti, h_src, i);
         std::string tgt = str_from_off(s.alias_off, s.alias_len);
         if (s.linkage == LINK_GLOBAL) {
-            out.append(s.is_weak ? "\t.weak " : "\t.globl ");
+            out.append((s.is_weak & 1u) ? "\t.weak " : "\t.globl ");
             out.append(nm); out.push_back('\n');
         }
         out.append("\t.set "); out.append(nm); out.append(", "); out.append(tgt); out.push_back('\n');

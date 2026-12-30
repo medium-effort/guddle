@@ -23,7 +23,7 @@ compiling, removes unneeded work, makes calls shorter and turns dense `switch` s
 
 **Recent optimizer changes**
 
-- Small functions are placed directly where they are called.
+- Small functions are placed directly where they are called, except when they are marked `noinline`.
 - Registers are given to variables for the part of a function where they are used, not for all of it, and there are more
   registers to give.
 - Rotations, addresses and multiplications by constants take fewer instructions.
@@ -40,7 +40,6 @@ Help with any of these is very welcome. See [CONTRIBUTING.md](../CONTRIBUTING.md
 1. **Faster programs.** `cl /O2` still makes clearly faster ones. Not done yet:
    - moving work out of loops, and reusing values that were already calculated
    - dividing by a constant without a division
-   - respecting `noinline`, which is ignored now: results stay correct, but the function can be copied to its callers
    - using the processor's vector instructions
 2. **Errors for more invalid C**, such as `p->(x)`, which is accepted now.
 3. **Less time around the GPU.** For SQLite, the GPU works for about 0.29 s of the 0.82 s. The rest is starting CUDA, reading

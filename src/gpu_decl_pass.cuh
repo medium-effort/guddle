@@ -203,9 +203,10 @@ enum SpecFlags : uint16_t {
     SF_SEG_GS   = 1 << 10,
     SF_SEG_FS   = 1 << 11,
     SF_EXPORT   = 1 << 12, // __declspec(dllexport)
+    SF_NOINLINE = 1 << 13,
 };
 __device__ __forceinline__ uint8_t weak_export_bits(uint32_t flags) {
-    return (uint8_t)(((flags & SF_WEAK) ? 1u : 0u) | ((flags & SF_EXPORT) ? 2u : 0u));
+    return (uint8_t)(((flags & SF_WEAK) ? 1u : 0u) | ((flags & SF_EXPORT) ? 2u : 0u) | ((flags & SF_NOINLINE) ? 4u : 0u));
 }
 
 struct DeclAttrInfo {
@@ -353,6 +354,7 @@ __device__ inline void skip_gnu_attrs(
     static constexpr uint64_t H_WEAK         = decl_fnv1a_cstr("weak");
     static constexpr uint64_t H_PWEAK        = decl_fnv1a_cstr("__weak__");
     static constexpr uint64_t H_EXPORT = decl_fnv1a_cstr("dllexport");
+    static constexpr uint64_t H_NOINLINE = decl_fnv1a_cstr("noinline"), H_PNOINLINE = decl_fnv1a_cstr("__noinline__");
     static constexpr uint64_t H_SECTION      = decl_fnv1a_cstr("section");
     static constexpr uint64_t H_PSECTION     = decl_fnv1a_cstr("__section__");
     static constexpr uint64_t H_ALIAS        = decl_fnv1a_cstr("alias");
@@ -383,8 +385,10 @@ __device__ inline void skip_gnu_attrs(
                             flags |= SF_USED;
                         } else if (h == H_WEAK || h == H_PWEAK) {
                             flags |= SF_WEAK;
-                        } else if (h == decl_fnv1a_cstr("dllexport")) {
+                        } else if (h == H_EXPORT) {
                             flags |= SF_EXPORT;
+                        } else if (h == H_NOINLINE || h == H_PNOINLINE) {
+                            flags |= SF_NOINLINE;
                         } else if ((h == H_SECTION || h == H_PSECTION) && attr &&
                                    i + 2 < cur.pos && cur.ts->d_kind[i+1] == TK_LPAREN && cur.ts->d_kind[i+2] == TK_STR) {
                             if (i + 3 < cur.pos && cur.ts->d_kind[i+3] == TK_STR && env.synth_names) {
@@ -7543,6 +7547,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
     static constexpr uint64_t H_WEAK     = decl_fnv1a_cstr("weak");
     static constexpr uint64_t H_PWEAK    = decl_fnv1a_cstr("__weak__");
     static constexpr uint64_t H_EXPORT = decl_fnv1a_cstr("dllexport");
+    static constexpr uint64_t H_NOINLINE = decl_fnv1a_cstr("noinline"), H_PNOINLINE = decl_fnv1a_cstr("__noinline__");
     static constexpr uint64_t H_ALIAS    = decl_fnv1a_cstr("alias");
     static constexpr uint64_t H_PALIAS   = decl_fnv1a_cstr("__alias__");
     static constexpr uint64_t H_MODE     = decl_fnv1a_cstr("mode");
@@ -7911,6 +7916,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
     static constexpr uint64_t H_WEAK     = decl_fnv1a_cstr("weak");
     static constexpr uint64_t H_PWEAK    = decl_fnv1a_cstr("__weak__");
     static constexpr uint64_t H_EXPORT = decl_fnv1a_cstr("dllexport");
+    static constexpr uint64_t H_NOINLINE = decl_fnv1a_cstr("noinline"), H_PNOINLINE = decl_fnv1a_cstr("__noinline__");
     static constexpr uint64_t H_SECTION  = decl_fnv1a_cstr("section");
     static constexpr uint64_t H_PSECTION = decl_fnv1a_cstr("__section__");
     static constexpr uint64_t H_ALIAS    = decl_fnv1a_cstr("alias");
@@ -8396,6 +8402,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
                 if (__ballot_sync(0xFFFFFFFFu, ah == H_WEAK || ah == H_PWEAK) != 0u)
                     qflags |= SF_WEAK;
                 if (__ballot_sync(0xFFFFFFFFu, ah == H_EXPORT) != 0u) qflags |= SF_EXPORT;
+                if (__ballot_sync(0xFFFFFFFFu, ah == H_NOINLINE || ah == H_PNOINLINE) != 0u) qflags |= SF_NOINLINE;
             }
 
             if (end_mask != 0u) {
@@ -8992,6 +8999,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
     static constexpr uint64_t H_WEAK     = decl_fnv1a_cstr("weak");
     static constexpr uint64_t H_PWEAK    = decl_fnv1a_cstr("__weak__");
     static constexpr uint64_t H_EXPORT = decl_fnv1a_cstr("dllexport");
+    static constexpr uint64_t H_NOINLINE = decl_fnv1a_cstr("noinline"), H_PNOINLINE = decl_fnv1a_cstr("__noinline__");
     static constexpr uint64_t H_SECTION  = decl_fnv1a_cstr("section");
     static constexpr uint64_t H_PSECTION = decl_fnv1a_cstr("__section__");
     static constexpr uint64_t H_ALIAS    = decl_fnv1a_cstr("alias");
@@ -9478,6 +9486,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                     if (__ballot_sync(0xFFFFFFFFu, ah == H_WEAK || ah == H_PWEAK) != 0u)
                         qflags |= SF_WEAK;
                     if (__ballot_sync(0xFFFFFFFFu, ah == H_EXPORT) != 0u) qflags |= SF_EXPORT;
+                    if (__ballot_sync(0xFFFFFFFFu, ah == H_NOINLINE || ah == H_PNOINLINE) != 0u) qflags |= SF_NOINLINE;
                 }
 
                 if (end_mask != 0u) {
