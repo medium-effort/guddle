@@ -406,6 +406,7 @@ private:
         case X_BASE: return "X_BASE"; case X_DEREF: return "X_DEREF"; case X_ADDR: return "X_ADDR"; case X_CAST: return "X_CAST";
         case X_ZERO: return "X_ZERO"; case X_TYPEID: return "X_TYPEID"; case X_UUIDOF: return "X_UUIDOF"; case X_ICE: return "X_ICE"; case X_HOLE: return "X_HOLE";
         case X_INIT: return "X_INIT"; case X_VPTR: return "X_VPTR"; case X_SLOT: return "X_SLOT"; case X_VTABLE: return "X_VTABLE";
+        case X_VBASE: return "X_VBASE"; case X_VBGLOBAL: return "X_VBGLOBAL"; case X_VBSET: return "X_VBSET";
         case X_COPYSTR: return "X_COPYSTR";
         case S_EXPR: return "S_EXPR"; case S_IF: return "S_IF"; case S_WHILE: return "S_WHILE"; case S_DO: return "S_DO";
         case S_FOR: return "S_FOR"; case S_RET: return "S_RET"; case S_BREAK: return "S_BREAK"; case S_CONT: return "S_CONT";

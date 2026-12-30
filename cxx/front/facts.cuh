@@ -3,37 +3,12 @@
     NI u32 decay(u32 t) { const Type x = ty(t); if (x.k == K_ARR || x.k == K_UARR) return mk(K_PTR, x.a); if (x.k == K_FUNC) return mk(K_PTR, t); return nocv(t); }
 
     NI u32 bit_width(i32 m, u32 cls) { const Scope sc{ -1, 0, cls, en(m).ns }; u32 q = en(m).bits; const Keep k = outside(true); const Val v = constant(q, sc, 2); back(k); if (!bad && !v.known) err(en(m).name, "the width of this bit-field is not a constant"); return bad ? 0 : (u32)v.v; }
-    NI u32 sizeof_type(u32 t, u32 at, u32& align) {
+    NI u32 sizeof_type(u32 t, u32 at, u32& align, bool complete = true) {
         t = nocv(t); const Type x = ty(t); align = 1;
-        if (x.k == K_LREF || x.k == K_RREF) return sizeof_type(x.a, at, align); if (x.k == K_ARR) return x.n * sizeof_type(x.a, at, align);
+        if (x.k == K_LREF || x.k == K_RREF) return sizeof_type(x.a, at, align, complete); if (x.k == K_ARR) return x.n * sizeof_type(x.a, at, align, complete);
         if (x.k == K_ENUM) return align = bits_of(ty(underlying(t)).k); if (x.k == K_MEMPTR) { if (several(x.own)) return err(at, "size of a pointer to a member of such a class: not supported yet"); if (ty(x.a).k == K_FUNC) return align = 8; return align = 4; }
         if (is_scalar(t)) return align = bits_of(x.k); if (x.k != K_CLASS || !define(t)) return err(at, "size of an incomplete type");
-        // Microsoft's layout with #pragma pack and explicit alignas / __declspec(align)
-        const i32 d = (i32)D->sel[t] - 1; if (low()) { return err(at, "nested too deeply"); }
-        const u32 pk = win_pack_of(d); const u32 req = win_req_align((u32)d, t, at);
-        if (bad) return 0;
-        u32 off = 0, al = 1; const bool un = en(d).flags & F_UNION; u32 b[8]; const u32 nb = bases(t, b); bool any = false, pb = false; for (u32 i = 0; i < nb; i++) pb |= poly(b[i]); if (poly(t) && !pb) { off = al = 8; any = true; }
-        u32 o[8]; layout(b, nb, o); for (u32 j = 0; j < nb && !bad; j++) {
-            const u32 i = o[j]; u32 a = 1; const u32 z = sizeof_type(b[i], at, a);
-            u32 ea = a; if (pk) { const u32 c = a > pk ? pk : a; const u32 xa = win_xalign(b[i], at); ea = xa > c ? xa : c; }
-            if (t == w_cls && w_mem == -2 - (i32)i) w_off = is_empty(b[i]) ? 0 : (off + ea - 1) / ea * ea;
-            if (is_empty(b[i])) { if (j) err(at, "size of a class with several empty bases"); continue; }
-            if (ea > al) al = ea; off = (off + ea - 1) / ea * ea + z; any = true;
-        }
-        u32 unit = 0, filled = 0; for (i32 m = en(d).child; m >= 0 && !bad; m = en(m).sib) {
-            const Ent& e = en(m); if (e.kind != E_VAR || (e.flags & F_STATIC)) continue;
-            const u32 ft = var_type({ N_ENT, 0, m, t, 0 }); if (!ft) break; u32 a = 1; const u32 z = ty(ft).k == K_LREF || ty(ft).k == K_RREF ? (a = 8) : sizeof_type(ft, at, a);
-            const u32 reqm = win_req_align((u32)m, t, at); if (bad) break;
-            u32 ea = a;
-            if (reqm) { if (reqm > ea) ea = reqm; }
-            else if (pk) { const u32 c = a > pk ? pk : a; const u32 xa = win_xalign(ft, at); ea = xa > c ? xa : c; }
-            if (e.bits) { // bit-fields of types of the same size share a unit
-                const u32 w = bit_width(m, t); if (bad) break; if (!w) { unit = 0; continue; } any = true; if (ea > al) al = ea; if (un) { if (z > off) off = z; continue; } if (unit == z && filled + w <= 8 * z) { filled += w; continue; } unit = z; filled = w; off = (off + ea - 1) / ea * ea + z; continue; }
-            unit = 0; if (ea > al) al = ea; if (t == w_cls && w_mem == m) w_off = un ? 0 : (off + ea - 1) / ea * ea;
-            if (un) { if (z > off) off = z; } else off = (off + ea - 1) / ea * ea + z; any = true;
-        }
-        if (req > al) al = req;
-        align = al; return any ? (off + al - 1) / al * al : al;
+        return vb_layout_class(t, at, complete, align, nullptr, nullptr, nullptr);
     }
     // ------------------------------------------------------------ pointers to members. To data: its offset + 1, so that 0 is null; to a function: its address
     NI bool several(u32 c) { if (def_of(c) < 0) return true; u32 b[8]; const u32 n = bases(nocv(c), b); return n > 1 || (n && several(b[0])); }
@@ -42,13 +17,13 @@
     // ------------------------------------------------------------ facts about classes
     HD i32 def_of(u32 t) { t = nocv(t); return ty(t).k == K_CLASS && define(t) ? (i32)D->sel[t] - 1 : -1; }
     NI bool poly(u32 t) { const i32 d = def_of(t); if (d < 0) return false; for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_FUNC && (en(m).flags & F_VIRTUAL)) return true; u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (poly(b[i])) return true; return false; }
-    NI bool is_empty(u32 t) { const i32 d = def_of(t); if (d < 0 || (en(d).flags & F_UNION) || poly(t)) return false; for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) { if ((en(m).flags & F_LAMBDA) && is_empty((u32)la(nocv(t), LA_CAPS))) continue; return false; } u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (!is_empty(b[i])) return false; return true; }
+    NI bool is_empty(u32 t) { const i32 d = def_of(t); if (d < 0 || (en(d).flags & F_UNION) || poly(t) || has_vbases(t)) return false; for (i32 m = en(d).child; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) { if ((en(m).flags & F_LAMBDA) && is_empty((u32)la(nocv(t), LA_CAPS))) continue; return false; } u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (!is_empty(b[i])) return false; return true; }
     NI bool derives(u32 d, u32 b) { d = nocv(d); b = nocv(b); if (ty(d).k != K_CLASS || ty(b).k != K_CLASS || !define(d)) return false; u32 x[8]; const u32 n = bases(d, x); for (u32 i = 0; i < n; i++) if (x[i] == b || derives(x[i], b)) return true; return false; }
     NI bool abstract(u32 t) { t = nocv(t); if (def_of(t) < 0 || !poly(t)) return false; Room<Subs, 1> l_(*this); Subs& l = l_[0]; l.n = 0; subs(t, Sub{ t, 0, {} }, l); for (u32 k = 0; k <= l.n && !bad; k++) if (pure(t, k)) return true; return false; }
     NI bool pure(u32 t, u32 sub) { Room<Slots, 1> s_(*this); Slots& s = s_[0]; Sub at; table(t, sub, s, at); for (int i = 0; i < s.n; i++) if (s.e[i] >= 0 && (en(s.e[i]).flags & F_PURE)) return true; return false; }
     // Only the compiler's own version of this member function, in the class and everything in it? which: F_DTOR, F_CTOR (default) or 0 (copying)
     NI bool trivial(u32 t, u32 which) {
-        while (ty(nocv(t)).k == K_ARR) t = ty(nocv(t)).a; if (isref(t)) return which != F_CTOR; if (is_scalar(t)) return true; const i32 d = def_of(t); if (d < 0 || (which != F_DTOR && poly(t))) return false;
+        while (ty(nocv(t)).k == K_ARR) t = ty(nocv(t)).a; if (isref(t)) return which != F_CTOR; if (is_scalar(t)) return true; const i32 d = def_of(t); if (d < 0 || ((which != F_DTOR || has_vbases(t)) && poly(t)) || has_vbases(t)) return false;
         for (i32 m = en(d).child; m >= 0; m = en(m).sib) {
             const Ent& e = en(m); if (e.kind == E_VAR && !(e.flags & F_STATIC)) { if (which == F_CTOR && e.init) return false; const u32 f = var_type({ N_ENT, 0, m, nocv(t), 0 }); if (!f || !trivial(f, which)) return false; continue; }
             if (which == F_DTOR && e.kind == E_FUNC && (e.flags & F_DTOR) && (e.flags & F_VIRTUAL)) return false;

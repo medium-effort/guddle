@@ -18,7 +18,7 @@ struct Sema : Index {
     const char* msg; int packi; bool waiting, full, two; // two: a name was both a type and something else
     u32 on; struct Seen { u32 p, end; Scope s; int packi; u32 type; Name n; } seen[16]; // on: the instance it waits for
     // While a function is written: emit: build its tree; cst: a constant is needed; throws_: 1 while noexcept(...) looks for calls that may throw, 2 if it found one
-    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[16], ntemp, self, nn, nend, swtype, stop, in_enum, selfn, w_cls; i32 w_mem; i64 w_off; bool keep_list; int branch; i32 using_active[8]; u32 using_n; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`
+    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[16], ntemp, self, nn, nend, swtype, stop, in_enum, selfn, w_cls, vb_skip_local; i32 w_mem; i64 w_off; bool keep_list; int branch; i32 using_active[8]; u32 using_n; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`
     struct Keep { u32 locals, self, stop, swtype; int packi, branch; bool emit, cst; u8 throws_; };
     NI Keep outside(bool c) { const Keep k{ locals, self, stop, swtype, packi, branch, emit, cst, throws_ }; locals = self = stop = 0; packi = -1; branch = 0; emit = false; cst = c; throws_ = 0; return k; } // goes on reading somewhere else, where the names of this function mean nothing
     NI void back(const Keep& k) { locals = k.locals; self = k.self; stop = k.stop; swtype = k.swtype; packi = k.packi; branch = k.branch; emit = k.emit; cst = k.cst; throws_ = k.throws_; }
@@ -32,7 +32,7 @@ struct Sema : Index {
         HD operator T*() const { return p; }
     };
     using List32 = Room<u32, MAXT>;
-    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = w_cls = 0; w_mem = -1; w_off = 0; keep_list = false; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; using_n = 0; for (Seen& c : seen) c.p = 0; }
+    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = w_cls = vb_skip_local = 0; w_mem = -1; w_off = 0; keep_list = false; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; using_n = 0; for (Seen& c : seen) c.p = 0; }
     // GPU threads have a small stack. A thread that has used half of it does not go deeper: it asks for the constant or
     // alias it needs, stops, and is run again after another thread has worked that out. See Front::asserts.
     NI u32 used() const { volatile char c = 0; const char* a = (const char*)this; const char* b = (const char*)&c; (void)c; return (u32)(a > b ? a - b : b - a); }
@@ -143,20 +143,8 @@ struct Sema : Index {
         return { N_NONE, 0, -1, 0, 0 };
     }
     u32 inbase = 0; // the class in a function whose base classes are read right now
-    NI u32 bases(u32 t, u32* b) {
-        const i32 d = (i32)D->sel[t] - 1; u32 p = en(d).init, n = 0; if (!p) return 0;
-        if (const Memo* m = recall(d | 0x10000000, t, 0)) { n = ln(m->t); for (u32 i = 0; i < n; i++) b[i] = li(m->t, i); return n; }
-        if (later(d, t, 0, en(d).name)) return 0; if (low()) { err(en(d).name, "nested too deeply"); return 0; } Scope s{ en(d).ntp ? d : -1, D->selargs[t], ty(t).own, en(d).ns }; // not inside the class itself
-        const u32 e = en(d).body, ib = inbase; if (is_local(t)) { s = { -1, 0, t, outer(t).ns }; inbase = t; } const Keep k = outside(true);
-        while (p < e && n < 8 && !bad) {
-            while (isk(p, h_public) || isk(p, h_private) || isk(p, h_protected) || isk(p, h_virtual)) { if (isk(p, h_virtual)) err(p, "virtual base classes are not supported yet"); p++; }
-            u32 q = p; for (; q < e && !isp(q, ',') && !isp(q, DOTS); q++) { const u32 a = isp(q, '<') ? angles(q) : 0; if (a) q = a - 1; }
-            if (isp(q, DOTS)) { const int c = pack_len(p, q, s); for (int i = 0; i < c && n < 8; i++) { packi = i; u32 r = p; b[n] = nocv(ptype(r, s)); if (b[n]) n++; } packi = -1; p = q + 1; }
-            else { b[n] = nocv(ptype(p, s)); if (b[n]) n++; }
-            if (isp(p, ',')) p++; else break;
-        }
-        back(k); inbase = ib; if (!bad && !stopped()) remember({ d | 0x10000000, t, 0, mklist(b, n), 0, 0, 0 }); return n;
-    }
+    // Virtual bases are parsed and cached by vbase.cuh (vb_bases_v) so that their flags are kept too.
+    NI u32 bases(u32 t, u32* b) { return vb_bases(t, b); }
     // ------------------------------------------------------------ template parameters and arguments
     HD const TPar& tp(i32 e, u32 i) const { return D->tpar[en(e).tp0 + i]; }
     // C++20 constrained template parameters (`template <Concept T>`) are recorded as value parameters whose
@@ -537,4 +525,5 @@ struct Sema : Index {
 #include "stmt.cuh"
 #include "lambda.cuh"
 #include "lists.cuh"
+#include "vbase.cuh"
 };

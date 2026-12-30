@@ -57,6 +57,7 @@
     NI int main_base(const u32* b, u32 n) { for (u32 i = 0; i < n; i++) if (poly(b[i])) return (int)i; return -1; }
     NI void layout(const u32* b, u32 n, u32* o) { u32 k = 0; for (int w = 1; w >= 0; w--) for (u32 i = 0; i < n; i++) if (poly(b[i]) == (w == 1)) o[k++] = i; } // like Microsoft: bases with virtual functions first
     NI bool base_first(u32 c, u32 i) { // is base i at the start of an object?
+        if (base_virt(c, i)) return false;
         u32 b[8], o[8]; const u32 n = bases(c, b); if (is_empty(b[i])) return true; if (poly(c) && main_base(b, n) < 0) return false; layout(b, n, o); for (u32 j = 0; j < n; j++) { if (o[j] == i) return true; if (!is_empty(b[o[j]])) return false; } return false;
     }
     NI void subs(u32 c, Sub at, Subs& l) {
@@ -268,23 +269,63 @@
         u32 a = I.args; const Ent& x0 = en(I.ent); I.sig = sig(I.ent, I.cls, a); if (bad) return; const i32 e = definition(I.ent, I.cls, a); const Ent& x = en(e); u32 r = result(I.ent, I.cls, I.args, false); if (bad) return; I.ret = r;
         if (!x.body || ((x0.flags & F_EXTC) && (x0.flags & F_ELLIPSIS))) { I.params = 0; if (has_auto(r)) err(x.name, "this function has no body"); return; }
         begin(I, x0.flags & (F_STATIC | F_FRIEND) ? 0 : I.cls, x0.flags & F_CONST); const Scope s = scope_of(e, I.cls, a); rtype = r; if (!has_auto(r) && !isref(r) && by_ptr(r)) { retv = hidden(mkref(nocv(r), false, 1), LF_PARAM); nd(retv).c |= LF_BYPTR; }
-        Chain c{ 0, 0 }; if (x0.flags & F_LAMBDA) open_captures(I.cls, c); const u32 mark = locals; push_params(e, I.sig); I.params = param_nodes(mark); if (x0.flags & F_CTOR) ctor_start(c, x.init, x.body, I.cls, s, x.name); if (bad) return;
+        Chain c{ 0, 0 }; vb_skip_local = 0; if (x0.flags & F_LAMBDA) open_captures(I.cls, c); const u32 mark = locals; push_params(e, I.sig); I.params = param_nodes(mark);
+        if (x0.flags & F_CTOR) ctor_start(c, x.init, x.body, I.cls, s, x.name); if (bad) return;
+        if ((x0.flags & F_DTOR) && has_vbases(I.cls)) vb_skip_local = vb_begin_skip(c, 1);
         const u32 body = block(x.body, s); if (bad) return; add(c, body); if (x0.flags & F_DTOR) dtor_end(c, I.cls); leave(c, 0); if (bad) return; if (has_auto(rtype)) rtype = K_VOID; I.ret = rtype;
         if (retv) { const u32 u = lnode(X_LOCAL, nd(retv).t, retv); nd(u).next = I.params; I.params = u; } I.root = node(S_BLOCK, 0, c.first); I.vars = vars;
     }
     HD Val self_part(u32 cat) { Val v = made(self, (u8)cat, node(X_DEREF, self, self_ptr())); return v; }
     HD u32 me() { return node(X_DEREF, self, self_ptr()); }
     NI void set_vptr(Chain& c, u32 cls) {
-        if (!poly(cls)) return; Room<Subs, 1> l_(*this); Subs& l = l_[0]; l.n = 0; subs(nocv(cls), Sub{ nocv(cls), 0, {} }, l);
+        if (!poly(cls)) return;
+        if (!vb_has_nv_vfptr(cls)) {
+            const u32 own = vb_vfptr_owner(cls); if (!own) return;
+            const u32 o = to_base(me(), cls, own);
+            add(c, node(S_EXPR, 0, node(X_ASSIGN, 0, node(X_VPTR, 0, o), node(X_VTABLE, 0, mkinst(def_of(cls), nocv(cls), SPECIAL + SP_VTABLE)), '=')));
+            return;
+        }
+        Room<Subs, 1> l_(*this); Subs& l = l_[0]; l.n = 0; subs(nocv(cls), Sub{ nocv(cls), 0, {} }, l);
         for (u32 k = 0; k <= l.n && !bad; k++) { u32 o = me(); if (k) o = part_of(o, nocv(cls), l.s[k - 1], 0); add(c, node(S_EXPR, 0, node(X_ASSIGN, 0, node(X_VPTR, 0, o), node(X_VTABLE, 0, mkinst(def_of(cls), nocv(cls), SPECIAL + SP_VTABLE + 16 * k)), '='))); }
     }
     NI u32 find_init(u32 p, u32 body, u64 h) const { while (p && p < body) { u32 q = p; while (!isp(q, '(') && !isp(q, '{')) { const u32 a = isp(q, '<') ? angles(q) : 0; q = a ? a : q + 1; } if (q == p + 1 && tk(p).h == h) return q; p = tk(q).match + 1; if (isp(p, DOTS)) p++; if (isp(p, ',')) p++; else break; } return 0; }
     NI u32 find_base_init(u32 p, u32 body, u32 b, const Scope& s) { while (p && p < body && !bad) { u32 q = p; while (!isp(q, '(') && !isp(q, '{')) { const u32 a = isp(q, '<') ? angles(q) : 0; q = a ? a : q + 1; } const bool pk = isp(tk(q).match + 1, DOTS); if (pk) { err(p, "initializing a pack of bases is not supported yet"); return 0; } u32 z = p; if (q > p + 1 || !is_field(p)) { const Name n = name(z, s, true); if (!bad && n.kind == N_TYPE && z == q && nocv(n.t) == b) return q; if (bad) { if (stopped()) return 0; bad = 0; } } p = tk(q).match + 1; if (isp(p, ',')) p++; else break; } return 0; }
     NI bool is_field(u32 p) { const i32 d = def_of(self); for (i32 i = find(en(d).sub, tk(p).h); i >= 0; i = en(i).next) if (en(i).kind == E_VAR) return true; return false; }
     NI void init_part(Chain& c, u32 to, u32 t, u32 q, const Scope& s) { Args a(*this); int n = 0; if (isp(q, '{')) { u32 z = q; a[0] = listval(z, &s); n = 1; addx(c, build(to, t, a, n, 2, q)); } else { list(q + 1, tk(q).match, &s, a, n); if (!bad) addx(c, build(to, t, a, n, 1, q)); } }
+    NI u32 build_part(u32 to, u32 t, u32 q, const Scope& s, u32 at) { Args a(*this); int n = 0; if (isp(q, '{')) { u32 z = q; a[0] = listval(z, &s); n = 1; return build(to, t, a, n, 2, q); } list(q + 1, tk(q).match, &s, a, n); return bad ? 0 : build(to, t, a, n, 1, q); }
     NI void ctor_start(Chain& c, u32 init, u32 body, u32 cls, const Scope& s, u32 at, int skip = -1) {
-        const i32 d = def_of(cls); if (init) { const u32 q = find_base_init(init, body, nocv(cls), s); if (bad) return; if (q) { init_part(c, me(), nocv(cls), q, s); return; } } // another constructor does the work
-        u32 b[8]; const u32 nb = bases(nocv(cls), b); for (u32 i = 0; i < nb && !bad; i++) { if ((int)i == skip) continue; const u32 to = node(X_BASE, b[i], me(), i, is_empty(b[i])); const u32 q = init ? find_base_init(init, body, b[i], s) : 0; if (bad) return; if (q) init_part(c, to, b[i], q, s); else addx(c, build(to, b[i], nullptr, 0, 0, at)); } if (bad) return; set_vptr(c, cls);
+        const i32 d = def_of(cls); const bool hvb = has_vbases(cls);
+        if (init) { const u32 q = find_base_init(init, body, nocv(cls), s); if (bad) return; if (q) { init_part(c, me(), nocv(cls), q, s); return; } } // another constructor does the work
+        u32 b[8]; u8 vf[8]; const u32 nb = vb_bases_v(nocv(cls), b, vf);
+        u32 skipv = 0;
+        if (hvb) {
+            skipv = vb_begin_skip(c, 0);
+            Chain vb{ 0, 0 };
+            u32 vbl[16]; const u32 nvb = vb_virtual_bases(cls, vbl);
+            for (u32 k = 0; k < nvb && !bad; k++) {
+                const u32 V = vbl[k]; const u32 q = init ? find_base_init(init, body, V, s) : 0; if (bad) return;
+                const i64 off = vb_vbase_complete_offset(cls, V, at);
+                const u32 to = vb_at_obj(me(), cls, V, (u32)off);
+                u32 code = q ? build_part(to, V, q, s, q) : build(to, V, nullptr, 0, 0, at);
+                if (bad) return;
+                if (has_vbases(V)) code = vb_wrap_call(code, 0);
+                if (code) add(vb, node(S_EXPR, 0, code));
+            }
+            if (vb.first) add(c, node(S_IF, 0, vb_not(skipv), node(S_BLOCK, 0, vb.first)));
+        }
+        for (u32 i = 0; i < nb && !bad; i++) {
+            if (vf[i] || (int)i == skip) continue;
+            const u32 to = node(X_BASE, b[i], me(), i, is_empty(b[i]));
+            const u32 q = init ? find_base_init(init, body, b[i], s) : 0;
+            if (bad) return;
+            u32 code = q ? build_part(to, b[i], q, s, q) : build(to, b[i], nullptr, 0, 0, at);
+            if (bad) return;
+            if (has_vbases(b[i])) code = vb_wrap_call(code, 0);
+            if (code) add(c, node(S_EXPR, 0, code));
+        }
+        if (bad) return;
+        set_vptr(c, cls);
+        if (hvb) vb_set_vbptr(c, cls);
         for (i32 m = next_field(en(d).child); m >= 0 && !bad; m = next_field(en(m).sib)) {
             const Ent& x = en(m); const u32 t = var_type(field_name(m, nocv(cls))); if (!t) return; const u32 to = node(X_FIELD, t, me(), (u32)m); u32 q = init ? find_init(init, body, x.h) : 0;
             if (!q && (x.flags & F_ANON) && !x.name && init) { const i32 u = def_of(t); for (i32 k = next_field(en(u).child); k >= 0; k = next_field(en(k).sib)) { const u32 z = find_init(init, body, en(k).h); if (z) { const u32 kt = var_type(field_name(k, nocv(t))); init_part(c, node(X_FIELD, kt, to, (u32)k), kt, z, s); } } continue; }
@@ -293,15 +334,82 @@
     }
     NI void dtor_end(Chain& c, u32 cls) { // after the body: the fields and bases, last one first
         const i32 d = def_of(cls); if (en(d).flags & F_UNION) return; i32 f[64]; int n = 0; for (i32 m = next_field(en(d).child); m >= 0; m = next_field(en(m).sib)) { if (n >= 64) { err(1, "too many fields"); return; } f[n++] = m; }
-        while (n-- > 0 && !bad) { const u32 t = var_type(field_name(f[n], nocv(cls))); if (!t) return; if (isref(t)) continue; const u32 k = destroy(node(X_FIELD, t, me(), (u32)f[n]), t, false); if (k) add(c, node(S_EXPR, 0, k)); } u32 b[8]; u32 nb = bases(nocv(cls), b); while (nb-- > 0 && !bad) { const u32 k = destroy(node(X_BASE, b[nb], me(), nb, is_empty(b[nb])), b[nb], false); if (k) add(c, node(S_EXPR, 0, k)); }
+        while (n-- > 0 && !bad) { const u32 t = var_type(field_name(f[n], nocv(cls))); if (!t) return; if (isref(t)) continue; const u32 k = destroy(node(X_FIELD, t, me(), (u32)f[n]), t, false); if (k) add(c, node(S_EXPR, 0, k)); }
+        u32 b[8]; u8 vf[8]; u32 nb = vb_bases_v(nocv(cls), b, vf);
+        while (nb-- > 0 && !bad) {
+            if (vf[nb]) continue;
+            u32 k = destroy(node(X_BASE, b[nb], me(), nb, is_empty(b[nb])), b[nb], false);
+            if (k) { if (has_vbases(b[nb])) k = vb_wrap_call(k, 1); add(c, node(S_EXPR, 0, k)); }
+        }
+        if (has_vbases(cls) && vb_skip_local) {
+            u32 vbl[16]; const u32 nvb = vb_virtual_bases(cls, vbl); Chain vb{ 0, 0 };
+            for (u32 k = nvb; k-- > 0 && !bad;) {
+                const u32 V = vbl[k]; const i64 off = vb_vbase_complete_offset(cls, V, 1);
+                const u32 target = vb_at_obj(me(), cls, V, (u32)off);
+                u32 kd = destroy(target, V, false);
+                if (!kd) continue;
+                if (has_vbases(V)) kd = vb_wrap_call(kd, 1);
+                add(vb, node(S_EXPR, 0, kd));
+            }
+            if (vb.first) add(c, node(S_IF, 0, vb_not(vb_skip_local), node(S_BLOCK, 0, vb.first)));
+        }
     }
     NI void run_special(Inst& I, u32 k, int skip) {
-        const u32 cls = I.cls, at = en(I.ent).name; begin(I, cls, false); const i32 d = def_of(cls); Chain c{ 0, 0 }; I.ret = k == SP_ASSIGN || k == SP_MOVE_ASSIGN ? mkref(cls, false, at) : K_VOID; u32 l[1]; const bool two = k == SP_COPY || k == SP_MOVE || k == SP_ASSIGN || k == SP_MOVE_ASSIGN, mv = k == SP_MOVE || k == SP_MOVE_ASSIGN; if (two) l[0] = mkref(mv ? cls : mkcv(cls, 1), false, at); I.sig = mklist(l, two); const u32 o = two ? local(0, l[0], LF_PARAM) : 0; I.params = param_nodes(0);
+        const u32 cls = I.cls, at = en(I.ent).name; begin(I, cls, false); vb_skip_local = 0; const i32 d = def_of(cls); Chain c{ 0, 0 }; I.ret = k == SP_ASSIGN || k == SP_MOVE_ASSIGN ? mkref(cls, false, at) : K_VOID; u32 l[1]; const bool two = k == SP_COPY || k == SP_MOVE || k == SP_ASSIGN || k == SP_MOVE_ASSIGN, mv = k == SP_MOVE || k == SP_MOVE_ASSIGN; if (two) l[0] = mkref(mv ? cls : mkcv(cls, 1), false, at); I.sig = mklist(l, two); const u32 o = two ? local(0, l[0], LF_PARAM) : 0; I.params = param_nodes(0);
         const u32 ft = two ? (mv ? cls : mkcv(cls, 1)) : 0; const Val from = made(ft, mv ? 2 : 1, two ? node(X_DEREF, ft, use(o)) : 0);
-        if (k == SP_CTOR || k == SP_INHERIT) ctor_start(c, 0, 0, cls, Scope{ -1, 0, cls, en(d).ns }, at, k == SP_INHERIT ? skip : -1); else if (k == SP_DTOR) { set_vptr(c, cls); dtor_end(c, cls); }
+        if (k == SP_CTOR || k == SP_INHERIT) ctor_start(c, 0, 0, cls, Scope{ -1, 0, cls, en(d).ns }, at, k == SP_INHERIT ? skip : -1);
+        else if (k == SP_DTOR) {
+            if (has_vbases(cls)) vb_skip_local = vb_begin_skip(c, 1);
+            set_vptr(c, cls);
+            if (has_vbases(cls)) {
+                Chain vc{ 0, 0 }; vb_set_vbptr(vc, cls);
+                if (vc.first) add(c, node(S_IF, 0, vb_not(vb_skip_local), node(S_BLOCK, 0, vc.first)));
+            }
+            dtor_end(c, cls);
+        }
         else {
-            u32 b[8]; const u32 nb = bases(cls, b); const bool ctor_ = k == SP_COPY || k == SP_MOVE; auto part = [&](u32 to, u32 t, const Val& v) { if (ctor_) { addx(c, build(to, t, &v, 1, 1, at)); return; } if (ty(nocv(t)).k == K_ARR) { const Type A = ty(nocv(t)); if (trivial(t, 0)) { add(c, node(S_EXPR, 0, rt(2, K_VOID, arg(addr(to, t)), arg(addr(v.n, t)), num(K_ULLONG, arr_size(t, at))))); return; } if (A.n > 64) { err(at, "large array of objects"); return; } for (u32 i = 0; i < A.n && !bad; i++) assign_one(c, made(A.a, 1, item_at(to, A.a, i)), made(mkcv(A.a, cvof(v.t)), v.cat, item_at(v.n, A.a, i)), at); return; } assign_one(c, made(t, 1, to), v, at); };
-            for (u32 i = 0; i < nb && !bad; i++) { const u32 bt = mkcv(b[i], cvof(ft)); part(node(X_BASE, b[i], me(), i, is_empty(b[i])), b[i], made(bt, from.cat, node(X_BASE, bt, from.n, i, is_empty(b[i])))); } if (ctor_) set_vptr(c, cls);
+            u32 b[8]; u8 vf[8]; const u32 nb = vb_bases_v(nocv(cls), b, vf); const bool ctor_ = k == SP_COPY || k == SP_MOVE; auto part = [&](u32 to, u32 t, const Val& v) { if (ctor_) { addx(c, build(to, t, &v, 1, 1, at)); return; } if (ty(nocv(t)).k == K_ARR) { const Type A = ty(nocv(t)); if (trivial(t, 0)) { add(c, node(S_EXPR, 0, rt(2, K_VOID, arg(addr(to, t)), arg(addr(v.n, t)), num(K_ULLONG, arr_size(t, at))))); return; } if (A.n > 64) { err(at, "large array of objects"); return; } for (u32 i = 0; i < A.n && !bad; i++) assign_one(c, made(A.a, 1, item_at(to, A.a, i)), made(mkcv(A.a, cvof(v.t)), v.cat, item_at(v.n, A.a, i)), at); return; } assign_one(c, made(t, 1, to), v, at); };
+            const bool hvb = has_vbases(cls);
+            if (ctor_) {
+                if (hvb) {
+                    const u32 skipv = vb_begin_skip(c, 0);
+                    Chain vb{ 0, 0 };
+                    u32 vbl[16]; const u32 nvb = vb_virtual_bases(cls, vbl);
+                    for (u32 k = 0; k < nvb && !bad; k++) {
+                        const u32 V = vbl[k]; const i64 off = vb_vbase_complete_offset(cls, V, at);
+                        const u32 to = vb_at_obj(me(), cls, V, (u32)off);
+                        const u32 fr = vb_at_obj(from.n, cls, V, (u32)off);
+                        const Val fv = made(mkcv(V, cvof(ft)), from.cat, fr);
+                        u32 code = build(to, V, &fv, 1, 1, at);
+                        if (has_vbases(V)) code = vb_wrap_call(code, 0);
+                        if (code) add(vb, node(S_EXPR, 0, code));
+                    }
+                    if (vb.first) add(c, node(S_IF, 0, vb_not(skipv), node(S_BLOCK, 0, vb.first)));
+                    for (u32 i = 0; i < nb && !bad; i++) {
+                        if (vf[i]) continue;
+                        const u32 bt = mkcv(b[i], cvof(ft));
+                        const Val fv = made(bt, from.cat, node(X_BASE, bt, from.n, i, is_empty(b[i])));
+                        u32 code = build(node(X_BASE, b[i], me(), i, is_empty(b[i])), b[i], &fv, 1, 1, at);
+                        if (has_vbases(b[i])) code = vb_wrap_call(code, 0);
+                        if (code) add(c, node(S_EXPR, 0, code));
+                    }
+                } else {
+                    for (u32 i = 0; i < nb && !bad; i++) {
+                        const u32 bt = mkcv(b[i], cvof(ft));
+                        part(node(X_BASE, b[i], me(), i, is_empty(b[i])), b[i], made(bt, from.cat, node(X_BASE, bt, from.n, i, is_empty(b[i]))));
+                    }
+                }
+                set_vptr(c, cls);
+                if (hvb) vb_set_vbptr(c, cls);
+            } else {
+                for (u32 i = 0; i < nb && !bad; i++) {
+                    const u32 bt = mkcv(b[i], cvof(ft));
+                    const bool vb = base_virt(cls, i);
+                    const u32 dst = vb ? vb_vbase_node(me(), cls, b[i]) : node(X_BASE, b[i], me(), i, is_empty(b[i]));
+                    const u32 src = vb ? vb_vbase_node(from.n, cls, b[i]) : node(X_BASE, bt, from.n, i, is_empty(b[i]));
+                    part(dst, b[i], made(bt, from.cat, src));
+                }
+            }
             if (en(d).flags & F_UNION) add(c, node(S_EXPR, 0, assign(me(), from.n))); else for (i32 m = next_field(en(d).child); m >= 0 && !bad; m = next_field(en(m).sib)) { const u32 t = var_type(field_name(m, cls)); if (!t) return; const u32 to = node(X_FIELD, t, me(), (u32)m), fr = node(X_FIELD, t, from.n, (u32)m); if (isref(t)) { add(c, node(S_EXPR, 0, assign(to, fr))); continue; } const u32 vt = en(m).flags & F_MUTABLE ? t : mkcv(t, cvof(ft)); if (ctor_ && ty(nocv(t)).k == K_ARR) { if (trivial(t, 0)) { add(c, node(S_EXPR, 0, rt(2, K_VOID, arg(addr(to, t)), arg(addr(fr, t)), num(K_ULLONG, arr_size(t, at))))); continue; } const Type A = ty(nocv(t)); if (A.n > 64) { err(at, "large array of objects"); return; } for (u32 i = 0; i < A.n && !bad; i++) { const Val v = made(mkcv(A.a, cvof(ft)), from.cat, item_at(fr, A.a, i)); addx(c, build(item_at(to, A.a, i), A.a, &v, 1, 1, at)); } continue; } part(to, t, made(vt, from.cat, fr)); }
             if (!ctor_ && !bad) add(c, node(S_RET, 0, node(X_SELF, mk(K_PTR, cls))));
         }

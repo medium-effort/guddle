@@ -53,19 +53,74 @@ struct Print : Sema {
     }
     NI void expand(u32 t) { a_store(O.used + t, 2); parts(t, [&](u32 p, u32, u32) { need(p); }); }
     NI bool deeper(u32 t) { u32 d = 0; parts(t, [&](u32 p, u32, u32) { const u32 k = depth_of(p); if (k > d) d = k; }); if (d + 1 <= O.depth[t]) return false; O.depth[t] = d + 1; return true; }
+    NI void emit_members(u32 t, u32 d, bool& any) {
+        for (i32 m = next_field(en(d).child); m >= 0 && !bad; m = next_field(en(m).sib)) {
+            const Ent& x = en(m); const u32 ft = var_type(field_name(m, t)); if (!ft) return;
+            const u32 reqm = win_req_align((u32)m, t, x.name); if (bad) return;
+            any = true;
+            if (reqm) { s("_Alignas("); num_(reqm); s(") "); }
+            type(ft); c(' ');
+            if (x.bits) { const u32 w = bit_width(m, t); if (w) id('m', m); s(" : "); num_(w); } else id('m', m);
+            s("; ");
+        }
+    }
     NI void define_type(u32 t) {
         const Type x = ty(t); if (x.k == K_ARR || x.k == K_UARR) { s("typedef "); type(x.a); c(' '); id('t', t); c('['); if (x.k == K_ARR) num_(x.n); s("];\n"); return; }
         if (x.k == K_FUNC) { s("typedef "); rtype_(x.a); c(' '); id('t', t); signature(x.a, 0, x.list, x.n); s(";\n"); return; }
         const i32 d = def_of(t); if (d < 0) return;
         const u32 pk = win_pack_of(d); const u32 req = win_req_align((u32)d, t, en(d).name ? en(d).name : 1); if (bad) return;
+        u32 b[8]; u8 vf[8]; const u32 n = vb_bases_v(nocv(t), b, vf);
+        bool pb = false; for (u32 i = 0; i < n; i++) pb |= poly(b[i]);
         if (pk && pk < 8) { s("#pragma pack(push, "); num_(pk); s(")\n"); }
-        s(en(d).flags & F_UNION ? "union " : "struct "); if (req) { s("_Alignas("); num_(req); s(") "); } id('C', t); s(" { "); bool any = false, pb = false; u32 b[8]; const u32 n = bases(t, b); for (u32 i = 0; i < n; i++) pb |= poly(b[i]); if (poly(t) && !pb) { s("void** vp; "); any = true; }
-        parts(t, [&](u32 p, u32 what, u32 k) {
-            any = true; if (what == 1) { type(p); c(' '); id('b', k); s("; "); return; } const Ent& m = en((i32)k);
-            const u32 reqm = win_req_align((u32)k, t, m.name); if (bad) return;
-            if (reqm) { s("_Alignas("); num_(reqm); s(") "); } type(p); c(' ');
-            if (m.bits) { const u32 w = bit_width((i32)k, t); if (w) id('m', k); s(" : "); num_(w); } else id('m', k); s("; "); });
-        if (!any) s("char e; "); s("};\n"); if (pk && pk < 8) s("#pragma pack(pop)\n");
+        if (!has_vbases(t)) {
+            s(en(d).flags & F_UNION ? "union " : "struct "); if (req) { s("_Alignas("); num_(req); s(") "); } id('C', t); s(" { "); bool any = false; if (poly(t) && !pb) { s("void** vp; "); any = true; }
+            parts(t, [&](u32 p, u32 what, u32 k) {
+                any = true; if (what == 1) { type(p); c(' '); id('b', k); s("; "); return; } const Ent& m = en((i32)k);
+                const u32 reqm = win_req_align((u32)k, t, m.name); if (bad) return;
+                if (reqm) { s("_Alignas("); num_(reqm); s(") "); } type(p); c(' ');
+                if (m.bits) { const u32 w = bit_width((i32)k, t); if (w) id('m', k); s(" : "); num_(w); } else id('m', k); s("; "); });
+            if (!any) s("char e; "); s("};\n"); if (pk && pk < 8) s("#pragma pack(pop)\n");
+            return;
+        }
+        u32 o[8]; vb_layout_nv(b, n, vf, o); u32 nv = 0; for (u32 i = 0; i < n; i++) if (!vf[i]) nv++;
+        const bool own_vb = vb_own_vbptr(t);
+        u32 vball[16]; const u32 nvball = vb_virtual_bases(t, vball);
+        u64 voff[16] = {}; u32 vbal = 1, vbal2 = 1; u64 ownoff = 0; u32 rawend = 0;
+        const u32 nsz = vb_layout_class(t, 1, false, vbal, nullptr, nullptr, &ownoff, &rawend);
+        (void)nsz;
+        (void)vb_layout_class(t, 1, true, vbal2, nullptr, voff, nullptr);
+        auto emit_struct = [&](char kind, bool complete) {
+            s("struct "); id(kind, t); s(" { "); bool any = false;
+            if (vb_need_vfptr(t)) { s("void** vp; "); any = true; }
+            for (u32 j = 0; j < nv; j++) {
+                const u32 bi = o[j]; any = true;
+                if (has_vbases(b[bi])) { s("struct "); id('P', b[bi]); } else type(b[bi]);
+                c(' '); id('b', bi); s("; ");
+            }
+            if (own_vb) { s("void** vbp; "); any = true; }
+            emit_members(t, d, any);
+            if (complete) {
+                u64 cur = rawend;
+                for (u32 k = 0; k < nvball; k++) {
+                    const u32 V = nocv(vball[k]); if (is_empty(V)) continue;
+                    u32 a = 1; const u32 z = sizeof_type(V, 1, a, has_vbases(V) ? false : true);
+                    if (voff[k] > cur) { s("char p"); num_(k); c('['); num_(voff[k] - cur); s("]; "); any = true; }
+                    any = true; if (has_vbases(V)) { s("struct "); id('P', V); } else type(V); s(" vb"); num_(k); s("; ");
+                    cur = voff[k] + z;
+                }
+            }
+            if (!any) s("char e; "); s("};\n");
+        };
+        emit_struct('P', false);
+        emit_struct('C', true);
+        if (pk && pk < 8) s("#pragma pack(pop)\n");
+        VbSlot slots[32]; u32 ns = 0; vb_collect_slots(nocv(t), slots, ns, 1);
+        for (u32 k = 0; k < ns; k++) {
+            int ent[32]; u32 ne = 0; vb_table_entries(nocv(t), slots[k].owner, slots[k].slot, ent, ne, 1);
+            s("static int vt_"); num_(t); c('_'); num_(slots[k].slot); s("[] = { ");
+            for (u32 q = 0; q < ne; q++) { if (q) s(", "); if (ent[q] < 0) c('-'); num_(ent[q] < 0 ? (u64)(-(i64)ent[q]) : (u64)ent[q]); }
+            s(" };\n");
+        }
     }
 
     // ------------------------------------------------------------ expressions
@@ -124,7 +179,10 @@ struct Print : Sema {
         case X_CALL:
             if (x.a) expr_(x.a); else library(x.c - 1); c('('); list_(x.b); c(')'); return;
         case X_FIELD: expr_(x.a); s(".m"); num_(x.b); return;
-        case X_BASE: if (x.c) { s("(*("); type(nocv(x.t)); s("*)"); target(x.a); c(')'); } else { expr_(x.a); s(".b"); num_(x.b); } return;
+        case X_BASE: if (x.c) { s("(*("); type(nocv(x.t)); s("*)"); target(x.a); c(')'); } else if (has_vbases(x.t)) { s("(*( "); type(nocv(x.t)); s("*)&("); expr_(x.a); s(").b"); num_(x.b); s(")"); } else { expr_(x.a); s(".b"); num_(x.b); } return;
+        case X_VBASE: s("(*( "); type(nocv(x.t)); s("*)vb_("); target(x.a); c(','); num_(x.c); c(','); num_(x.b); s("))"); return;
+        case X_VBGLOBAL: s(x.a ? "__vb_dbusy_" : "__vb_cbusy_"); return;
+        case X_VBSET: s("(*(void***)((char*)self + "); num_(x.a); s(") = (void**)vt_"); num_(x.t); c('_'); num_(x.a); c(')'); return;
         case X_DEREF: if (nd(x.a).op == X_ADDR) { expr_(nd(x.a).a); return; } s("(*"); expr_(x.a); c(')'); return;
         case X_ADDR: if (nd(x.a).op == X_DEREF) { expr_(nd(x.a).a); return; } s("(&"); expr_(x.a); c(')'); return;
         case X_CAST: if (!x.t) { expr_(x.a); return; } if (nocv(x.t) == K_BOOL) { s("(("); expr_(x.a); s(") != 0)"); return; } s("(("); type(x.t); c(')'); expr_(x.a); c(')'); return;
@@ -225,5 +283,5 @@ struct Print : Sema {
 #ifndef __CUDA_ARCH__
         once_().clear();
 #endif
-        switch (kind) { case P_TAG: tagname(n); s(";\n"); break; case P_TYPE: define_type(n); break; case P_INFO: info(n); break; case P_PROTO: proto(n); break; case P_BODY: body(n); break; case P_START: start_line(n); break; } }
+        switch (kind) { case P_TAG: if (has_vbases(n)) { s("struct "); id('P', n); s(";\n"); } tagname(n); s(";\n"); break; case P_TYPE: define_type(n); break; case P_INFO: info(n); break; case P_PROTO: proto(n); break; case P_BODY: body(n); break; case P_START: start_line(n); break; } }
 };

@@ -215,4 +215,4 @@
     }
     NI bool own_ctors(u32 t) { const i32 d = def_of(t); return d >= 0 && find(en(d).sub, h_ctor) >= 0; }
     NI bool takes_ctors(u32 t) { const i32 d = def_of(t); return d >= 0 && (find(en(d).sub, h_ctor) >= 0 || find(en(d).sub, h_inherit) >= 0); }
-    NI bool aggregate(u32 t) { const i32 d = def_of(t); if (d < 0 || takes_ctors(t) || poly(t)) return false; return true; }
+    NI bool aggregate(u32 t) { const i32 d = def_of(t); if (d < 0 || takes_ctors(t) || poly(t) || has_vbases(t)) return false; return true; }

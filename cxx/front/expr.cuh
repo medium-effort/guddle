@@ -43,7 +43,15 @@
 
     NI u32 to_base(u32 n, u32 from, u32 to) { // object n of class `from` as its base `to`
         from = nocv(from); to = nocv(to); if (from == to || !emit) return n; u32 b[8]; const u32 k = bases(from, b);
-        for (u32 i = 0; i < k; i++) if (b[i] == to || derives(b[i], to)) return to_base(node(X_BASE, b[i], n, i, is_empty(b[i])), b[i], to);
+        for (u32 i = 0; i < k; i++) if (b[i] == to || derives(b[i], to)) {
+            if (base_virt(from, i)) {
+                if (b[i] == to || nocv(b[i]) == to) return vb_vbase_node(n, from, to);
+                const u32 entry = vb_vbase_entry(from, b[i]);
+                const u32 vn = node(X_VBASE, b[i], n, entry, (u32)vb_vbptr_offset(from, 1));
+                return to_base(vn, b[i], to);
+            }
+            return to_base(node(X_BASE, b[i], n, i, is_empty(b[i])), b[i], to);
+        }
         return err(1, "not a base class");
     }
     // Address p of the base `b` of an object of class d: the address of the whole object. maybe: p may be null
@@ -51,7 +59,7 @@
         d = mkcv(d, cvof(b)); const u32 pd = mk(K_PTR, d); if (!emit || base_at_start(d, b)) return node(X_CAST, pd, p); const u32 cp = mk(K_PTR, K_CHAR), some = node(X_CAST, pd, num(K_ULLONG, 4096)); const u32 off = node(X_BIN, K_LLONG, node(X_CAST, cp, addr(to_base(node(X_DEREF, d, some), d, b), b)), node(X_CAST, cp, some), '-');
         if (!maybe) return node(X_CAST, pd, node(X_BIN, cp, node(X_CAST, cp, p), off, '-')); const u32 w = hidden(mk(K_PTR, b)); return comma(assign(use(w), p), node(X_COND, pd, use(w), node(X_CAST, pd, node(X_BIN, cp, node(X_CAST, cp, use(w)), off, '-')), num(pd, 0)));
     }
-    NI bool base_at_start(u32 from, u32 to) { from = nocv(from); to = nocv(to); while (from != to) { u32 b[8]; const u32 k = bases(from, b); u32 i = 0; for (; i < k; i++) if (b[i] == to || derives(b[i], to)) break; if (i == k || !base_first(from, i)) return false; from = b[i]; } return true; }
+    NI bool base_at_start(u32 from, u32 to) { from = nocv(from); to = nocv(to); while (from != to) { u32 b[8]; const u32 k = bases(from, b); u32 i = 0; for (; i < k; i++) if (b[i] == to || derives(b[i], to)) break; if (i == k || base_virt(from, i) || !base_first(from, i)) return false; from = b[i]; } return true; }
 
     // ------------------------------------------------------------ conversions
     NI Val cvt(const Val& v, u32 to, u32 at, bool expl = false) { // to a type that is not a reference
@@ -197,7 +205,7 @@
         i32 cur = -1; // the field it was, for its default value
         auto slot_ = [&](u32& st) -> u32 { // the next part that gets a value
             if (T.k == K_ARR) { if (i >= T.n) { err(at, "too many values"); return 0; } st = T.a; return item_at(to, T.a, i++); }
-            if (ib < nb) { st = b[ib]; return node(X_BASE, b[ib], to, ib, is_empty(b[ib++])); }
+            if (ib < nb) { const u32 bi = ib++; st = b[bi]; return node(X_BASE, b[bi], to, bi, is_empty(b[bi])); }
             for (; m >= 0; m = en(m).sib) if (en(m).kind == E_VAR && !(en(m).flags & F_STATIC)) break; if (m < 0) { err(at, "too many values"); return 0; } st = var_type(field_name(m, nocv(t))); const u32 f = node(X_FIELD, st, to, (u32)m); cur = m; m = en(d).flags & F_UNION ? -1 : en(m).sib; return f;
         };
         auto more = [&]() -> bool { return T.k == K_ARR ? i < T.n : ib < nb || (m = next_field(m)) >= 0; };
