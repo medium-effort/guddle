@@ -253,7 +253,17 @@ struct Print : Sema {
         case X_SELF: s("self"); return;
         case X_UN: c('('); oper(x.c); c(' '); expr_(x.a); c(')'); return;
         case X_POST: c('('); expr_(x.a); oper(x.c); c(')'); return;
-        case X_BIN: case X_ASSIGN: c('('); expr_(x.a); c(' '); oper(x.c); c(' '); expr_(x.b); c(')'); return;
+        case X_BIN: if (x.c == '-' && nd(x.a).t && nd(x.b).t && is_ptr(nd(x.a).t) && is_ptr(nd(x.b).t)) {
+                u32 al = 1; const u32 esz = sizeof_type(ty(decay(nd(x.a).t)).a, 1, al);
+                if (bad) return;
+                if (esz > 1) {
+                    const u32 cp = mk(K_PTR, K_CHAR);
+                    s("((("); type(cp); c(')'); c('('); expr_(x.a); s(") - ("); type(cp); c(')'); c('('); expr_(x.b); s(")) / "); num_(esz); c(')');
+                    return;
+                }
+            }
+            // fall through
+        case X_ASSIGN: c('('); expr_(x.a); c(' '); oper(x.c); c(' '); expr_(x.b); c(')'); return;
         case X_COND: c('('); expr_(x.a); s(" ? "); expr_(x.b); s(" : "); expr_(x.c); c(')'); return;
         case X_COMMA: c('('); expr_(x.a); s(", "); expr_(x.b); c(')'); return;
         case X_CALL:

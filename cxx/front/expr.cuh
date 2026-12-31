@@ -352,7 +352,10 @@
         if (ty(a).k == K_MEMPTR || ty(b).k == K_MEMPTR) { const u32 t = ty(a).k == K_MEMPTR && rank(r, a, false) >= 0 ? a : b; if (pr != 8 || ty(t).k != K_MEMPTR) { err(at, "operator on this type"); return none(); } const Val x = cvt(l, t, at), y = cvt(r, t, at); if (bad) return none(); z = val(K_BOOL, (x.v == y.v) == (op == P2('=', '=')), x.known && y.known); if (!z.known) z.n = node(X_BIN, K_BOOL, value(x), value(y), (u32)op); return z; }
         if (l.cat == 4 || r.cat == 4) { err(at, "comparing functions is not supported yet"); return none(); }
         if (pa || pb || a == K_NULLPTR || b == K_NULLPTR) {
-            if (pr == 12 && pa && pb && op == '-') { z = val(K_LLONG, 0, false); z.n = node(X_BIN, K_LLONG, value(l), value(r), '-'); return z; }
+            if (pr == 12 && pa && pb && op == '-') {
+                u32 al = 1; (void)sizeof_type(ty(decay(a)).a, at, al); if (bad) return none();
+                z = val(K_LLONG, 0, false); z.n = node(X_BIN, K_LLONG, value(l), value(r), '-'); return z;
+            }
             if (pr == 12 && (pa ? is_int(b) || is_enum(b) : (is_int(a) || is_enum(a)) && op == '+')) { const u32 t = decay(pa ? a : b); if (nocv(ty(t).a) == K_VOID || (is_class(ty(t).a) && !define(nocv(ty(t).a)))) { err(at, "arithmetic on this pointer"); return none(); } z = val(t, 0, false); z.n = node(X_BIN, t, value(l), value(r), (u32)op); return z; }
             const bool zl = a == K_NULLPTR || (l.known && l.lit && !l.v), zr = b == K_NULLPTR || (r.known && r.lit && !r.v); if (cmp && ((pa && (pb || zr)) || (zl && (pb || zr)))) { if (pa && pb && !common_ptr(a, b)) { err(at, "comparing pointers to different types"); return none(); } z = val(K_BOOL, op == P2('=', '=') ? l.v == r.v : l.v != r.v, l.known && r.known && pr == 8); if (emit && !z.known) { const u32 vp = mk(K_PTR, K_VOID); z.n = node(X_BIN, K_BOOL, node(X_CAST, vp, value(l)), node(X_CAST, vp, value(r)), (u32)op); } return z; }
             err(at, "operator on a pointer"); return none();
