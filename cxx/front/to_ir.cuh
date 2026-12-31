@@ -233,7 +233,6 @@ private:
         int64_t retv_off = 0;
         bool has_retv = false;
         uint32_t retv_local = 0;
-        bool ret_class_sret_trivial = false;
         int64_t frame_size = 0;
         uint32_t sp = 0;
         std::vector<int64_t> labels;
@@ -2396,8 +2395,8 @@ private:
         bool ret_hidden = false;
         int64_t ret_sz = 0;
         if (rt && (is_class(rt) || is_arr(rt))) {
-            if (is_class(rt) && by_ptr(rt))
-                return gap(f, "class-return", "unexpected class-by-pointer call result in value context");
+            if (is_class(rt) && sret_type(rt))
+                return gap(f, "class-return", "unexpected sret class call result in value context");
             if (!size_of(f, rt, ret_sz)) return false;
             if (ret_sz > 8) ret_hidden = true;
             else if (ret_sz == 0 || (ret_sz != 1 && ret_sz != 2 && ret_sz != 4 && ret_sz != 8))
@@ -2532,7 +2531,7 @@ private:
         }
         if (!rt || nocv(rt) == K_VOID) return true;
         if (is_class(rt) || is_arr(rt)) {
-            if (is_class(rt) && by_ptr(rt)) return gap(f, "class-return", "unexpected class-by-pointer call result in value context");
+            if (is_class(rt) && sret_type(rt)) return gap(f, "class-return", "unexpected sret class call result in value context");
             int64_t sz = 0;
             if (!size_of(f, rt, sz)) return false;
             if (sz > 8) return gap(f, "class-return", "trivial class return larger than 8 bytes is not supported");
@@ -2764,14 +2763,7 @@ private:
         if (x.a) {
             u32 xt = nd(x.a).t;
             if (f.ret_byptr) {
-                if (!f.ret_class_sret_trivial)
-                    return gap(f, "S_RET", "value returned from hidden-pointer class return");
-                int64_t sz = 0;
-                if (!size_of(f, rt, sz)) return false;
                 if (!lower_value(f, x.a)) return false;
-                emit_mov_rr64(f, RDX, RAX); // source object address
-                emit_mov_rm(f, RCX, RBP, f.retv_off); // hidden return pointer
-                if (!emit_memcpy_const(f, RCX, RDX, sz)) return false;
             } else if (f.ret_void) {
                 if (!lower_value(f, x.a)) return false;
             } else if (isref(rt)) {
@@ -2878,7 +2870,7 @@ private:
         if (isref(ret)) {
             f.ret_void = false; f.ret_fp = false; f.ret_kind = RET_INT;
         } else if (is_class(ret)) {
-            if (by_ptr(ret)) {
+            if (sret_type(ret)) {
                 f.ret_byptr = true; f.ret_void = true; f.ret_kind = RET_VOID;
             } else if (trivial(ret, 0) && trivial(ret, F_DTOR)) {
                 int64_t sz = 0;
@@ -2887,8 +2879,6 @@ private:
                 sz = z;
                 if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
                     f.ret_class_small = true; f.ret_void = false; f.ret_kind = RET_INT;
-                } else if (sz > 8) {
-                    f.ret_byptr = true; f.ret_class_sret_trivial = true; f.ret_void = true; f.ret_kind = RET_VOID;
                 } else {
                     return gap(f, "class-return", "trivial class return size " + std::to_string(sz) + " is not supported");
                 }
@@ -2918,19 +2908,15 @@ private:
 
         // Pre-allocate all locals / detect unsupported storage.
         if (!declare_locals(f, I.vars)) return false;
-        // Hidden class-return pointer is the first node of I.params when by_ptr(ret).
+        // Explicit sret parameter is the first node of I.params when sret_type(ret).
         u32 params = I.params;
-        if (f.ret_byptr && !f.ret_class_sret_trivial) {
-            if (!params) return gap(f, "ret-type", "hidden class-return parameter missing");
+        if (f.ret_byptr) {
+            if (!params) return gap(f, "ret-type", "explicit sret parameter missing");
             u32 lid = nd(params).a;
             auto it = f.local_off.find(lid);
-            if (it == f.local_off.end()) return gap(f, "ret-type", "hidden class-return local has no slot");
+            if (it == f.local_off.end()) return gap(f, "ret-type", "sret parameter local has no slot");
             f.has_retv = true; f.retv_local = lid; f.retv_off = it->second;
             params = nd(params).next;
-        } else if (f.ret_class_sret_trivial) {
-            f.low += 8;
-            f.retv_off = -f.low;
-            f.has_retv = true;
         }
         f.local_bytes = f.low;
         f.frame_size = align16(calltemp_base_mag(f) + 32 + STACK_ARG_BYTES);
@@ -2956,10 +2942,6 @@ private:
             (void)slot_index; (void)lid;
             return true;
         };
-        if (f.has_retv) {
-            emit(f, IR_MOV_MR64, RBP, GP_ARG[pos], (uint64_t)f.retv_off, 0);
-            pos++;
-        }
         if (f.has_self) {
             if (pos < 4) {
                 emit(f, IR_MOV_MR64, RBP, GP_ARG[pos], (uint64_t)f.self_off, 0);
@@ -2967,6 +2949,10 @@ private:
                 emit(f, IR_MOV_RM64, RAX, RBP, (uint64_t)(16 + 8 * pos), 0);
                 emit(f, IR_MOV_MR64, RBP, RAX, (uint64_t)f.self_off, 0);
             }
+            pos++;
+        }
+        if (f.has_retv) {
+            emit(f, IR_MOV_MR64, RBP, GP_ARG[pos], (uint64_t)f.retv_off, 0);
             pos++;
         }
         for (u32 pn = params; pn; pn = nd(pn).next) {

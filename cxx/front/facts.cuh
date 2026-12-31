@@ -33,6 +33,17 @@
         }
         u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (!trivial(b[i], which)) return false; return true;
     }
+    // MSVC x64 returns a class value through a hidden sret pointer when it is non-trivial/non-POD
+    // or when its trivial size is not one of the register-returned sizes.
+    NI bool sret_type(u32 t) {
+        if (!is_class(t) || isref(t)) return false;
+        const u32 c = nocv(t);
+        u32 b[8]; const u32 nb = bases(c, b);
+        if (nb || poly(c) || has_vbases(c)) return true;
+        if (!(trivial(c, 0) && trivial(c, F_CTOR) && trivial(c, F_DTOR))) return true;
+        u32 al = 1; const u32 sz = sizeof_type(c, 1, al);
+        return sz != 1 && sz != 2 && sz != 4 && sz != 8;
+    }
     // Does the class have conversion functions (to = false) or constructors that convert to it (to = true)?
     NI bool user_conv(u32 t, bool to) {
         const i32 d = def_of(t); if (d < 0) { err(1, "class without a definition"); return true; } for (i32 m = en(d).child; m >= 0; m = en(m).sib) { const Ent& e = en(m); if (e.kind == E_FUNC && (to ? (e.flags & F_CTOR) && e.npar && !(e.flags & F_EXPLICIT) : (e.flags & F_CONV) != 0)) return true; }

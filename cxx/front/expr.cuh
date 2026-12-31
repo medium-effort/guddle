@@ -37,7 +37,7 @@
     }
     NI u32 value(const Val& v) { if (!emit) return 0; if (v.known && !is_class(v.t)) return num(nocv(v.t), v.v); if (!v.n) return err(1, "this value is not supported here yet"); return v.n; }
     HD u32 addr(u32 n, u32 t) { if (!emit) return 0; return nd(n).op == X_DEREF ? nd(n).a : node(X_ADDR, mk(K_PTR, t), n); }
-    HD bool by_ptr(u32 t) { return is_class(t) && !(trivial(t, 0) && trivial(t, F_DTOR)); } // passed and returned through an address
+    HD bool by_ptr(u32 t) { return is_class(t) && !(trivial(t, 0) && trivial(t, F_DTOR)); } // passed through an address
     HD u32 rt(u32 which, u32 t, u32 a, u32 b = 0, u32 c = 0) { if (!emit) return 0; if (b) { nd(a).next = b; if (c) nd(b).next = c; } return node(X_CALL, t, 0, a, which + 1); } // C library: 0 malloc, 1 free, 2 memcpy
     NI u32 arg(u32 n) { return emit ? node(X_CAST, 0, n) : 0; } // its own node, because `next` links arguments
 
@@ -126,7 +126,7 @@
         if (bad || !emit) return bad ? none() : z;
         const u32 f = virt ? node(X_SLOT, r, who, slot_of(k), P) : member_fn(k); if (bad) return none();
         if (is_class(r) && !isref(r)) {
-            const u32 h = node(X_HOLE, nocv(r)); u32 c; if (by_ptr(r)) { const u32 o = arg(node(X_ADDR, mk(K_PTR, nocv(r)), h)); nd(o).next = first; c = node(X_CALL, K_VOID, f, o); } else c = assign(h, node(X_CALL, nocv(r), f, first));
+            const u32 h = node(X_HOLE, nocv(r)); u32 c; if (sret_type(r)) { const u32 o = arg(node(X_ADDR, mk(K_PTR, nocv(r)), h)); const bool hs = (mem && obj) || into; if (hs && first) { nd(o).next = nd(first).next; nd(first).next = o; } else { nd(o).next = first; first = o; } c = node(X_CALL, mk(K_PTR, nocv(r)), f, first); } else c = assign(h, node(X_CALL, nocv(r), f, first));
             z.t = nocv(r); z.n = node(X_INIT, nocv(r), comma(pre, c), h); return z;
         }
         z.n = comma(pre, node(X_CALL, r, f, first)); if (isref(r)) z.n = node(X_DEREF, noref(r), z.n); return z;
@@ -427,7 +427,7 @@
         const u32 t = mkcv(x, cvof(l.t)), pc = mk(K_PTR, K_CHAR); Val v{ t, (u8)(l.cat == 1 ? 1 : 2), false, 0 }; if (emit) v.n = node(X_DEREF, t, node(X_CAST, mk(K_PTR, t), node(X_BIN, pc, node(X_CAST, pc, o), r.known ? num(K_INT, r.v - 1) : node(X_BIN, K_INT, value(r), num(K_INT, 1), '-'), '+'))); return v;
     }
     NI u32 member_code(const Val& v, const Type& F) { // the function of a v.*f, with its object as the first parameter
-        List32 l(*this); const u32 n = ln(F.list); if (n + 1 > MAXT) return err(1, "too many parameters"); l[0] = mk(K_PTR, nocv(v.cls)); for (u32 i = 0; i < n; i++) l[i + 1] = li(F.list, i); return node(X_CAST, mk(K_PTR, mk(K_FUNC, F.a, F.n & FF_ELLIPSIS, mklist(l, n + 1))), v.n);
+        List32 l(*this); const u32 n = ln(F.list); if (sret_type(F.a)) { if (n + 2 > MAXT) return err(1, "too many parameters"); const u32 pt = mk(K_PTR, nocv(F.a)); l[0] = mk(K_PTR, nocv(v.cls)); l[1] = pt; for (u32 i = 0; i < n; i++) l[i + 2] = li(F.list, i); return node(X_CAST, mk(K_PTR, mk(K_FUNC, pt, F.n & FF_ELLIPSIS, mklist(l, n + 2))), v.n); } if (n + 1 > MAXT) return err(1, "too many parameters"); l[0] = mk(K_PTR, nocv(v.cls)); for (u32 i = 0; i < n; i++) l[i + 1] = li(F.list, i); return node(X_CAST, mk(K_PTR, mk(K_FUNC, F.a, F.n & FF_ELLIPSIS, mklist(l, n + 1))), v.n);
     }
     NI Val address_of(u32& p, const Scope& s) {
         const u32 at = p; const Tok& T = tk(p); const u64 o = T.h; (void)o; (void)at; p++; if (member_name(p)) { u32 q = p; const Name n = name(q, s, false); if (bad) return none(); if (n.kind == N_ENT && n.cls && en(n.e).kind == E_VAR && en(n.e).parent >= 0 && !(en(n.e).flags & F_STATIC)) { p = q; return field_ptr(n, at); } }
@@ -514,7 +514,7 @@
         if (is_class(v.t)) { const Name m = member(v.t, h_oper('('), false); if (m.kind == N_NONE) { err(at, "this object cannot be called"); return none(); } Room<Set, 1> S_(*this, true); Set& S = S_[0]; all_of(S, m, h_oper('(')); return call_set(S, 0, &v, m.cls, a, n, at, false); }
         u32 f = nocv(v.t); if (ty(f).k == K_PTR || v.cat == 6) f = nocv(ty(f).a); if (ty(f).k != K_FUNC || v.cat == 4) { err(at, "this cannot be called"); return none(); } const Type F = ty(f); const u32 np_ = ln(F.list); if ((u32)n < np_ || ((u32)n > np_ && !(F.n & FF_ELLIPSIS))) { err(at, "wrong number of arguments"); return none(); } if (throws_ && !(F.n & FF_NOEXCEPT)) throws_ = 2; u32 first = 0, last = 0; if (v.cat == 6) { if ((cvof(v.cls) & 1) && !(F.n & FF_CONST)) { err(at, "this function may change its object, which is const"); return none(); } if (emit) { first = last = arg((u32)v.e); v.n = member_code(v, F); } }
         for (int i = 0; i < n && !bad; i++) { const u32 c = i < (int)np_ ? pass(a[i], li(F.list, i), at) : value(cvt(a[i], nocv(a[i].t) == K_FLOAT ? K_DOUBLE : decay(a[i].t), at)); if (bad || !emit) goto next; const u32 g = arg(c); if (last) nd(last).next = g; else first = g; last = g; next:; } if (bad) return none(); const u32 r = F.a, fnn = v.n;
-        Val z{ noref(r), (u8)(ty(r).k == K_LREF ? 1 : ty(r).k == K_RREF ? 2 : 0), false, 0 }; if (emit) { if (is_class(r) && !isref(r)) { const u32 h = node(X_HOLE, nocv(r)); u32 c; if (by_ptr(r)) { const u32 q = arg(node(X_ADDR, mk(K_PTR, nocv(r)), h)); nd(q).next = first; c = node(X_CALL, K_VOID, fnn, q); } else c = assign(h, node(X_CALL, nocv(r), fnn, first)); z.n = node(X_INIT, nocv(r), c, h); } else { z.n = node(X_CALL, r, fnn, first); if (isref(r)) z.n = node(X_DEREF, z.t, z.n); } } return z;
+        Val z{ noref(r), (u8)(ty(r).k == K_LREF ? 1 : ty(r).k == K_RREF ? 2 : 0), false, 0 }; if (emit) { if (is_class(r) && !isref(r)) { const u32 h = node(X_HOLE, nocv(r)); u32 c; if (sret_type(r)) { const u32 q = arg(node(X_ADDR, mk(K_PTR, nocv(r)), h)); if (v.cat == 6 && first) { nd(q).next = nd(first).next; nd(first).next = q; } else { nd(q).next = first; first = q; } c = node(X_CALL, mk(K_PTR, nocv(r)), fnn, first); } else c = assign(h, node(X_CALL, nocv(r), fnn, first)); z.n = node(X_INIT, nocv(r), c, h); } else { z.n = node(X_CALL, r, fnn, first); if (isref(r)) z.n = node(X_DEREF, z.t, z.n); } } return z;
     }
     NI Val index_(const Val& v, u32& p, const Scope& s, u32 at) { const u32 e = tk(p).match, ps = stop; stop = 0; u32 q = p + 1; const Val i = isp(q, '{') ? listval(q, &s) : expr(q, s, 0); stop = ps; p = e + 1; if (bad) return none(); if (i.t && ty(i.t).dep) { return unknown(); } const Val ab[2] = { v, i }; Val r; if (overloaded('[', ab, 2, s, at, r)) { return r; } if (bad) return none(); const Val w = arith(v, i, '+', 12, at); if (bad) return none(); return deref(w, at); }
     NI Val postfix(u32& p, const Scope& s, Val v) {

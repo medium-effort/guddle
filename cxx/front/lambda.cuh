@@ -78,10 +78,10 @@
         if ((en(f).flags & F_TEMPLATE) || sig(f, c, 0) != F.list || result(f, c, 0) != F.a || bad) return 0; return mkinst(d, c, SPECIAL + SP_STATIC);
     }
     NI void run_static(Inst& I) {
-        begin(I, 0, false); const i32 f = en(en((i32)ty(I.cls).a).child).sib; I.ret = result(f, I.cls, 0); I.sig = sig(f, I.cls, 0); if (bad) return; const bool big = !isref(I.ret) && by_ptr(I.ret); for (u32 k = 0; k < ln(I.sig); k++) local(0, li(I.sig, k), LF_PARAM); I.params = param_nodes(0);
+        begin(I, 0, false); const i32 f = en(en((i32)ty(I.cls).a).child).sib; I.ret = result(f, I.cls, 0); I.sig = sig(f, I.cls, 0); if (bad) return; const bool big = !isref(I.ret) && sret_type(I.ret); for (u32 k = 0; k < ln(I.sig); k++) local(0, li(I.sig, k), LF_PARAM); I.params = param_nodes(0);
         if (big) { retv = hidden(mkref(nocv(I.ret), false, 1), LF_PARAM); nd(retv).c |= LF_BYPTR; const u32 u = lnode(X_LOCAL, nd(retv).t, retv); nd(u).next = I.params; I.params = u; }
-        u32 first = 0, last = 0; auto put = [&](u32 n) { n = arg(n); if (last) nd(last).next = n; else first = n; last = n; }; u32 p = I.params; if (big) { put(node(X_LOCAL, nd(p).t, nd(p).a)); p = nd(p).next; } put(num(mk(K_PTR, I.cls), 0)); for (; p; p = nd(p).next) put(node(X_LOCAL, nd(p).t, nd(p).a));
-        const u32 call = node(X_CALL, I.ret, node(X_FN, 0, mkinst(f, I.cls, 0)), first); I.root = node(S_BLOCK, 0, big || I.ret == K_VOID ? node(S_EXPR, 0, call) : node(S_RET, 0, call)); I.vars = vars;
+        u32 first = 0, last = 0; auto put = [&](u32 n) { n = arg(n); if (last) nd(last).next = n; else first = n; last = n; }; u32 p = I.params; put(num(mk(K_PTR, I.cls), 0)); if (big) { put(node(X_LOCAL, nd(p).t, nd(p).a)); p = nd(p).next; } for (; p; p = nd(p).next) put(node(X_LOCAL, nd(p).t, nd(p).a));
+        const u32 call = node(X_CALL, big ? mk(K_PTR, nocv(I.ret)) : I.ret, node(X_FN, 0, mkinst(f, I.cls, 0)), first); I.root = node(S_BLOCK, 0, I.ret == K_VOID ? node(S_EXPR, 0, call) : node(S_RET, 0, call)); I.vars = vars;
     }
     NI u32 put_auto(u32 t, u32 u) { // t with u in place of `auto`
         if (t == K_AUTO) return u; const Type x = ty(t); if (x.k == K_CV) return mkcv(put_auto(x.a, u), x.n); if (x.k == K_PTR) return mkptr(put_auto(x.a, u), 1); if (x.k == K_LREF || x.k == K_RREF) return mkref(put_auto(x.a, u), x.k == K_RREF, 1); return t;

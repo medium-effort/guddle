@@ -98,23 +98,22 @@
     }
     NI void run_thunk(Inst& I, u32 sub, u32 i) {
         begin(I, I.cls, false); Room<Slots, 1> s_(*this); Slots& s = s_[0]; Sub at; table(I.cls, sub, s, at); if (bad) return; u32 ch[9]; chain(I.cls, at, ch); const int j = moved(at, ch, s.cls[i]); if (j < 0) { err(1, "internal error: nothing to correct"); return; }
-        const bool dt = s.e[i] == -2 || (en(s.e[i]).flags & F_DTOR); u32 one[1] = { K_UINT }; I.ret = dt ? mk(K_PTR, K_VOID) : result(s.e[i], s.cls[i], 0); I.sig = dt ? mklist(one, 1) : sig(s.e[i], s.cls[i], 0); if (bad) return; const bool big = !isref(I.ret) && by_ptr(I.ret);
+        const bool dt = s.e[i] == -2 || (en(s.e[i]).flags & F_DTOR); u32 one[1] = { K_UINT }; I.ret = dt ? mk(K_PTR, K_VOID) : result(s.e[i], s.cls[i], 0); I.sig = dt ? mklist(one, 1) : sig(s.e[i], s.cls[i], 0); if (bad) return; const bool big = !isref(I.ret) && sret_type(I.ret);
         for (u32 k = 0; k < ln(I.sig); k++) local(0, li(I.sig, k), LF_PARAM); I.params = param_nodes(0); if (big) { retv = hidden(mkref(nocv(I.ret), false, 1), LF_PARAM); nd(retv).c |= LF_BYPTR; const u32 u = lnode(X_LOCAL, nd(retv).t, retv); nd(u).next = I.params; I.params = u; }
         const u32 cp = mk(K_PTR, K_CHAR), pt = mk(K_PTR, ch[j]), some = node(X_CAST, pt, num(K_ULLONG, 4096)); const u32 off = node(X_BIN, K_LLONG, node(X_CAST, cp, addr(part_of(node(X_DEREF, ch[j], some), I.cls, at, (u32)j), at.cls)), node(X_CAST, cp, some), '-');
-        u32 first = 0, last = 0; auto put = [&](u32 n) { n = arg(n); if (last) nd(last).next = n; else first = n; last = n; }; u32 p = I.params; if (big) { put(node(X_LOCAL, nd(p).t, nd(p).a)); p = nd(p).next; }
-        put(node(X_CAST, pt, node(X_BIN, cp, node(X_CAST, cp, node(X_SELF, mk(K_PTR, I.cls))), off, '-'))); for (; p; p = nd(p).next) put(node(X_LOCAL, nd(p).t, nd(p).a));
-        const u32 call = node(X_CALL, I.ret, slot_fn(s, (int)i, I.cls), first); I.root = node(S_BLOCK, 0, big || I.ret == K_VOID ? node(S_EXPR, 0, call) : node(S_RET, 0, call)); I.vars = vars;
+        u32 first = 0, last = 0; auto put = [&](u32 n) { n = arg(n); if (last) nd(last).next = n; else first = n; last = n; }; u32 p = I.params;
+        put(node(X_CAST, pt, node(X_BIN, cp, node(X_CAST, cp, node(X_SELF, mk(K_PTR, I.cls))), off, '-'))); if (big) { put(node(X_LOCAL, nd(p).t, nd(p).a)); p = nd(p).next; } for (; p; p = nd(p).next) put(node(X_LOCAL, nd(p).t, nd(p).a));
+        const u32 call = node(X_CALL, big ? mk(K_PTR, nocv(I.ret)) : I.ret, slot_fn(s, (int)i, I.cls), first); I.root = node(S_BLOCK, 0, I.ret == K_VOID ? node(S_EXPR, 0, call) : node(S_RET, 0, call)); I.vars = vars;
     }
     NI void run_vfptr(Inst& I) { // pointer to a virtual function: call through the object's table
-        const u32 cls = I.cls; const i32 e = I.ent; begin(I, cls, en(e).flags & F_CONST); I.sig = sig(e, cls, 0); if (bad) return; I.ret = result(e, cls, 0); if (bad) return; const bool big = !isref(I.ret) && by_ptr(I.ret);
+        const u32 cls = I.cls; const i32 e = I.ent; begin(I, cls, en(e).flags & F_CONST); I.sig = sig(e, cls, 0); if (bad) return; I.ret = result(e, cls, 0); if (bad) return; const bool big = !isref(I.ret) && sret_type(I.ret);
         const int slot = slot_index(cls, e, I.sig, true); if (slot < 0) { err(en(e).name, "this virtual function has no table slot"); return; }
         for (u32 k = 0; k < ln(I.sig); k++) local(0, li(I.sig, k), LF_PARAM); I.params = param_nodes(0);
         if (big) { retv = hidden(mkref(nocv(I.ret), false, 1), LF_PARAM); nd(retv).c |= LF_BYPTR; const u32 u = lnode(X_LOCAL, nd(retv).t, retv); nd(u).next = I.params; I.params = u; }
         u32 first = 0, last = 0; auto put = [&](u32 n) { n = arg(n); if (last) nd(last).next = n; else first = n; last = n; }; u32 p = I.params;
-        if (big) { put(node(X_LOCAL, nd(p).t, nd(p).a)); p = nd(p).next; }
-        const u32 pt = mk(K_PTR, cls); put(node(X_SELF, pt)); for (; p; p = nd(p).next) put(node(X_LOCAL, nd(p).t, nd(p).a));
+        const u32 pt = mk(K_PTR, cls); put(node(X_SELF, pt)); if (big) { put(node(X_LOCAL, nd(p).t, nd(p).a)); p = nd(p).next; } for (; p; p = nd(p).next) put(node(X_LOCAL, nd(p).t, nd(p).a));
         const u32 fn = node(X_SLOT, I.ret, node(X_DEREF, cls, node(X_SELF, pt)), (u32)slot, I.sig);
-        const u32 call = node(X_CALL, I.ret, fn, first); I.root = node(S_BLOCK, 0, big || I.ret == K_VOID ? node(S_EXPR, 0, call) : node(S_RET, 0, call)); I.vars = vars;
+        const u32 call = node(X_CALL, big ? mk(K_PTR, nocv(I.ret)) : I.ret, fn, first); I.root = node(S_BLOCK, 0, I.ret == K_VOID ? node(S_EXPR, 0, call) : node(S_RET, 0, call)); I.vars = vars;
     }
     NI void run_delete(Inst& I) {
         begin(I, I.cls, false); u32 l[1] = { K_UINT }; I.sig = mklist(l, 1); I.ret = mk(K_PTR, K_VOID); const u32 f = local(0, K_UINT, LF_PARAM); I.params = param_nodes(0); Chain c{ 0, 0 }; const u32 d = destroy(me(), I.cls, false); if (d) add(c, node(S_EXPR, 0, d));
@@ -254,11 +253,11 @@
     NI bool must_leave() { for (u32 l = locals; l; l = nd(l).b) if (nd(l).op == L_VAR && (nd(l).c & LF_DTOR) && !(nd(l).c & LF_STATIC)) return true; return false; }
     NI void return_(u32& p, const Scope& s, Chain& c, u32 at) {
         if (isp(p, ';')) { p++; if (has_auto(rtype)) rtype = K_VOID; if (rtype != K_VOID) { err(at, "a value must be returned"); return; } leave(c, 0); add(c, node(S_RET)); return; }
-        const u32 st = p; Val v = isp(p, '{') ? listval(p, &s) : expr(p, s, 0); if (bad) return; if (!isp(p, ';')) { err(p, "';' expected"); return; } p++; if (has_auto(rtype)) { const u32 l = v.loc; if (v.cat == 1 && l && rtype == K_DAUTO && st + 2 == p) rtype = nd(l).t; else { rtype = auto_type(rtype, v, at); } if (!rtype) return; if (!isref(rtype) && by_ptr(rtype) && !retv) { retv = hidden(mkref(rtype, false, at), LF_PARAM); nd(retv).c |= LF_BYPTR; } }
+        const u32 st = p; Val v = isp(p, '{') ? listval(p, &s) : expr(p, s, 0); if (bad) return; if (!isp(p, ';')) { err(p, "';' expected"); return; } p++; if (has_auto(rtype)) { const u32 l = v.loc; if (v.cat == 1 && l && rtype == K_DAUTO && st + 2 == p) rtype = nd(l).t; else { rtype = auto_type(rtype, v, at); } if (!rtype) return; if (!isref(rtype) && sret_type(rtype) && !retv) { retv = hidden(mkref(rtype, false, at), LF_PARAM); nd(retv).c |= LF_BYPTR; } }
         if (rtype == K_VOID) { if (nocv(v.t) != K_VOID) { err(at, "a value returned from a void function"); return; } addx(c, flat(v)); leave(c, 0); add(c, node(S_RET)); return; }
         if (isref(rtype)) { const u32 o = bind(v, rtype, at); if (bad || !emit) return; const u32 pt = mk(K_PTR, ty(rtype).a); u32 n = addr(o, ty(rtype).a); n = full_expr(n, pt); if (must_leave()) { const u32 r = hidden(pt); add(c, node(S_EXPR, 0, assign(use(r), n))); leave(c, 0); n = use(r); } add(c, node(S_RET, 0, n)); return; }
         if (v.loc && v.cat == 1 && st + 2 == p && is_class(v.t) && !(nd(v.loc).c & LF_STATIC) && !isref(nd(v.loc).t)) { v.cat = 2; } // a local variable is moved out
-        if (is_class(rtype)) { u32 r = 0; if (!by_ptr(rtype)) r = hidden(nocv(rtype)); const u32 to = !emit ? 0 : r ? use(r) : node(X_DEREF, nocv(rtype), use(retv)); const u32 code = build(to, rtype, &v, 1, 3, at); if (bad) return; addx(c, code); leave(c, 0); add(c, r ? node(S_RET, 0, use(r)) : node(S_RET)); return; }
+        if (is_class(rtype)) { if (sret_type(rtype)) { const u32 to = !emit ? 0 : node(X_DEREF, nocv(rtype), use(retv)); const u32 code = build(to, rtype, &v, 1, 3, at); if (bad) return; addx(c, code); leave(c, 0); add(c, node(S_RET, 0, use(retv))); return; } u32 r = hidden(nocv(rtype)); const u32 to = !emit ? 0 : use(r); const u32 code = build(to, rtype, &v, 1, 3, at); if (bad) return; addx(c, code); leave(c, 0); add(c, node(S_RET, 0, use(r))); return; }
         const Val w = cvt(v, rtype, at); if (bad || !emit) return; u32 n = full_expr(value(w), nocv(rtype)); if (must_leave()) { const u32 r = hidden(nocv(rtype)); add(c, node(S_EXPR, 0, assign(use(r), n))); leave(c, 0); n = use(r); } add(c, node(S_RET, 0, n));
     }
 
@@ -279,7 +278,7 @@
         if (I.args >= SPECIAL) { const u32 w = I.args - SPECIAL, k = w & 15; if (k == SP_VTABLE) { begin(I, I.cls, false); run_vtable(I, w >> 4 & 15); } else if (k == SP_THUNK) run_thunk(I, w >> 4 & 15, w >> 8); else if (k == SP_VFPTR) run_vfptr(I); else if (k == SP_DELETE) run_delete(I); else if (k == SP_STATIC) run_static(I); else if (k == SP_ARR_NEW || k == SP_ARR_DEL) run_array(I, k == SP_ARR_DEL); else run_special(I, k, (int)(w >> 4 & 15)); return; }
         u32 a = I.args; const Ent& x0 = en(I.ent); I.sig = sig(I.ent, I.cls, a); if (bad) return; const i32 e = definition(I.ent, I.cls, a); const Ent& x = en(e); u32 r = result(I.ent, I.cls, I.args, false); if (bad) return; I.ret = r;
         if (!x.body || ((x0.flags & F_EXTC) && (x0.flags & F_ELLIPSIS))) { I.params = 0; if (has_auto(r)) err(x.name, "this function has no body"); return; }
-        begin(I, x0.flags & (F_STATIC | F_FRIEND) ? 0 : I.cls, x0.flags & F_CONST); const Scope s = scope_of(e, I.cls, a); rtype = r; if (!has_auto(r) && !isref(r) && by_ptr(r)) { retv = hidden(mkref(nocv(r), false, 1), LF_PARAM); nd(retv).c |= LF_BYPTR; }
+        begin(I, x0.flags & (F_STATIC | F_FRIEND) ? 0 : I.cls, x0.flags & F_CONST); const Scope s = scope_of(e, I.cls, a); rtype = r; if (!has_auto(r) && !isref(r) && sret_type(r)) { retv = hidden(mkref(nocv(r), false, 1), LF_PARAM); nd(retv).c |= LF_BYPTR; }
         Chain c{ 0, 0 }; vb_skip_local = 0; if (x0.flags & F_LAMBDA) open_captures(I.cls, c); const u32 mark = locals; push_params(e, I.sig); I.params = param_nodes(mark);
         if (x0.flags & F_CTOR) ctor_start(c, x.init, x.body, I.cls, s, x.name); if (bad) return;
         if ((x0.flags & F_DTOR) && has_vbases(I.cls)) vb_skip_local = vb_begin_skip(c, 1);

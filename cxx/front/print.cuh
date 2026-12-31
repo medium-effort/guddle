@@ -40,10 +40,11 @@ struct Print : Sema {
     HD void tagname(u32 t) { s(en((i32)ty(t).a).flags & F_UNION ? "union " : "struct "); id('C', t); }
     HD void param(u32 t) { type(t); if (!isref(t) && by_ptr(t)) c('*'); }
     NI void signature(u32 r, u32 self_, u32 list, u32 flags) { // (parameters) without names, as in a prototype
-        bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; c('('); if (!isref(r) && by_ptr(r)) { sep(); type(r); c('*'); } if (self_) { sep(); if (self_ == K_VOID) s("void*"); else { type(self_); c('*'); } }
+        bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; c('('); if (self_) { sep(); if (self_ == K_VOID) s("void*"); else { type(self_); c('*'); } }
+        if (!isref(r) && sret_type(r)) { sep(); type(r); c('*'); }
         for (u32 i = 0; i < ln(list); i++) { sep(); param(li(list, i)); } if (flags & FF_ELLIPSIS) { if (any) s(", ..."); } else if (!any) s("void"); c(')');
     }
-    HD void rtype_(u32 r) { if (!isref(r) && by_ptr(r)) s("void"); else type(r); }
+    HD void rtype_(u32 r) { if (!isref(r) && sret_type(r)) { type(r); c('*'); } else type(r); }
     NI u32 depth_of(u32 t) const { // a type that contains t comes after types of this depth
         for (;;) { const Type& x = ty(t); switch (x.k) { case K_CV: t = x.a; continue; case K_CLASS: case K_ARR: case K_UARR: case K_FUNC: return O.depth[t]; case K_PTR: case K_LREF: case K_RREF: t = nocv(x.a); if (ty(t).k == K_CLASS) return 0; continue; default: return 0; } }
     }
@@ -348,7 +349,7 @@ struct Print : Sema {
         if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k); s("] = { "); for (u32 n = I.root; n; n = nd(n).next) { s("(void*)"); expr_(n); s(", "); } s("0 };\n"); return; }
         if (is_var(I)) { if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void) {\n"); locals_(I.vars); stmts(I.root); s("}\n"); } if (I.fini) { s("static void d"); num_(i); s("(void) {\n"); stmts(I.fini); s("}\n"); } return; }
         if (!I.root) return; const bool mn = is_main(I); if (!mn && !export_fn(I)) s("static "); rtype_(I.ret); c(' '); fname(i); c('('); bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; const u32 sf = self_of(I); u32 p = I.params;
-        if (p && !isref(I.ret) && by_ptr(I.ret)) { sep(); var_decl(nd(p).a); p = nd(p).next; } if (sf) { sep(); type(sf); s("* self"); } for (; p; p = nd(p).next) { sep(); var_decl(nd(p).a); } if (I.args < SPECIAL && (en(I.ent).flags & F_ELLIPSIS)) s(", ..."); else if (!any) s("void"); s(") {\n");
+        if (sf) { sep(); type(sf); s("* self"); } if (p && !isref(I.ret) && sret_type(I.ret)) { sep(); var_decl(nd(p).a); p = nd(p).next; } for (; p; p = nd(p).next) { sep(); var_decl(nd(p).a); } if (I.args < SPECIAL && (en(I.ent).flags & F_ELLIPSIS)) s(", ..."); else if (!any) s("void"); s(") {\n");
         locals_(I.vars); if (mn) s("start_();\n"); stmts(I.root); if (mn) s("return 0;\n"); s("}\n");
     }
     NI void start_line(u32 i) { const Inst& I = D->inst[i]; if (!is_var(I) || I.params != 3) return; if (I.root) { id('i', i); s("();\n"); } if (I.fini) { s("atexit("); id('d', i); s(");\n"); } } // global variables, in the order of the file
