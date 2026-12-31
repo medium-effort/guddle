@@ -165,7 +165,7 @@
         bool cx = false, st = false, tl = false; for (u32 q = p; isid(q) && (is_spec(q) || isk(q, h_const)); q++) { cx |= isk(q, h_constexpr); st |= isk(q, h_static) || isk(q, h_thread_local); tl |= isk(q, h_thread_local); if (isk(q, h_extern)) { err(q, "local extern is not supported yet"); return; } }
         const u32 base = specs(p, s); if (!base) return;
         for (;;) {
-            const u32 at = p; u32 t = base; if (isp(p, '(') || memptr_at(p)) { u32 nm = 0; t = declarator(p, t, s, nm); if (!t) return; var_init(p, s, c, t, nm, cx, st, tl, at, one); if (bad || one) return; if (isp(p, ',')) { p++; continue; } return; }
+            const u32 at = p; u32 t = base; { u32 qp = p; while (isp(qp, '*') || isp(qp, '&') || isp(qp, ANDAND) || isk(qp, h_const) || isk(qp, h_volatile) || isk(qp, h___cdecl) || isk(qp, h___stdcall) || isk(qp, h___fastcall) || isk(qp, h___vectorcall)) qp++; if (isp(p, '(') || memptr_at(p) || isp(qp, '(') || memptr_at(qp)) { u32 nm = 0; t = declarator(p, t, s, nm); if (!t) return; var_init(p, s, c, t, nm, cx, st, tl, at, one); if (bad || one) return; if (isp(p, ',')) { p++; continue; } return; } }
             t = declarator_result(p, t, s); if (!t) return; if (isp(p, '[') && has_auto(t)) { bindings(p, s, c, t); return; } if (!isid(p)) { err(p, "name expected"); return; } const u32 nm = p; p++;
             if (isp(p, '[')) { if (isp(p + 1, ']')) { u32 q = p + 2; if (isp(q, '[')) { t = suffix(q, t, s); } p = q; t = t ? mk(K_UARR, t) : 0; } else t = suffix(p, t, s); if (!t) return; }
             var_init(p, s, c, t, nm, cx, st, tl, at, one); if (bad || one) return; if (isp(p, ',')) { p++; continue; } return;

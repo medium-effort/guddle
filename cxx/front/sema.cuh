@@ -464,7 +464,7 @@ struct Sema : Index {
     NI u32 declarator(u32& p, u32 t, const Scope& s, u32& nm) { // the part of a type around the name
         t = declarator_result(p, t, s); if (!t) return 0;
         u32 inner = 0;
-        if (isp(p, '(') && (isp(p + 1, '*') || isp(p + 1, '&') || isp(p + 1, ANDAND) || memptr_at(p + 1) || (isid(p + 1) && isp(p + 2, ')') && isp(p + 3, '(') && nm != 0xFFFFFFFFu && !is_builtin_type(p + 1) && in_name(p + 1, s)))) { inner = p + 1; p = tk(p).match + 1; }
+        if (isp(p, '(') && (isp(p + 1, '*') || isp(p + 1, '&') || isp(p + 1, ANDAND) || memptr_at(p + 1) || isk(p + 1, h___cdecl) || isk(p + 1, h___stdcall) || isk(p + 1, h___fastcall) || isk(p + 1, h___vectorcall) || (isid(p + 1) && isp(p + 2, ')') && isp(p + 3, '(') && nm != 0xFFFFFFFFu && !is_builtin_type(p + 1) && in_name(p + 1, s)))) { inner = p + 1; if (isk(inner, h___cdecl) || isk(inner, h___stdcall) || isk(inner, h___fastcall) || isk(inner, h___vectorcall)) inner++; p = tk(p).match + 1; }
         else if (isp(p, DOTS) && nm != 0xFFFFFFFFu) { p++; if (isid(p) && !isp(p + 1, COLONS)) { nm = p; p++; } }
         else if (isid(p) && !isk(p, h_noexcept) && !isk(p, h_operator)) { nm = p; p++; if (isp(p, '<') && (isp(angles(p), '=') || isp(angles(p), '{') || isp(angles(p), ';'))) p = angles(p); }
         t = suffix(p, t, s); if (!t) return 0;
