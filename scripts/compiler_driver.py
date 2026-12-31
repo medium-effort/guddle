@@ -67,6 +67,7 @@ are wrapped in its GPU mutex; pass --no-guard to disable that.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import json
 import os
@@ -124,6 +125,7 @@ BOOL_OPTIONS = {
     "--guard",
     "--work-steal",
     "--cpu-steal",
+    "--pch",
     "--help",
     "-h",
 }
@@ -233,6 +235,7 @@ def parse_driver_args(argv):
         "max_gpu_preprocessed_bytes": 0,
         "work_steal": False,
         "steal_min_bytes": 65536,
+        "pch": False,
     }
     cl_args = []
     args = expand_response_files(list(argv))
@@ -321,6 +324,8 @@ def parse_driver_args(argv):
                 opts["guard"] = True
             elif arg in ("--work-steal", "--cpu-steal"):
                 opts["work_steal"] = True
+            elif arg == "--pch":
+                opts["pch"] = True
             elif arg in ("--help", "-h"):
                 opts["help"] = True
             continue
@@ -646,14 +651,134 @@ def run_gpu_tool(tool_path, cmd, timeout, opts, env):
         return run_tool(cmd, timeout, env=env, guard=True)
 
 
-def front_c_command(front_path, is_gpu, pre_path, c_path):
+def front_c_command(front_path, is_gpu, pre_path, c_path, pch_path=None):
     cmd = tool_command(front_path) + ([] if is_gpu else ["--cpu"])
+    if pch_path and not is_gpu:
+        cmd += ["--use-pch", pch_path]
     return cmd + ["--all", "--export-all", pre_path, c_path]
 
 
-def front_ir_command(front_path, is_gpu, bundle_path, pre_path):
+def front_ir_command(front_path, is_gpu, bundle_path, pre_path, pch_path=None):
     cmd = tool_command(front_path) + ([] if is_gpu else ["--cpu"])
+    if pch_path and not is_gpu:
+        cmd += ["--use-pch", pch_path]
     return cmd + ["--export-all", "--ir-bundle", bundle_path, pre_path]
+
+
+PCH_MAGIC = b"GXPCH001"
+
+
+def longest_common_prefix_len(paths):
+    """Length of the longest byte prefix shared by every file, streamed in chunks."""
+    handles = []
+    try:
+        for p in paths:
+            handles.append(open(p, "rb"))
+        total = 0
+        chunk = 1 << 20
+        while handles:
+            blocks = [f.read(chunk) for f in handles]
+            if any(not b for b in blocks):
+                break
+            base = blocks[0]
+            diff = len(base)
+            for b in blocks[1:]:
+                if b != base:
+                    n = min(len(base), len(b), diff)
+                    i = 0
+                    while i < n and base[i] == b[i]:
+                        i += 1
+                    if i < diff:
+                        diff = i
+            total += diff
+            if diff < len(base):
+                break
+        return total
+    finally:
+        for f in handles:
+            try:
+                f.close()
+            except OSError:
+                pass
+
+
+def pch_front_fingerprint(front_path):
+    h = hashlib.sha256()
+    h.update(PCH_MAGIC)
+    try:
+        with open(front_path, "rb") as f:
+            while True:
+                block = f.read(1 << 20)
+                if not block:
+                    break
+                h.update(block)
+    except OSError:
+        h.update(os.path.abspath(str(front_path)).encode("utf-8", "replace"))
+    return h.hexdigest()
+
+
+def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=False):
+    """Return a cached GXPCH001 path for prefix_bytes, or None on any PCH error."""
+    key = hashlib.sha256()
+    key.update(PCH_MAGIC)
+    key.update(hashlib.sha256(prefix_bytes).digest())
+    key.update(pch_front_fingerprint(front_path).encode("ascii"))
+    digest = key.hexdigest()
+    base_dir = opts.get("work_dir") or tempfile.gettempdir()
+    cache_dir = os.path.join(base_dir, "gpu2exe_pch_cache")
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+    except OSError:
+        return None
+    cache_path = os.path.join(cache_dir, "pch_" + digest[:32] + ".pch")
+    try:
+        if os.path.isfile(cache_path) and os.path.getsize(cache_path) >= len(PCH_MAGIC):
+            with open(cache_path, "rb") as f:
+                if f.read(len(PCH_MAGIC)) == PCH_MAGIC:
+                    return cache_path
+    except OSError:
+        pass
+    if not front_path:
+        return None
+    try:
+        os.makedirs(tmp_root, exist_ok=True)
+    except OSError:
+        return None
+    prefix_path = os.path.join(tmp_root, "prefix_" + digest[:16] + ".i")
+    tmp_pch = os.path.join(tmp_root, "pch_" + digest[:16] + ".tmp.%d" % os.getpid())
+    try:
+        with open(prefix_path, "wb") as f:
+            f.write(prefix_bytes)
+        cmd = tool_command(front_path) + ["--cpu", "--emit-pch", tmp_pch, prefix_path]
+        result = run_tool(cmd, opts["front_timeout"], env=env)
+        good = os.path.isfile(tmp_pch) and os.path.getsize(tmp_pch) >= len(PCH_MAGIC)
+        if good:
+            with open(tmp_pch, "rb") as f:
+                good = f.read(len(PCH_MAGIC)) == PCH_MAGIC
+        if result["rc"] == 0 and not result["timed_out"] and good:
+            os.replace(tmp_pch, cache_path)
+            if verbose:
+                print("gpu2exe-driver: PCH built %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)), file=sys.stderr)
+            return cache_path
+    except OSError:
+        pass
+    finally:
+        for p in (tmp_pch, prefix_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+    if verbose:
+        print("gpu2exe-driver: PCH emit failed; using normal frontend path", file=sys.stderr)
+    return None
+
+
+def read_prefix_bytes(path, limit):
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit)
+    except OSError:
+        return None
 
 
 def run_front_tool(front_path, is_gpu, cmd, opts, env):
@@ -1457,6 +1582,23 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
     tmp_root = opts.get("work_dir") or tempfile.gettempdir()
     os.makedirs(tmp_root, exist_ok=True)
     batch_root = tempfile.mkdtemp(prefix="gpu2exe_driver_batch_", dir=tmp_root)
+
+    def ensure_item_paths(item):
+        if item.get("tmp_dir"):
+            return item["tmp_dir"], item["pre"], item["c"], item["bundle"], item["gpu_obj"]
+        tmp_dir = tempfile.mkdtemp(prefix="gpu2exe_driver_", dir=tmp_root)
+        stem = "tu_%04d" % item["idx"]
+        pre_path = os.path.join(tmp_dir, stem + ".i")
+        c_path = os.path.join(tmp_dir, stem + ".c")
+        bundle_path = os.path.join(tmp_dir, stem + ".gxir")
+        gpu_obj = os.path.join(tmp_dir, stem + ".gpu.obj")
+        item.update({
+            "tmp_dir": tmp_dir, "pre": pre_path, "c": c_path,
+            "bundle": bundle_path, "gpu_obj": gpu_obj,
+            "preprocess_seconds": 0.0, "front_seconds": 0.0,
+            "pre_summary": "",
+        })
+        return tmp_dir, pre_path, c_path, bundle_path, gpu_obj
     normalized_flags = normalize_cl_flags(cl_info["flags"], opts["normalize_abi"])
     base_flags = list(cl_info["flags"])
     show_includes = cl_info["show_includes"]
@@ -1887,22 +2029,15 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         source = item["source"]
         record = item["record"]
         started = item["started"]
-        tmp_dir = tempfile.mkdtemp(prefix="gpu2exe_driver_", dir=tmp_root)
-        stem = "tu_%04d" % item["idx"]
-        pre_path = os.path.join(tmp_dir, stem + ".i")
-        c_path = os.path.join(tmp_dir, stem + ".c")
-        bundle_path = os.path.join(tmp_dir, stem + ".gxir")
-        gpu_obj = os.path.join(tmp_dir, stem + ".gpu.obj")
-        item.update({
-            "tmp_dir": tmp_dir, "pre": pre_path, "c": c_path,
-            "bundle": bundle_path, "gpu_obj": gpu_obj,
-            "preprocess_seconds": 0.0, "front_seconds": 0.0,
-            "pre_summary": "", "started": started,
-        })
+        tmp_dir, pre_path, c_path, bundle_path, gpu_obj = ensure_item_paths(item)
+        item["started"] = started
         gpu_fail_reason = ""
         gpu_fail_log = ""
         need_preprocess = kind == "cpp" or (kind == "c" and show_includes)
-        if need_preprocess:
+        if item.get("preprocess_done"):
+            gpu_fail_reason = item.get("pre_fail_reason", "")
+            gpu_fail_log = item.get("pre_fail_log", "")
+        elif need_preprocess:
             if cl_path is None:
                 gpu_fail_reason = "preprocess_cl_missing"
                 gpu_fail_log = "cl.exe not found for preprocessing"
@@ -1953,11 +2088,23 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                 gpu_fail_log = "front.cpu.exe not found"
             elif opts["direct_ir"]:
                 ir_front = front_gpu_path if use_gpu_front else front_path
-                cmd = front_ir_command(ir_front, use_gpu_front, bundle_path, pre_path)
+                pch_path = item.get("pch_path") if not use_gpu_front else None
+                cmd = front_ir_command(ir_front, use_gpu_front, bundle_path, pre_path, pch_path)
                 with memory_slot(max(300, int(pre_mb * 110))):
                     result = run_front_tool(ir_front, use_gpu_front, cmd, opts, env)
-                item["front_seconds"] = result["seconds"]
+                item["front_seconds"] = item.get("front_seconds", 0.0) + result["seconds"]
                 bundle_ok = os.path.isfile(bundle_path) and os.path.getsize(bundle_path) > 0
+                if pch_path and (result["timed_out"] or result["rc"] != 0 or not bundle_ok):
+                    record["pch_fallback"] = classify_front_failure(result, bundle_path, direct_ir=True)
+                    try:
+                        os.unlink(bundle_path)
+                    except OSError:
+                        pass
+                    cmd = front_ir_command(ir_front, use_gpu_front, bundle_path, pre_path, None)
+                    with memory_slot(max(300, int(pre_mb * 110))):
+                        result = run_front_tool(ir_front, use_gpu_front, cmd, opts, env)
+                    item["front_seconds"] += result["seconds"]
+                    bundle_ok = os.path.isfile(bundle_path) and os.path.getsize(bundle_path) > 0
                 if result["timed_out"] or result["rc"] != 0 or not bundle_ok:
                     reason = classify_front_failure(result, bundle_path, direct_ir=True)
                     if use_gpu_front:
@@ -2009,11 +2156,23 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     submit_gpu(item)
                     return
             else:
-                cmd = front_c_command(front_path, False, pre_path, c_path)
+                pch_path = item.get("pch_path")
+                cmd = front_c_command(front_path, False, pre_path, c_path, pch_path)
                 with memory_slot(max(300, int(pre_mb * 110))):
                     result = run_tool(cmd, opts["front_timeout"], env=env)
-                item["front_seconds"] = result["seconds"]
+                item["front_seconds"] = item.get("front_seconds", 0.0) + result["seconds"]
                 c_ok = os.path.isfile(c_path) and os.path.getsize(c_path) > 0
+                if pch_path and (result["timed_out"] or result["rc"] != 0 or not c_ok):
+                    record["pch_fallback"] = classify_front_failure(result, c_path)
+                    try:
+                        os.unlink(c_path)
+                    except OSError:
+                        pass
+                    cmd = front_c_command(front_path, False, pre_path, c_path, None)
+                    with memory_slot(max(300, int(pre_mb * 110))):
+                        result = run_tool(cmd, opts["front_timeout"], env=env)
+                    item["front_seconds"] += result["seconds"]
+                    c_ok = os.path.isfile(c_path) and os.path.getsize(c_path) > 0
                 if result["timed_out"] or result["rc"] != 0 or not c_ok:
                     gpu_fail_reason = classify_front_failure(result, c_path)
                     gpu_fail_log = result["log"]
@@ -2315,6 +2474,62 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         items.append(item)
 
     pool = ThreadPoolExecutor(max_workers=jobs)
+    pch_tmp_root = None
+    if opts.get("pch") and front_path is not None and not opts.get("gpu_front"):
+        candidates = [it for it in items if it["kind"] == "cpp" and not is_cpu_o2(it["source"], opts["cpu_o2"])]
+        if len(candidates) >= 2:
+            def pch_preprocess_task(item):
+                _tmp_dir, pre_path, _c, _b, _g = ensure_item_paths(item)
+                item["preprocess_done"] = True
+                item["pre_fail_reason"] = ""
+                item["pre_fail_log"] = ""
+                if cl_path is None:
+                    item["pre_fail_reason"] = "preprocess_cl_missing"
+                    item["pre_fail_log"] = "cl.exe not found for preprocessing"
+                    return
+                cmd = tool_command(cl_path) + ["/nologo", "/P", "/EP", "/Fi" + pre_path] + normalized_flags
+                if show_includes:
+                    cmd.append("/showIncludes")
+                cmd.append(item["source"])
+                with memory_slot(300):
+                    result = run_tool(cmd, opts["preprocess_timeout"], env=env)
+                item["preprocess_seconds"] = result["seconds"]
+                pre_exists = os.path.isfile(pre_path) and os.path.getsize(pre_path) > 0
+                if result["timed_out"]:
+                    item["pre_fail_reason"] = "preprocess_timeout"
+                    item["pre_fail_log"] = result["log"]
+                elif result["rc"] != 0 or not pre_exists:
+                    item["pre_fail_reason"] = "preprocess_fail"
+                    item["pre_fail_log"] = result["log"]
+                else:
+                    item["pre_summary"] = result["log"]
+            futs = [pool.submit(pch_preprocess_task, it) for it in candidates]
+            for fut in futs:
+                fut.result()
+            good = [it for it in candidates if not it.get("pre_fail_reason") and _safe_file_size(it.get("pre")) > 0]
+            max_pre = opts.get("max_gpu_preprocessed_bytes") or 0
+            if max_pre:
+                good = [it for it in good if _safe_file_size(it["pre"]) <= max_pre]
+            if len(good) >= 2:
+                common = longest_common_prefix_len([it["pre"] for it in good])
+                prefix = b""
+                if common > 0:
+                    data = read_prefix_bytes(good[0]["pre"], common)
+                    if data:
+                        cut = data.rfind(b"\n") + 1
+                        if cut > 0:
+                            prefix = data[:cut]
+                if prefix:
+                    try:
+                        pch_tmp_root = tempfile.mkdtemp(prefix="gpu2exe_pch_", dir=tmp_root)
+                        pch_path = build_cached_pch(prefix, front_path, opts, env, pch_tmp_root, opts.get("verbose"))
+                    except OSError:
+                        pch_path = None
+                    if pch_path:
+                        for it in good:
+                            if read_prefix_bytes(it["pre"], len(prefix)) == prefix:
+                                it["pch_path"] = pch_path
+                                it["pch_prefix_len"] = len(prefix)
     steal_thread = None
     if opts.get("work_steal") and cl_path is not None:
         steal_thread = threading.Thread(target=steal_worker_loop, daemon=True)
@@ -2355,6 +2570,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         for d in batch_dirs:
             shutil.rmtree(d, ignore_errors=True)
         shutil.rmtree(batch_root, ignore_errors=True)
+        if pch_tmp_root:
+            shutil.rmtree(pch_tmp_root, ignore_errors=True)
     return overall_rc[0]
 
 
@@ -2502,7 +2719,7 @@ def main(argv=None):
         print("gpu2exe-driver: no source files in compiler arguments", file=sys.stderr)
         return 2
 
-    if len(cl_info["sources"]) > 1 and opts.get("jobs", 1) > 1:
+    if len(cl_info["sources"]) > 1 and (opts.get("jobs", 1) > 1 or opts.get("pch")):
         return compile_many_parallel(cl_info["sources"], cl_info, opts, tools, env)
 
     overall = 0

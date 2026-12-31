@@ -130,11 +130,23 @@ def main():
         return 0
 
     if name in ("front", "front_gpu"):
+        fcfg = cfg.get(name) or {}
         if mode == "fail_parse":
             sys.stderr.write("fake.cpp:1: error: expected `;`\n")
             return 1
         if mode == "ir_gap":
             sys.stderr.write("ir-bundle: 2 lowering gap(s), 0 validation error(s)\n")
+            return 1
+        if "--emit-pch" in argv:
+            if fcfg.get("fail_emit_pch"):
+                sys.stderr.write("pch: fake emit failure\n")
+                return 1
+            out = argv[argv.index("--emit-pch") + 1]
+            pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(out).write_bytes(b"GXPCH001" + b"x" * 32)
+            return 0
+        if "--use-pch" in argv and fcfg.get("fail_use_pch"):
+            sys.stderr.write("pch: fake use failure\n")
             return 1
         if "--ir-bundle" in argv:
             bundle = argv[argv.index("--ir-bundle") + 1]
@@ -1016,6 +1028,153 @@ def main():
               and all((outdir / (n + ".obj")).is_file()
                       for n in ("bler_conditioner", "biggen", "plain")),
               (r.returncode, r.stderr, routes, cl))
+
+        # 32. --pch is opt-in and default off for multi-source C++ builds.
+        work = make_work(base, "pch_default_off")
+        (work / "p1.cpp").write_text("int p1() { return 1; }\n", encoding="utf-8")
+        (work / "p2.cpp").write_text("int p2() { return 2; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_default_off.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {}, driver_opts=["--jobs", "2"])
+        front = h.calls("front")
+        recs = h.read_state(state)
+        check("PCH disabled by default on multi-source build",
+              r.returncode == 0 and len(recs) == 2 and len(front) == 2
+              and all("--emit-pch" not in c["argv"] and "--use-pch" not in c["argv"] for c in front)
+              and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
+              (r.returncode, r.stderr, front))
+
+        # 33. --pch emits one cached snapshot, uses it for both TUs, and keeps /EP preprocessing.
+        work = make_work(base, "pch_on")
+        (work / "p1.cpp").write_text("int shared_p1() { return 1; }\n", encoding="utf-8")
+        (work / "p2.cpp").write_text("int shared_p2() { return 2; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_on.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--pch"])
+        cl = h.calls("cl")
+        front = h.calls("front")
+        recs = h.read_state(state)
+        emit = [c for c in front if "--emit-pch" in c["argv"]]
+        use = [c for c in front if "--use-pch" in c["argv"]]
+        cache_dir = h.tmp / "gpu2exe_pch_cache"
+        cached = list(cache_dir.glob("*.pch")) if cache_dir.is_dir() else []
+        cl_pre = [c for c in cl if "/P" in c["argv"]]
+        check("--pch emits one snapshot and uses it for both TUs",
+              r.returncode == 0 and len(recs) == 2 and len(emit) == 1 and len(use) == 2
+              and all(rec["route"] == "gpu_cpp" for rec in recs)
+              and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
+              (r.returncode, r.stderr, front, recs))
+        check("--pch preprocessing uses /P /EP and front gets --use-pch",
+              len(cl_pre) == 2 and all("/EP" in c["argv"] for c in cl_pre)
+              and all("--use-pch" in c["argv"] for c in use)
+              and all(c["argv"][c["argv"].index("--use-pch") + 1].endswith(".pch") for c in use),
+              (cl_pre, use))
+        check("--pch writes GXPCH001 cache entry",
+              len(cached) == 1 and cached[0].read_bytes().startswith(b"GXPCH001"),
+              cached)
+
+        # 34. A second identical build reuses the cached snapshot without --emit-pch.
+        outdir2 = work / "objs2"
+        outdir2.mkdir()
+        state2 = base / "pch_reuse.jsonl"
+        r = h.compile(work, state2,
+                      ["/nologo", "/c", "/Fo" + str(outdir2) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--pch"])
+        front = h.calls("front")
+        recs = h.read_state(state2)
+        emit = [c for c in front if "--emit-pch" in c["argv"]]
+        use = [c for c in front if "--use-pch" in c["argv"]]
+        check("--pch cache reuse skips emit and still uses snapshot",
+              r.returncode == 0 and len(recs) == 2 and len(emit) == 0 and len(use) == 2
+              and all((outdir2 / (n + ".obj")).is_file() for n in ("p1", "p2")),
+              (r.returncode, r.stderr, front, recs))
+
+        # 35. --emit-pch failure falls back to the normal frontend path.
+        shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+        work = make_work(base, "pch_emit_fail")
+        (work / "p1.cpp").write_text("int ef1() { return 1; }\n", encoding="utf-8")
+        (work / "p2.cpp").write_text("int ef2() { return 2; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_emit_fail.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {"front": {"fail_emit_pch": True}}, driver_opts=["--jobs", "2", "--pch"])
+        front = h.calls("front")
+        recs = h.read_state(state)
+        check("--pch emit failure falls back to normal frontend",
+              r.returncode == 0 and len(recs) == 2 and len([c for c in front if "--emit-pch" in c["argv"]]) == 1
+              and len([c for c in front if "--use-pch" in c["argv"]]) == 0
+              and len([c for c in front if "--all" in c["argv"]]) == 2
+              and all(rec["route"] == "gpu_cpp" for rec in recs)
+              and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
+              (r.returncode, r.stderr, front, recs))
+
+        # 36. --use-pch failure retries the TU without PCH and succeeds.
+        work = make_work(base, "pch_use_fail")
+        (work / "p1.cpp").write_text("int uf1() { return 1; }\n", encoding="utf-8")
+        (work / "p2.cpp").write_text("int uf2() { return 2; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_use_fail.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {"front": {"fail_use_pch": True}}, driver_opts=["--jobs", "2", "--pch"])
+        front = h.calls("front")
+        recs = h.read_state(state)
+        check("--use-pch failure falls back per TU to normal frontend",
+              r.returncode == 0 and len(recs) == 2
+              and len([c for c in front if "--use-pch" in c["argv"]]) == 2
+              and len([c for c in front if "--use-pch" not in c["argv"] and "--all" in c["argv"]]) == 2
+              and all(rec["route"] == "gpu_cpp" for rec in recs)
+              and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
+              (r.returncode, r.stderr, front, recs))
+
+        # 37. --pch composes with --direct-ir.
+        shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+        work = make_work(base, "pch_direct_ir")
+        (work / "p1.cpp").write_text("int di1() { return 1; }\n", encoding="utf-8")
+        (work / "p2.cpp").write_text("int di2() { return 2; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_direct_ir.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        recs = h.read_state(state)
+        use = [c for c in front if "--use-pch" in c["argv"] and "--ir-bundle" in c["argv"]]
+        check("--pch composes with --direct-ir bundles",
+              r.returncode == 0 and len(recs) == 2 and len(use) == 2
+              and len([c for c in front if "--emit-pch" in c["argv"]]) == 1
+              and all(rec["route"] == "gpu_direct_ir" for rec in recs)
+              and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
+              (r.returncode, r.stderr, front, recs))
+
+        # 38. --pch is skipped with GPU front (no --use-pch support there).
+        work = make_work(base, "pch_gpu_front")
+        (work / "p1.cpp").write_text("int gf1() { return 1; }\n", encoding="utf-8")
+        (work / "p2.cpp").write_text("int gf2() { return 2; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_gpu_front.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--pch", "--gpu-front"])
+        front_gpu = h.calls("front_gpu")
+        front = h.calls("front")
+        recs = h.read_state(state)
+        check("--pch skipped for GPU front builds",
+              r.returncode == 0 and len(recs) == 2 and len(front_gpu) == 2 and len(front) == 0
+              and all("--emit-pch" not in c["argv"] and "--use-pch" not in c["argv"] for c in front_gpu)
+              and all(rec["route"] == "gpu_cpp" for rec in recs),
+              (r.returncode, r.stderr, front_gpu, front, recs))
 
     failed = 0
     for name, ok, detail in results:
