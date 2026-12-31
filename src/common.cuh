@@ -120,22 +120,11 @@ inline size_t gpu_vram_budget_bytes() {
         size_t total = gpu_dev_info().vram_bytes;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b == 0) total_b = total;
-        if (total_b <= (6ULL << 30)) {
-            size_t cap = (5ULL << 29); // 2.5 GiB
-            if (free_b > (256ULL << 20)) {
-                size_t usable = free_b - (256ULL << 20);
-                if (usable < cap) cap = usable;
-            }
-            if (cap < (256ULL << 20)) cap = (256ULL << 20);
-            return cap;
-        }
+        // Derive the per-process budget from card capacity rather than a transient startup free_b
+        // snapshot, so concurrent processes or desktop apps cannot freeze a tiny false budget.
+        if (total_b <= (6ULL << 30)) return (5ULL << 29); // 2.5 GiB
         size_t cap = (total_b * 3ULL) / 4ULL;
-        if (free_b > (512ULL << 20)) {
-            size_t usable = free_b - (512ULL << 20);
-            if (usable < cap) cap = usable;
-        }
-        if (cap < (1ULL << 30)) cap = (1ULL << 30);
-        return cap;
+        return (cap < (1ULL << 30)) ? (1ULL << 30) : cap;
     }();
     return budget;
 }
@@ -146,26 +135,20 @@ inline bool gpu_low_vram() {
 
 inline bool gpu_vram_grow_check(size_t extra_bytes, const char* what) {
     if (extra_bytes == 0) return true;
+    size_t free_b = 0, total_b = 0;
+    bool have_info = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b != 0);
+    size_t card_total = have_info ? total_b : gpu_dev_info().vram_bytes;
+    // On cards with > 6 GiB VRAM, let cudaMalloc + CUDA_CHECK decide so compiles that succeed
+    // via Windows shared memory (or after another app frees VRAM) are never falsely rejected.
+    if (card_total > (6ULL << 30)) return true;
     size_t tracked = gpu_vram_tracked_bytes();
     size_t budget = gpu_vram_budget_bytes();
     bool over_budget = (extra_bytes > budget) || (tracked > budget - extra_bytes);
-    size_t free_b = 0, total_b = 0;
-    bool have_info = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b != 0);
-    bool low_vram_card = have_info && total_b <= (6ULL << 30);
-    // On low-VRAM WDDM cards let the driver fall back to shared memory for concurrent processes;
-    // the per-process budget above still keeps a single compile within 2.5 GiB.
-    bool over_free = have_info && !low_vram_card && (free_b < extra_bytes + (256ULL << 20));
-    if (over_budget || over_free) {
+    if (over_budget) {
         char msg[384];
-        if (over_budget) {
-            snprintf(msg, sizeof(msg),
-                     "GPU VRAM budget exceeded while growing %s (need %.1f MiB, tracked %.1f MiB, budget %.0f MiB); compile fewer files per wave (lower --batch-size)",
-                     what, extra_bytes / 1048576.0, tracked / 1048576.0, budget / 1048576.0);
-        } else {
-            snprintf(msg, sizeof(msg),
-                     "GPU VRAM exhausted while growing %s (need %.1f MiB, free %.1f MiB, budget %.0f MiB); compile fewer files per wave (lower --batch-size)",
-                     what, extra_bytes / 1048576.0, free_b / 1048576.0, budget / 1048576.0);
-        }
+        snprintf(msg, sizeof(msg),
+                 "GPU VRAM budget exceeded while growing %s (need %.1f MiB, tracked %.1f MiB, budget %.0f MiB); compile fewer files per wave (lower --batch-size)",
+                 what, extra_bytes / 1048576.0, tracked / 1048576.0, budget / 1048576.0);
         compile_fatal(msg);
         return false;
     }
