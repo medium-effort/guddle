@@ -44,13 +44,35 @@ def write_coff(path, empty=False, bad_magic=False):
     pathlib.Path(path).write_bytes(data)
 
 
+def append_log(log_path, record):
+    line = json.dumps(record) + "\n"
+    lock_path = log_path + ".lock"
+    try:
+        import msvcrt
+        with open(lock_path, "a+b") as lock_handle:
+            lock_handle.seek(0, os.SEEK_END)
+            if lock_handle.tell() == 0:
+                lock_handle.write(b"\0")
+                lock_handle.flush()
+            lock_handle.seek(0)
+            msvcrt.locking(lock_handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                with open(log_path, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+            finally:
+                lock_handle.seek(0)
+                msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+    except Exception:
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(line)
+
+
 def main():
     name = pathlib.Path(sys.argv[0]).stem
     argv = sys.argv[1:]
     log_path = os.environ.get("FAKE_TOOL_LOG")
     if log_path:
-        with open(log_path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"tool": name, "argv": argv, "cwd": os.getcwd()}) + "\n")
+        append_log(log_path, {"tool": name, "argv": argv, "cwd": os.getcwd()})
     cfg_path = os.environ.get("FAKE_TOOL_CONFIG")
     cfg = {}
     if cfg_path and os.path.isfile(cfg_path):
@@ -813,6 +835,187 @@ def main():
                       for rec in recs)
               and all((outdir / (n + ".obj")).is_file() for n in ("gp1", "gp2")),
               (r.returncode, r.stderr, recs, fg, fc, gpu))
+
+        # 25. Work-stealing flag parsing: default off, aliases, threshold validation.
+        import importlib.util
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            spec = importlib.util.spec_from_file_location("_driver_parse_test", str(DRIVER))
+            driver_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(driver_mod)
+        finally:
+            sys.path.remove(str(ROOT / "scripts"))
+        opts_default, _ = driver_mod.parse_driver_args(["/c", "x.c"])
+        opts_steal, _ = driver_mod.parse_driver_args(
+            ["--work-steal", "--steal-min-bytes", "123", "/c", "x.c"])
+        opts_alias, _ = driver_mod.parse_driver_args(["--cpu-steal", "/c", "x.c"])
+        bad_threshold = False
+        try:
+            driver_mod.parse_driver_args(["--steal-min-bytes", "nope", "/c", "x.c"])
+        except driver_mod.DriverError:
+            bad_threshold = True
+        check("Work-steal options parse with default off and aliases",
+              opts_default["work_steal"] is False and opts_default["steal_min_bytes"] == 65536
+              and opts_steal["work_steal"] is True and opts_steal["steal_min_bytes"] == 123
+              and opts_alias["work_steal"] is True and bad_threshold,
+              (opts_default, opts_steal, opts_alias, bad_threshold))
+
+        big_c = "int heavy(void) { return 21; }\n/*" + ("x" * 70000) + "*/\n"
+
+        # 26. Disabled default: heavy TU stays on the GPU batch without work-stealing.
+        work = make_work(base, "steal_disabled")
+        (work / "heavy.c").write_text(big_c, encoding="utf-8")
+        (work / "light.c").write_text("int light(void) { return 22; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "steal_disabled.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "heavy.c", "light.c"],
+                      {}, driver_opts=["--jobs", "2"])
+        gpu = h.calls("gpu2exe")
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        routes = {rec["tu"]: rec["route"] for rec in recs}
+        check("Work-steal disabled keeps heavy TU on GPU and calls no cl",
+              r.returncode == 0 and len(cl) == 0 and len(gpu) >= 1
+              and any("heavy.c" in g["argv"] for g in gpu)
+              and routes.get("heavy.c") == "gpu_c" and routes.get("light.c") == "gpu_c"
+              and all((outdir / (n + ".obj")).is_file() for n in ("heavy", "light")),
+              (r.returncode, r.stderr, cl, gpu, routes))
+
+        # 27. Idle CPU worker steals heavy C TU while GPU batches the light TUs.
+        work = make_work(base, "steal_c")
+        (work / "heavy.c").write_text(big_c, encoding="utf-8")
+        (work / "light_a.c").write_text("int light_a(void) { return 23; }\n", encoding="utf-8")
+        (work / "light_b.c").write_text("int light_b(void) { return 24; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "steal_c.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/",
+                       "heavy.c", "light_a.c", "light_b.c"],
+                      {}, driver_opts=["--jobs", "2", "--work-steal"])
+        gpu = h.calls("gpu2exe")
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        routes = {rec["tu"]: rec for rec in recs}
+        cl_argv = cl[0]["argv"] if cl else []
+        check("Idle CPU worker steals heavy TU and compiles with cl",
+              r.returncode == 0 and len(recs) == 3 and len(cl) == 1
+              and routes.get("heavy.c", {}).get("route") == "cpu_steal"
+              and routes.get("heavy.c", {}).get("status") == "CPU_STEAL"
+              and routes.get("heavy.c", {}).get("reason") == "work_steal"
+              and routes.get("light_a.c", {}).get("route") == "gpu_c"
+              and routes.get("light_b.c", {}).get("route") == "gpu_c"
+              and "/c" in cl_argv and "heavy.c" in cl_argv
+              and all((outdir / (n + ".obj")).is_file()
+                      for n in ("heavy", "light_a", "light_b")),
+              (r.returncode, r.stderr, routes, cl, gpu))
+        check("Stolen TU is excluded from GPU batch inputs",
+              len(gpu) >= 1 and all("heavy.c" not in g["argv"] for g in gpu),
+              gpu)
+        s = h.summary(state)
+        sv = h.summary(state, extra=["--verbose"])
+        check("Summary reports CPU-steal count, TUs and verbose route",
+              s.returncode == 0 and "CPU-steal 1" in s.stdout
+              and "CPU-steal TUs: heavy.c" in s.stdout
+              and "[cpu_steal] heavy.c" in sv.stdout, (s.stdout, sv.stdout))
+
+        # 28. --cpu-steal alias steals heavy C++ TU using source-size heuristic.
+        work = make_work(base, "steal_cpp")
+        (work / "heavy.cpp").write_text(big_c, encoding="utf-8")
+        (work / "light.cpp").write_text("int light_cpp() { return 25; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "steal_cpp.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       "heavy.cpp", "light.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--cpu-steal"])
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        routes = {rec["tu"]: rec for rec in recs}
+        heavy_cl = [c["argv"] for c in cl if "heavy.cpp" in c["argv"] and "/c" in c["argv"]]
+        check("--cpu-steal alias steals heavy C++ TU after frontend",
+              r.returncode == 0 and len(recs) == 2
+              and routes.get("heavy.cpp", {}).get("route") == "cpu_steal"
+              and routes.get("light.cpp", {}).get("route") == "gpu_cpp"
+              and len(heavy_cl) == 1 and "/P" not in heavy_cl[0]
+              and all((outdir / (n + ".obj")).is_file() for n in ("heavy", "light")),
+              (r.returncode, r.stderr, routes, cl))
+
+        # 29. Stolen CPU compile failure retries GPU once without re-stealing.
+        work = make_work(base, "steal_retry")
+        (work / "heavy.c").write_text(big_c, encoding="utf-8")
+        (work / "light.c").write_text("int light(void) { return 26; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "steal_retry.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "heavy.c", "light.c"],
+                      {"cl": {"mode": "fail_parse"}},
+                      driver_opts=["--jobs", "2", "--work-steal"])
+        cl = h.calls("cl")
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        routes = {rec["tu"]: rec for rec in recs}
+        check("Failed stolen cl compile retries GPU and succeeds",
+              r.returncode == 0 and len(recs) == 2
+              and routes.get("heavy.c", {}).get("route") == "gpu_c"
+              and routes.get("light.c", {}).get("route") == "gpu_c"
+              and len(cl) == 1 and len(gpu) >= 1
+              and any("heavy.c" in g["argv"] for g in gpu),
+              (r.returncode, r.stderr, routes, cl, gpu))
+
+        # 30. GPU failure fallback still works alongside stolen CPU TU.
+        work = make_work(base, "steal_fb")
+        (work / "heavy.c").write_text(big_c, encoding="utf-8")
+        (work / "broken.c").write_text("int broken(void) { return 27; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "steal_fb.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "heavy.c", "broken.c"],
+                      {"gpu2exe": {"fail_names": ["broken.c"]}},
+                      driver_opts=["--jobs", "2", "--work-steal"])
+        recs = h.read_state(state)
+        routes = {rec["tu"]: rec for rec in recs}
+        check("Stolen TU success and GPU failure fallback coexist",
+              r.returncode == 0 and len(recs) == 2
+              and routes.get("heavy.c", {}).get("route") == "cpu_steal"
+              and routes.get("broken.c", {}).get("route") == "msvc_fallback"
+              and routes.get("broken.c", {}).get("reason") == "gpu2exe_failed"
+              and all((outdir / (n + ".obj")).is_file() for n in ("heavy", "broken")),
+              (r.returncode, r.stderr, routes))
+
+        # 31. Work-steal keeps CPU_O2 and max-gpu-c-bytes routing intact.
+        work = make_work(base, "steal_o2_cap")
+        (work / "bler_conditioner.cpp").write_text(big_c, encoding="utf-8")
+        (work / "biggen.cpp").write_text(big_c, encoding="utf-8")
+        (work / "plain.c").write_text("int plain(void) { return 28; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "steal_o2_cap.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       "bler_conditioner.cpp", "biggen.cpp", "plain.c"],
+                      {}, driver_opts=["--jobs", "2", "--work-steal",
+                                       "--max-gpu-c-bytes", "5"])
+        recs = h.read_state(state)
+        routes = {rec["tu"]: rec for rec in recs}
+        cl = h.calls("cl")
+        o2_cl = [c["argv"] for c in cl
+                 if "bler_conditioner.cpp" in c["argv"] and "/O2" in c["argv"]]
+        check("Work-steal respects CPU_O2 and max-gpu-c-bytes routing",
+              r.returncode == 0 and len(recs) == 3
+              and routes.get("bler_conditioner.cpp", {}).get("route") == "cpu_o2"
+              and routes.get("biggen.cpp", {}).get("route") == "msvc_fallback"
+              and routes.get("biggen.cpp", {}).get("reason") == "front_c_too_large"
+              and routes.get("plain.c", {}).get("route") == "gpu_c"
+              and len(o2_cl) == 1
+              and all((outdir / (n + ".obj")).is_file()
+                      for n in ("bler_conditioner", "biggen", "plain")),
+              (r.returncode, r.stderr, routes, cl))
 
     failed = 0
     for name, ok, detail in results:

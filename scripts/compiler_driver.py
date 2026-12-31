@@ -36,6 +36,15 @@ MSVC fallback (default 0 = no cap, full GPU coverage). --max-gpu-preprocessed-by
 skips frontend+GPU entirely for C++ TUs whose preprocessed .i exceeds N bytes
 (also default 0 = no cap).
 
+Optional heterogeneous CPU+GPU work-stealing (--work-steal or --cpu-steal,
+default off): when multi-source --jobs workers are idle, they can claim
+large/heavy GPU-pending TUs from the shared queue and compile them with cl.exe
+in parallel while the GPU wave processes the rest. A TU is considered heavy
+when its source, preprocessed or generated-C size is at least --steal-min-bytes
+(default 65536). Stolen TUs are recorded with route cpu_steal; if their cl.exe
+compile fails the TU is retried once on the GPU without being stealable again.
+CPU_O2_TUS, fallback and the max-gpu-*-bytes caps keep their normal behavior.
+
 Per-TU outcomes are appended to a shared JSONL state file (default
 <TEMP>/gpu2exe_driver/state.jsonl, see --state-file / GPU2EXE_DRIVER_STATE).
 Run the driver with --summary at the end of the build to print counts,
@@ -96,6 +105,7 @@ VALUE_OPTIONS = {
     "--gpu-batch-size",
     "--max-gpu-c-bytes",
     "--max-gpu-preprocessed-bytes",
+    "--steal-min-bytes",
 }
 BOOL_OPTIONS = {
     "--fallback-msvc",
@@ -112,6 +122,8 @@ BOOL_OPTIONS = {
     "--no-default-cpu-o2",
     "--no-guard",
     "--guard",
+    "--work-steal",
+    "--cpu-steal",
     "--help",
     "-h",
 }
@@ -219,6 +231,8 @@ def parse_driver_args(argv):
         "gpu_batch_size": 64,
         "max_gpu_c_bytes": 0,
         "max_gpu_preprocessed_bytes": 0,
+        "work_steal": False,
+        "steal_min_bytes": 65536,
     }
     cl_args = []
     args = expand_response_files(list(argv))
@@ -267,6 +281,11 @@ def parse_driver_args(argv):
                     opts["max_gpu_preprocessed_bytes"] = max(0, int(value))
                 except ValueError:
                     raise DriverError("option %s needs an integer, got %r" % (arg, value))
+            elif arg == "--steal-min-bytes":
+                try:
+                    opts["steal_min_bytes"] = max(0, int(value))
+                except ValueError:
+                    raise DriverError("option %s needs an integer, got %r" % (arg, value))
             elif arg.startswith("--") and arg.endswith("timeout"):
                 try:
                     seconds = float(value)
@@ -300,6 +319,8 @@ def parse_driver_args(argv):
                 opts["guard"] = False
             elif arg == "--guard":
                 opts["guard"] = True
+            elif arg in ("--work-steal", "--cpu-steal"):
+                opts["work_steal"] = True
             elif arg in ("--help", "-h"):
                 opts["help"] = True
             continue
@@ -1419,6 +1440,13 @@ def _driver_gpu_stem(path):
     return p[start:]
 
 
+def _safe_file_size(path):
+    try:
+        return int(os.path.getsize(path))
+    except (OSError, TypeError, ValueError):
+        return 0
+
+
 def compile_many_parallel(sources, cl_info, opts, tools, env):
     """Compile several sources from one cl invocation with parallel CPU work and GPU batch waves."""
     from concurrent.futures import ThreadPoolExecutor
@@ -1481,10 +1509,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         if rc and not overall_rc[0]:
             overall_rc[0] = rc
 
-    def submit_cpu(fn, *fn_args):
-        with cond:
-            state["cpu"] += 1
-
+    def make_cpu_wrapper(fn, fn_args):
         def wrapped():
             try:
                 fn(*fn_args)
@@ -1495,8 +1520,14 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     state["cpu"] -= 1
                     cond.notify_all()
 
+        return wrapped
+
+    def submit_cpu(fn, *fn_args):
+        with cond:
+            state["cpu"] += 1
+
         try:
-            pool.submit(wrapped)
+            pool.submit(make_cpu_wrapper(fn, fn_args))
         except Exception:
             with cond:
                 state["cpu"] -= 1
@@ -1505,6 +1536,23 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
 
     def submit_gpu(item):
         item["_gpu_done"] = False
+        if opts.get("work_steal"):
+            item["tu_bytes"] = max(
+                [int(item.get("source_bytes") or 0)]
+                + [
+                    _safe_file_size(item.get(key))
+                    for key in ("pre", "c", "bundle")
+                    if item.get(key)
+                ]
+            )
+            if (
+                not item.get("steal_retry")
+                and cl_path is not None
+                and item["tu_bytes"] >= int(opts.get("steal_min_bytes", 0))
+            ):
+                item["stealable"] = True
+            else:
+                item["stealable"] = False
         with cond:
             state["gpu"] += 1
             gpu_queue.append(item)
@@ -1755,6 +1803,84 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             c_size = 0
         item["batchable"] = c_size <= 65536
         submit_gpu(item)
+
+    def requeue_gpu_after_steal(item):
+        item["steal_retry"] = True
+        item["stealable"] = False
+        with cond:
+            state["gpu"] += 1
+            gpu_queue.append(item)
+            cond.notify_all()
+
+    def compile_steal_task(item):
+        record = item["record"]
+        obj_abs = item["obj_abs"]
+        source = item["source"]
+        started = item["started"]
+        pre_s = item.get("preprocess_seconds", 0.0)
+        front_s = item.get("front_seconds", 0.0)
+        gpu_s = item.get("gpu2exe_seconds", 0.0)
+        gpu_total = round(pre_s + front_s + gpu_s, 3)
+        if cl_path is None:
+            if gpu_path is not None and not item.get("steal_retry"):
+                requeue_gpu_after_steal(item)
+                return
+            message = "gpu2exe-driver: cl.exe not found for stolen TU %s" % item["tu_display"]
+            lock_print(message)
+            record.update({
+                "route": "failed", "status": "COMPILE_FAIL", "reason": "cl_missing",
+                "seconds": {"total": round(time.perf_counter() - started, 3), "cl": 0.0},
+            })
+            append_record(state_file, record)
+            set_failure(1)
+            cleanup_item(item)
+            return
+        prepare_obj(obj_abs)
+        cmd = tool_command(cl_path) + ["/nologo", "/c"] + normalized_flags
+        if show_includes:
+            cmd.append("/showIncludes")
+        cmd += ["/Fo" + obj_abs, source]
+        with memory_slot(500):
+            result = run_tool(cmd, opts["cl_timeout"], env=env)
+        with print_lock:
+            forward_cl_output(result)
+        ok, _, _ = coff_check(obj_abs)
+        elapsed = round(time.perf_counter() - started, 3)
+        cl_seconds = round(result["seconds"], 3)
+        if result["rc"] == 0 and ok:
+            record.update({
+                "route": "cpu_steal", "status": "CPU_STEAL", "reason": "work_steal",
+                "tu_bytes": item.get("tu_bytes", 0),
+                "seconds": {
+                    "total": elapsed, "gpu": gpu_total,
+                    "preprocess": round(pre_s, 3), "front": round(front_s, 3),
+                    "gpu2exe": round(gpu_s, 3), "cl": cl_seconds,
+                },
+            })
+            append_record(state_file, record)
+            cleanup_item(item)
+            return
+        cl_reason = "cl_timeout" if result["timed_out"] else "cl_failed"
+        if result["rc"] == 0 and not ok:
+            cl_reason = "cl_bad_object"
+        if gpu_path is not None and not item.get("steal_retry"):
+            requeue_gpu_after_steal(item)
+            return
+        record.update({
+            "route": "failed", "status": "COMPILE_FAIL", "reason": cl_reason,
+            "tu_bytes": item.get("tu_bytes", 0),
+            "seconds": {
+                "total": elapsed, "gpu": gpu_total,
+                "preprocess": round(pre_s, 3), "front": round(front_s, 3),
+                "gpu2exe": round(gpu_s, 3), "cl": cl_seconds,
+            },
+            "cl_reason": cl_reason,
+        })
+        append_record(state_file, record)
+        lock_print("gpu2exe-driver: %s: work-steal CPU compile failed (%s)"
+                   % (item["tu_display"], cl_reason))
+        set_failure(result["rc"] if result["rc"] else 1)
+        cleanup_item(item)
 
     def preprocess_front_task(item):
         kind = item["kind"]
@@ -2026,6 +2152,31 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         else:
             success_gpu_item(item, item["gpu_obj"], gpu_s)
 
+    def dispatch_gpu_items(items):
+        groups = []
+        batch_groups = {}
+        for it in items:
+            if it.get("mode") == "from_ir":
+                groups.append(it)
+            else:
+                key = tuple(it.get("extra_flags", ()))
+                batch_groups.setdefault(key, []).append(it)
+        for it in groups:
+            try:
+                process_from_ir_item(it)
+            except Exception:
+                traceback.print_exc()
+                if not it.get("_gpu_done"):
+                    fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0)
+        for group in batch_groups.values():
+            try:
+                process_batch_group(group)
+            except Exception:
+                traceback.print_exc()
+                for it in group:
+                    if not it.get("_gpu_done"):
+                        fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0)
+
     def gpu_worker_loop():
         while True:
             with cond:
@@ -2035,29 +2186,108 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     return
                 items = list(gpu_queue)
                 gpu_queue.clear()
-            groups = []
-            batch_groups = {}
-            for it in items:
-                if it.get("mode") == "from_ir":
-                    groups.append(it)
-                else:
-                    key = tuple(it.get("extra_flags", ()))
-                    batch_groups.setdefault(key, []).append(it)
-            for it in groups:
-                try:
-                    process_from_ir_item(it)
-                except Exception:
-                    traceback.print_exc()
-                    if not it.get("_gpu_done"):
-                        fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0)
-            for group in batch_groups.values():
-                try:
-                    process_batch_group(group)
-                except Exception:
-                    traceback.print_exc()
-                    for it in group:
-                        if not it.get("_gpu_done"):
-                            fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0)
+            dispatch_gpu_items(items)
+
+    def claim_gpu_chunk(prefer_nonsteal=True):
+        if not gpu_queue:
+            return []
+        eligible = (
+            [it for it in gpu_queue if not it.get("stealable")]
+            if prefer_nonsteal
+            else list(gpu_queue)
+        )
+        if not eligible:
+            eligible = list(gpu_queue)
+        seed = eligible[0]
+        if seed.get("mode") == "from_ir" or not seed.get("batchable", True):
+            chunk = [seed]
+        else:
+            flags = tuple(seed.get("extra_flags", ()))
+            chunk = []
+            for it in eligible:
+                if it.get("mode") == "from_ir" or not it.get("batchable", True):
+                    continue
+                if tuple(it.get("extra_flags", ())) != flags:
+                    continue
+                chunk.append(it)
+                if len(chunk) >= batch_limit:
+                    break
+        ids = {id(it) for it in chunk}
+        kept = [it for it in gpu_queue if id(it) not in ids]
+        gpu_queue.clear()
+        gpu_queue.extend(kept)
+        return chunk
+
+    def gpu_worker_loop_steal():
+        while True:
+            with cond:
+                while not gpu_queue and not state["stop"]:
+                    cond.wait()
+                if not gpu_queue and state["stop"]:
+                    return
+                if (
+                    cl_path is not None
+                    and steal_thread is not None
+                    and steal_thread.is_alive()
+                    and all(it.get("stealable") for it in gpu_queue)
+                ):
+                    deadline = time.perf_counter() + 0.5
+                    while (
+                        gpu_queue
+                        and all(it.get("stealable") for it in gpu_queue)
+                        and not state["stop"]
+                        and state["cpu"] < jobs
+                        and time.perf_counter() < deadline
+                    ):
+                        cond.wait(0.05)
+                if not gpu_queue:
+                    if state["stop"]:
+                        return
+                    continue
+                chunk = claim_gpu_chunk(prefer_nonsteal=True)
+            if not chunk:
+                continue
+            dispatch_gpu_items(chunk)
+
+    def steal_worker_loop():
+        while True:
+            item = None
+            with cond:
+                while True:
+                    if state["stop"]:
+                        return
+                    if state["cpu"] < jobs and gpu_queue:
+                        candidates = [
+                            (idx, it)
+                            for idx, it in enumerate(gpu_queue)
+                            if it.get("stealable")
+                        ]
+                        if candidates:
+                            idx, item = max(
+                                candidates,
+                                key=lambda pair: int(pair[1].get("tu_bytes") or 0),
+                            )
+                            kept = [
+                                it for j, it in enumerate(gpu_queue) if j != idx
+                            ]
+                            gpu_queue.clear()
+                            gpu_queue.extend(kept)
+                            state["gpu"] -= 1
+                            state["cpu"] += 1
+                            cond.notify_all()
+                            break
+                    cond.wait(0.05)
+            wrapped = make_cpu_wrapper(compile_steal_task, (item,))
+            try:
+                pool.submit(wrapped)
+            except Exception:
+                traceback.print_exc()
+                with cond:
+                    state["cpu"] -= 1
+                    state["gpu"] += 1
+                    item["stealable"] = False
+                    gpu_queue.append(item)
+                    cond.notify_all()
 
     items = []
     for idx, source in enumerate(sources):
@@ -2078,11 +2308,19 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             "preprocess_seconds": 0.0,
             "front_seconds": 0.0,
             "pre_summary": "",
+            "source_bytes": _safe_file_size(source),
+            "tu_bytes": 0,
+            "stealable": False,
         }
         items.append(item)
 
     pool = ThreadPoolExecutor(max_workers=jobs)
-    gpu_thread = threading.Thread(target=gpu_worker_loop, daemon=True)
+    steal_thread = None
+    if opts.get("work_steal") and cl_path is not None:
+        steal_thread = threading.Thread(target=steal_worker_loop, daemon=True)
+        steal_thread.start()
+    gpu_loop = gpu_worker_loop_steal if opts.get("work_steal") else gpu_worker_loop
+    gpu_thread = threading.Thread(target=gpu_loop, daemon=True)
     gpu_thread.start()
     try:
         for item in items:
@@ -2111,6 +2349,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             state["stop"] = True
             cond.notify_all()
         gpu_thread.join()
+        if steal_thread is not None:
+            steal_thread.join()
         pool.shutdown(wait=True)
         for d in batch_dirs:
             shutil.rmtree(d, ignore_errors=True)
@@ -2137,6 +2377,7 @@ def print_summary(state_file, verbose=False, stream=None):
     gpu_dir = counts.get("gpu_direct_ir", 0)
     gpu_total = gpu_c + gpu_cpp + gpu_dir
     cpu_o2 = counts.get("cpu_o2", 0)
+    cpu_steal = counts.get("cpu_steal", 0)
     fallback = counts.get("msvc_fallback", 0)
     failed = counts.get("failed", 0)
     total_seconds = 0.0
@@ -2150,9 +2391,10 @@ def print_summary(state_file, verbose=False, stream=None):
             cl_seconds += float(seconds.get("cl", 0.0))
         except (TypeError, ValueError):
             pass
+    steal_text = (" | CPU-steal %d" % cpu_steal) if cpu_steal else ""
     header = (
         "gpu2exe hybrid driver summary: %d TUs | GPU %d (C %d, C++ %d, direct-IR %d) | "
-        "CPU-O2 %d | MSVC fallback %d | failed %d | total %.2fs (GPU %.2fs, CPU %.2fs)"
+        "CPU-O2 %d%s | MSVC fallback %d | failed %d | total %.2fs (GPU %.2fs, CPU %.2fs)"
         % (
             len(recs),
             gpu_total,
@@ -2160,6 +2402,7 @@ def print_summary(state_file, verbose=False, stream=None):
             gpu_cpp,
             gpu_dir,
             cpu_o2,
+            steal_text,
             fallback,
             failed,
             total_seconds,
@@ -2185,6 +2428,9 @@ def print_summary(state_file, verbose=False, stream=None):
     o2_tus = sorted(rec.get("tu", "?") for rec in recs if rec.get("route") == "cpu_o2")
     if o2_tus:
         print("  CPU-O2 TUs: " + _join_names(o2_tus), file=stream)
+    steal_tus = sorted(rec.get("tu", "?") for rec in recs if rec.get("route") == "cpu_steal")
+    if steal_tus:
+        print("  CPU-steal TUs: " + _join_names(steal_tus), file=stream)
     failed_tus = sorted(
         "%s (%s)" % (rec.get("tu", "?"), rec.get("reason", "unknown"))
         for rec in recs
