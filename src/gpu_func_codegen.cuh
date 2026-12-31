@@ -11,7 +11,11 @@
 // All per-function mutable tables live in a VRAM FuncScratch workspace
 // (zero large stack arrays -> tiny CUDA stack, handles giant functions like sqlite3VdbeExec!).
 
-static constexpr uint32_t FC_MAX_LOCALS   = 2048;
+static constexpr int      FC_MAX_DEPTH      = 256; // parser recursion budget
+static constexpr int      MAX_CALL_ARGS     = 32;
+static constexpr uint32_t FC_MAX_CALL_NEST  = 48;
+static constexpr uint32_t FC_MAX_BIN_NEST   = 64;
+static constexpr uint32_t FC_MAX_LOCALS     = 2048;
 static constexpr uint32_t FC_MAX_SCOPES   = 64;
 static constexpr uint32_t FC_MAX_BREAKS   = 1024;
 static constexpr uint32_t FC_MAX_CONTS    = 512;
@@ -119,6 +123,32 @@ struct SymCacheEntry {
     uint32_t pad;
 };
 
+// Recursive expression-parser frames live in the per-worker VRAM scratch, not the 48 KiB device stack.
+struct ArgSlot {
+    uint32_t tid;
+    int32_t  rbp_off;
+    uint8_t  cls_lo, cls_hi, n_eb; // for structs <= 16B
+    bool     is_agg_mem;
+};
+
+struct BinFrame {
+    uint8_t  kind;   // 0 = pending binary op (prec >= 3), 1 = opened non-cast '('
+    uint8_t  op;     // kind==0: binary op
+    uint8_t  prec;   // kind==0: operator precedence
+    uint8_t  flags;  // kind==0: bit0=lfloat, bit1=lhs_in_imm; kind==1: saved a.overflow
+    uint32_t u0;     // kind==0: decayed ltid;     kind==1: saved cur.end
+    uint32_t u1;     // kind==0: push_ir_pos;      kind==1: outer_rp
+    uint32_t u2;     // kind==0: after_push_pos;   kind==1: in_s
+    uint32_t u3;     // kind==0: push_rel_s;       kind==1: ir_s
+    int64_t  imm;    // kind==0: constant LHS val; kind==1: (save_la << 32) | rel_s
+};
+
+struct NestGuard {
+    uint32_t* p;
+    __device__ __forceinline__ explicit NestGuard(uint32_t& c) : p(&c) { ++c; }
+    __device__ __forceinline__ ~NestGuard() { --(*p); }
+};
+
 struct FuncScratch {
     // Hot per-function prefix (~6 KB contiguous -> L1D/L2 resident for 99% of functions!)
     int16_t           local_hash[256];
@@ -149,6 +179,11 @@ struct FuncScratch {
     char              asm_inst[8192];
     DeclScratch       dscr;
     FuncProf          prof_buf;
+    // Recursive parser frames (moved off the CUDA thread stack to keep deep expressions safe)
+    ArgSlot           call_args[FC_MAX_CALL_NEST][MAX_CALL_ARGS];
+    BinFrame          bin_frames[FC_MAX_BIN_NEST][16];
+    uint32_t          call_nest;
+    uint32_t          bin_nest;
 };
 
 // Expression result metadata
@@ -1448,7 +1483,8 @@ struct FuncCompilerT {
 
     // Skip one balanced C statement (for dead-branch elimination on constant `if (0)` / `if (1)`)!
     __device__ __noinline__ void skip_dead_stmt(int depth = 0) {
-        if (depth > 128 || cur.pos >= cur.end) return;
+        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return; }
+        if (cur.pos >= cur.end) return;
         uint8_t k = cur.kind();
         if (k == TK_SEMI) { cur.pos++; return; }
         if (k == TK_LBRACE) { cur.skip_balanced(TK_LBRACE, TK_RBRACE); return; }
@@ -2205,6 +2241,8 @@ struct FuncCompilerT {
     // Emit function call! `fn_val` has either callee function type or fn-ptr type;
     // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
     __device__ __noinline__ ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth) {
+        if (sc->call_nest >= FC_MAX_CALL_NEST) { syntax_error(FN_ERR_SYNTAX, cur.pos); return {TID_I32, false, 0, 0}; }
+        NestGuard call_guard(sc->call_nest);
         // Skip calls to empty `[static inline] void foo(...) {}` (`is_inline_asm == 3`) when args have no side effects!
         // Prevents references to undefined linker symbols like `__retpoline_sites` / `__cfi_sites` passed to disabled stubs!
         if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
@@ -2257,16 +2295,8 @@ struct FuncCompilerT {
             ret_slot = alloc_stack(env->types[rtid].size, env->types[rtid].align);
         }
 
-        // Parse and evaluate arguments right-to-left? No, evaluate left-to-right into temp stack slots
-        // so nested calls inside arguments NEVER collide!
-        static constexpr int MAX_CALL_ARGS = 32;
-        struct ArgSlot {
-            uint32_t tid;
-            int32_t  rbp_off;
-            uint8_t  cls_lo, cls_hi, n_eb; // for structs <= 16B
-            bool     is_agg_mem;
-        };
-        ArgSlot args[MAX_CALL_ARGS];
+        // Parse and evaluate arguments left-to-right into temp stack slots so nested calls never collide.
+        ArgSlot* args = sc->call_args[sc->call_nest - 1];
         int nargs = 0;
         int32_t f_before_args = frame_used;
         bool any_arg_expr_alloc = false;
@@ -2554,7 +2584,7 @@ struct FuncCompilerT {
 
     // Evaluate lvalue address into RAX (does NOT dereference final object!)
     __device__ __noinline__ ExprVal gen_addr(int depth) {
-        if (depth > 128) return {TID_I32, true, 0, 0};
+        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return {TID_I32, true, 0, 0}; }
         uint8_t k = cur.kind();
         if (k == TK_STAR) {
             cur.pos++;
@@ -2740,7 +2770,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ ExprVal gen_primary(int depth) {
-        if (depth > 128) return {TID_I32, false, 0, 0};
+        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return {TID_I32, false, 0, 0}; }
         uint8_t k = cur.kind();
 
         if (k == TK_INT) {
@@ -3634,7 +3664,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ ExprVal gen_unary(int depth) {
-        if (depth > 128) return {TID_I32, false, 0, 0};
+        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return {TID_I32, false, 0, 0}; }
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth + 1); }
 
@@ -4648,21 +4678,11 @@ struct FuncCompilerT {
         }
     }
 
-    struct BinFrame {
-        uint8_t  kind;   // 0 = pending binary op (prec >= 3), 1 = opened non-cast '('
-        uint8_t  op;     // kind==0: binary op
-        uint8_t  prec;   // kind==0: operator precedence
-        uint8_t  flags;  // kind==0: bit0=lfloat, bit1=lhs_in_imm; kind==1: saved a.overflow
-        uint32_t u0;     // kind==0: decayed ltid;     kind==1: saved cur.end
-        uint32_t u1;     // kind==0: push_ir_pos;      kind==1: outer_rp
-        uint32_t u2;     // kind==0: after_push_pos;   kind==1: in_s
-        uint32_t u3;     // kind==0: push_rel_s;       kind==1: ir_s
-        int64_t  imm;    // kind==0: constant LHS val; kind==1: (save_la << 32) | rel_s
-    };
-
     // Iterative non-recursive binary + parenthesized expression parser with direct imm/leaf emission & const folding!
     __device__ __noinline__ ExprVal gen_binop(int min_prec, int depth) {
-        BinFrame stk[16];
+        if (sc->bin_nest >= FC_MAX_BIN_NEST) { syntax_error(FN_ERR_SYNTAX, cur.pos); return {TID_I32, false, 0, 0}; }
+        NestGuard bin_guard(sc->bin_nest);
+        BinFrame* stk = sc->bin_frames[sc->bin_nest - 1];
         int sp = 0;
         uint32_t lhs_tok_s = cur.pos;
         uint32_t clause_tok_s = cur.pos;
@@ -4956,7 +4976,9 @@ struct FuncCompilerT {
                             bool is_and = (cur.kind() == TK_LAND);
                             cur.pos++;
                             uint32_t j_sc = emit_branch_cond(ty_decay(*env, lhs.type_id), is_and);
+                            branch_depth++;
                             ExprVal rv = gen_binop(is_and ? 3 : 2, depth + 1);
+                            branch_depth--;
                             uint32_t j_sc2 = emit_branch_cond(ty_decay(*env, rv.type_id), is_and);
                             a.mov_ri32(RAX, is_and ? 1 : 0);
                             uint32_t j_end = a.jmp_rel32();
@@ -5019,7 +5041,9 @@ struct FuncCompilerT {
                     need_bool_norm = false;
                     uint32_t j_false = emit_branch_cond(ltid, true);
                     clause_tok_s = cur.pos;
+                    branch_depth++;
                     ExprVal rhs = gen_binop(prec + 1, depth + 1);
+                    branch_depth--;
                     uint32_t j_false2 = emit_branch_cond(ty_decay(*env, rhs.type_id), true);
                     a.mov_ri32(RAX, 1);
                     uint32_t j_end = a.jmp_rel32();
@@ -5072,7 +5096,9 @@ struct FuncCompilerT {
                     need_bool_norm = false;
                     uint32_t j_true = emit_branch_cond(ltid, false);
                     clause_tok_s = cur.pos;
+                    branch_depth++;
                     ExprVal rhs = gen_binop(prec + 1, depth + 1);
+                    branch_depth--;
                     uint32_t j_true2 = emit_branch_cond(ty_decay(*env, rhs.type_id), false);
                     a.mov_ri32(RAX, 0);
                     uint32_t j_end = a.jmp_rel32();
@@ -5243,14 +5269,18 @@ struct FuncCompilerT {
         if (cur.kind() == TK_COLON) {
             tv = c;
         } else {
+            branch_depth++;
             tv = gen_expr(depth + 1);
+            branch_depth--;
         }
         uint32_t ttid = ty_decay(*env, tv.type_id);
         cur.match(TK_COLON);
 
         uint32_t j_end = a.jmp_rel32();
         a.patch_branch(j_false, a.pos);
+        branch_depth++;
         ExprVal fv = gen_cond(depth + 1);
+        branch_depth--;
         uint32_t ftid = ty_decay(*env, fv.type_id);
 
         uint32_t res_tid = ttid;
@@ -5550,7 +5580,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
-        if (depth > 128) return;
+        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return; }
         // Strip C99 compound literal prefix `(raw_spinlock_t){...}` and parenthesized `((kernel_cap_t){...})`!
         // ONLY when initializing an aggregate/array AND the compound literal is the ENTIRE initializer (no trailing `.field` or binary ops!).
         const TypeRec& t = env->types[tid];
@@ -7679,7 +7709,8 @@ struct FuncCompilerT {
     // ---- Statement Codegen ----
     __device__ __noinline__ void gen_stmt(int depth) {
         stmt_terminated = false;
-        if (depth > 128 || cur.pos >= cur.end) return;
+        if (depth > FC_MAX_DEPTH) { if (cur.pos < cur.end) syntax_error(FN_ERR_SYNTAX, cur.pos); return; }
+        if (cur.pos >= cur.end) return;
         while (cur.kind() == TK_EXTENSION) cur.pos++;
         uint8_t k = cur.kind();
 
@@ -8296,6 +8327,8 @@ struct FuncCompilerT {
         ret_tid = ft.base;
         frame_used = 0;
         max_frame_used = 0;
+        sc->call_nest = 0;
+        sc->bin_nest = 0;
         num_locals = num_ltypedefs = scope_depth = num_breaks = num_conts = num_cases = 0;
         switch_depth = loop_depth = num_labels = num_gotos = num_rets = 0;
         sret_rbp_off = rsa_rbp_off = 0;
