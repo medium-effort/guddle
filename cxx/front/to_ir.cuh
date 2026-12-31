@@ -435,7 +435,7 @@ private:
                     if (is_export_var(I)) {
                         const Ent& e = D->ent[(uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK)];
                         std::string nm = msvc_name(e, I, true);
-                        if (!nm.empty()) { s.name = nm; s.flags = 3 | (is_weak_def(I) ? 4 : 0); }
+                        if (!nm.empty()) { s.name = nm; s.flags = 3 | (is_weak_def(I) ? 4 : 0) | ((e.dll & 1) ? 8 : 0); }
                         else { s.flags = 1; }
                     } else {
                         s.flags = 1;
@@ -453,7 +453,7 @@ private:
                         else if (is_export_fn(I)) {
                             const Ent& e = D->ent[(uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK)];
                             std::string nm = msvc_name(e, I, false);
-                            if (!nm.empty()) { s.name = nm; s.flags = 3 | (is_weak_def(I) ? 4 : 0); }
+                            if (!nm.empty()) { s.name = nm; s.flags = 3 | (is_weak_def(I) ? 4 : 0) | ((e.dll & 1) ? 8 : 0); }
                             else { s.flags = 1; }
                         } else {
                             s.flags = 1;

@@ -60,7 +60,7 @@ struct DevArena {
 
 struct ElfSym {
     std::string name;
-    uint8_t bind = 0, type = 0;
+    uint8_t bind = 0, type = 0, other = 0;
     uint16_t shndx = 0;
     uint64_t value = 0, size = 0;
     uint32_t orig = 0xFFFFFFFFu;
@@ -157,6 +157,7 @@ bool build_elf(const std::vector<BSymbol>& syms,
                 if (fj < 0) { err = "ir-bundle: defined function symbol has no lowered code: " + s.name; return false; }
                 e.shndx = 1; e.value = jobs[(size_t)fj].code_off; e.size = jobs[(size_t)fj].code_len;
                 e.bind = (s.flags & 4) ? 2 : ((s.flags & 2) ? 1 : 0);
+                e.other = (s.flags & 1 && (s.flags & 8)) ? 0x80u : 0u;
             } else {
                 e.shndx = 0; e.bind = 1;
             }
@@ -169,6 +170,7 @@ bool build_elf(const std::vector<BSymbol>& syms,
                 e.size = s.kind == 2 ? s.bytes.size() : (s.size ? s.size : 1);
                 if (s.kind == 2 && s.bytes.empty()) e.size = 1;
                 e.bind = (s.flags & 4) ? 2 : ((s.flags & 2) ? 1 : 0);
+                e.other = (s.flags & 1 && (s.flags & 8)) ? 0x80u : 0u;
             }
         } else if (s.kind == 3) { // SYM_LIBRARY
             e.type = 2; e.shndx = 0; e.bind = 1;
@@ -178,7 +180,7 @@ bool build_elf(const std::vector<BSymbol>& syms,
         if (e.bind == 0) local_syms.push_back(e); else global_syms.push_back(e);
     }
     std::vector<ElfSym> all_syms;
-    all_syms.push_back(ElfSym{ "", 0, 0, 0, 0, 0, 0xFFFFFFFFu });
+    all_syms.push_back(ElfSym{ "", 0, 0, 0, 0, 0, 0, 0xFFFFFFFFu });
     for (auto& e : local_syms) all_syms.push_back(e);
     uint32_t first_global = (uint32_t)all_syms.size();
     for (auto& e : global_syms) all_syms.push_back(e);
@@ -285,7 +287,7 @@ bool build_elf(const std::vector<BSymbol>& syms,
         const ElfSym& s = all_syms[i];
         put32(symtab_bytes, sym_name_off[i]);
         put8(symtab_bytes, (uint8_t)((s.bind << 4) | (s.type & 15)));
-        put8(symtab_bytes, 0);
+        put8(symtab_bytes, s.other);
         put16(symtab_bytes, s.shndx);
         put64(symtab_bytes, s.value);
         put64(symtab_bytes, s.size);
