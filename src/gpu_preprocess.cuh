@@ -269,13 +269,24 @@ struct PpDepLog {
 };
 
 __device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     uint32_t v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#else
+    uint32_t v = *((volatile const uint32_t*)p);
+    __threadfence();
+    return v;
+#endif
 }
 
 __device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v));
+#else
+    __threadfence();
+    *((volatile uint32_t*)p) = v;
+#endif
 }
 
 struct PpTuState {
@@ -9268,7 +9279,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                     }
                     uint32_t bkey   = active ? b : (0x80000000u | lane);
-                    uint32_t same_b = __match_any_sync(0xFFFFFFFFu, bkey);
+                    uint32_t same_b = gpu_warp_match_any(0xFFFFFFFFu, bkey);
                     uint32_t lt_m   = (1u << lane) - 1u;
                     bool dup_b      = active && ((same_b & lt_m) != 0u);
                     uint32_t bad_m  = __ballot_sync(0xFFFFFFFFu, (!active) || bad_def || dup_b);
@@ -9372,7 +9383,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                         // Intra-batch hash-bucket collision check via Ampere __match_any_sync!
                         uint32_t bkey   = is_def ? b : (0x80000000u | lane);
-                        uint32_t same_b = __match_any_sync(0xFFFFFFFFu, bkey);
+                        uint32_t same_b = gpu_warp_match_any(0xFFFFFFFFu, bkey);
                         uint32_t lt_m   = (1u << lane) - 1u;
                         bool dup_b      = is_def && ((same_b & lt_m) != 0u);
                         uint32_t bad_m  = __ballot_sync(0xFFFFFFFFu, (lane >= run) || bad_def || dup_b);
@@ -11680,13 +11691,16 @@ struct PpDevBuf {
         size_t bytes = count * sizeof(T);
         if (bytes == 0) bytes = 16;
         if (bytes > cap) {
-            if (ptr) CUDA_CHECK(cudaFree(ptr));
+            size_t extra = bytes - cap;
+            gpu_vram_grow_check(extra, "GpuPpCache");
+            if (ptr) { CUDA_CHECK(cudaFree(ptr)); gpu_vram_track_release(cap); }
             CUDA_CHECK(cudaMalloc(&ptr, bytes));
+            gpu_vram_track_alloc(bytes);
             cap = bytes;
         }
         return (T*)ptr;
     }
-    void release() { if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; } }
+    void release() { if (ptr) { cudaFree(ptr); gpu_vram_track_release(cap); ptr = nullptr; cap = 0; } }
 };
 
 // Two-stage miss deduplication + TRUE super-heavy-first LPT bucketing (top ~1% stragglers launch at t=0.00ms!)
@@ -11837,10 +11851,10 @@ struct GpuPpCache {
         if (!e0) {
             CUDA_CHECK(cudaEventCreate(&e0));
             gpu_prefer_max_l1(k_vfs_fold_tmpl_ifs);
-            cudaFuncSetAttribute(k_pp_skeleton_fast, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(k_pp_skeleton, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(k_pp_fast_resolve, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(k_pp_expand_misses, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+            gpu_set_smem_carveout(k_pp_skeleton_fast, 100);
+            gpu_set_smem_carveout(k_pp_skeleton, 100);
+            gpu_set_smem_carveout(k_pp_fast_resolve, 100);
+            gpu_set_smem_carveout(k_pp_expand_misses, 50);
         }
         if (!e1) CUDA_CHECK(cudaEventCreate(&e1));
     }
@@ -12730,9 +12744,13 @@ inline void run_gpu_preprocessor(
     CUDA_CHECK(cudaMemcpy(&total_pp_bytes, d_cout_off + total_chunks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
 
     if (total_pp_bytes + 64u > ts.src_cap) {
-        if (ts.d_src) cudaFree(ts.d_src);
-        ts.src_cap = total_pp_bytes + (total_pp_bytes >> 3) + 65536u;
+        uint64_t want_cap = (uint64_t)total_pp_bytes + ((uint64_t)total_pp_bytes >> 3) + 65536ULL;
+        if (want_cap > 0xFFFFFFFFu) want_cap = 0xFFFFFFFFu;
+        gpu_vram_grow_check((size_t)want_cap > ts.src_cap ? (size_t)want_cap - ts.src_cap : (size_t)want_cap, "Preprocessed source");
+        if (ts.d_src) { cudaFree(ts.d_src); gpu_vram_track_release(ts.src_cap); }
+        ts.src_cap = (uint32_t)want_cap;
         CUDA_CHECK(cudaMalloc(&ts.d_src, ts.src_cap));
+        gpu_vram_track_alloc(ts.src_cap);
     }
     ts.src_size = total_pp_bytes;
 
