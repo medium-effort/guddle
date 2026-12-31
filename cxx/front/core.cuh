@@ -72,6 +72,7 @@ struct Ent {
     i32 parent, ns;     // enclosing class and namespace, or -1
     i32 child, sib;     // class members in order
     u32 aux;            // enumerator: its enum, and npar counts from `init`; variable or function specialization: its '<'
+    u32 req;            // requires-clause token after `requires`, 0 = none
     u32 win;            // first alignas(...) token of this declaration, 0 = none
     u8 align;           // __declspec(align(N)) on this declaration, 0 = none
     u8 dll;             // __declspec(dllexport) on this declaration

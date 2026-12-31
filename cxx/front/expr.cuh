@@ -247,6 +247,31 @@
         }
         return 0;
     }
+    NI bool cmp_category(bool partial, u32& out) {
+        const i32 st = find(GLOBAL, H("std")); if (st < 0) return false;
+        const Name n = in_ns(en(st).sub, partial ? H("partial_ordering") : H("strong_ordering"), true);
+        if (n.kind != N_TYPE) return false; out = nocv(n.t); return true;
+    }
+    NI Val spaceship(const Val& l, const Val& r, u32 at) {
+        const u32 a = nocv(l.t), b0 = nocv(r.t);
+        const bool fl = is_float(a) || is_float(b0);
+        if (!(is_arith(a) || (is_enum(a) && !(en((i32)ty(a).a).flags & F_SCOPED))) || !(is_arith(b0) || (is_enum(b0) && !(en((i32)ty(b0).a).flags & F_SCOPED)))) return err(at, "operator on this type"), none();
+        u32 cat = 0; if (!cmp_category(fl, cat)) return err(at, "the comparison category type is missing"), none();
+        const i32 d = def_of(cat); if (d < 0) return err(at, "class without a definition"), none();
+        const i32 fm = next_field(en(d).child); if (fm < 0) return err(at, "comparison category without a value"), none();
+        const u32 ft = var_type(field_name(fm, cat)); if (!ft) return none();
+        u32 lv = value(l), rv = value(r), pre = 0;
+        if (lv && !pure_(lv)) { const u32 w = hidden(nocv(l.t)); pre = comma(pre, assign(use(w), lv)); lv = use(w); }
+        if (rv && !pure_(rv)) { const u32 w = hidden(nocv(r.t)); pre = comma(pre, assign(use(w), rv)); rv = use(w); }
+        const u32 lt = node(X_BIN, K_BOOL, lv, rv, '<');
+        const u32 gt = node(X_BIN, K_BOOL, lv, rv, '>');
+        u32 sel = node(X_COND, ft, lt, num(ft, -1), node(X_COND, ft, gt, num(ft, 1), num(ft, 0)));
+        if (fl) { const u32 eq = node(X_BIN, K_BOOL, lv, rv, P2('=', '=')); sel = node(X_COND, ft, lt, num(ft, -1), node(X_COND, ft, gt, num(ft, 1), node(X_COND, ft, eq, num(ft, 0), num(ft, -128)))); }
+        const u32 h = node(X_HOLE, cat); Val fv = made(ft, 0, sel);
+        const u32 c = build(node(X_FIELD, ft, h, (u32)fm), ft, &fv, 1, 1, at);
+        if (bad) return none();
+        return made(cat, 0, node(X_INIT, cat, comma(pre, c), h));
+    }
     // An operator on classes or enums: finds the operator function. Returns false if the built-in one must be used.
     NI bool overloaded(u64 op, const Val* a, int n, const Scope& s, u32 at, Val& out, bool post = false) {
         bool any = false; for (int i = 0; i < n; i++) any |= a[i].t && (is_class(a[i].t) || is_enum(a[i].t)); if (!any || bad) return false; for (int i = 0; i < n; i++) if (a[i].t && ty(a[i].t).dep) { out = unknown(); return true; }
@@ -259,6 +284,14 @@
         if (jf) { if (f.amb) { err(at, "ambiguous operator"); return true; } out = call_fn(f, nullptr, b, nb, at, false); return true; }
         if (!bad && !stopped() && op == P2('!', '=')) { // C++20 rewritten candidate: a != b uses operator==
             Val z; if (overloaded(P2('=', '='), a, n, s, at, z)) { if (bad) return true; const Val t = truth(z, at); if (bad) return true; out = val(K_BOOL, !t.v, t.known); if (emit && !t.known) out.n = node(X_UN, K_BOOL, value(t), 0, '!'); return true; }
+        }
+        if (!bad && !stopped() && n == 2 && (op == '<' || op == '>' || op == P2('<', '=') || op == P2('>', '='))) { // C++20 rewritten candidate: a < b uses (a <=> b) < 0
+            Val z; if (overloaded(P3('<', '=', '>'), a, n, s, at, z)) {
+                if (bad) return true;
+                Val zero = val(K_INT, 0); zero.lit = true; const Val pair[2] = { z, zero }; Val cmp;
+                if (overloaded(op, pair, 2, s, at, cmp)) { if (bad) return true; out = cmp; return true; }
+                if (z.t && !ty(z.t).dep && !is_class(z.t)) { out = arith(z, zero, op, 9, at); return true; }
+            }
         }
         return false;
     }
@@ -311,6 +344,7 @@
     NI Val arith(Val l, Val r, u64 op, int pr, u32 at) {
         l = scalar(l, at); if (bad) return none(); r = scalar(r, at); if (bad) return none();
         const u32 a = nocv(l.t), b = nocv(r.t); const bool pa = is_ptr(a), pb = is_ptr(b), cmp = pr == 8 || pr == 9; Val z;
+        if (op == P3('<', '=', '>') && !pa && !pb && a != K_NULLPTR && b != K_NULLPTR) return spaceship(l, r, at);
         if (ty(a).k == K_MEMPTR || ty(b).k == K_MEMPTR) { const u32 t = ty(a).k == K_MEMPTR && rank(r, a, false) >= 0 ? a : b; if (pr != 8 || ty(t).k != K_MEMPTR) { err(at, "operator on this type"); return none(); } const Val x = cvt(l, t, at), y = cvt(r, t, at); if (bad) return none(); z = val(K_BOOL, (x.v == y.v) == (op == P2('=', '=')), x.known && y.known); if (!z.known) z.n = node(X_BIN, K_BOOL, value(x), value(y), (u32)op); return z; }
         if (l.cat == 4 || r.cat == 4) { err(at, "comparing functions is not supported yet"); return none(); }
         if (pa || pb || a == K_NULLPTR || b == K_NULLPTR) {
@@ -362,7 +396,7 @@
     NI Val named(const Name& n, const Val* obj, u32& p, const Scope& s, u32 at, bool direct, bool adl) { // a variable, member or function that was found
         if (n.kind == N_DEP) { while (isp(p, '(') && p != stop) p = tk(p).match + 1; return unknown(); }
         if (n.kind == N_VAL) { if (ty(n.t).k == K_TPARAM) { Val v{ n.t, 3, false, 0 }; return v; } if (ty(n.t).k != K_VALUE) return unknown(); return val(ty(n.t).a, ty(n.t).val); }
-        if ((n.kind == N_ENT || n.kind == N_TMPL) && n.e >= 0 && en(n.e).kind == E_CONCEPT) return val(K_BOOL, 1, true); // concept-ids are treated as satisfied while requirements are not evaluated
+        if ((n.kind == N_ENT || n.kind == N_TMPL) && n.e >= 0 && en(n.e).kind == E_CONCEPT) return val(K_BOOL, concept_ok_args(n.e, n.args)); // concept-ids are evaluated
         const bool f = (n.kind == N_ENT || n.kind == N_TMPL) && en(n.e).kind == E_FUNC; if (n.kind != N_ENT && !f) { err(at, "this name is not a value"); return none(); }
         if (!f) {
             const Ent& x = en(n.e); if (x.kind == E_VAR && x.parent >= 0 && !(x.flags & F_STATIC) && n.cls) { if (obj) return field(*obj, n, at); if (!self) { if (emit || cst) { err(at, "no object for this member"); return none(); } const Val o = made(n.cls, 1, 0); return field(o, n, at); } const Val o = this_obj(); return field(o, n, at); }
@@ -491,9 +525,60 @@
         } else { n = name(p, s); if (bad) return none(); }
         if (n.kind == N_NONE) { err(at, "this name is not declared"); return none(); } const Val r = named(n, nullptr, p, s, at, !simple, simple); return bad ? none() : postfix(p, s, r);
     }
+    NI Val requires_expr(u32& p, const Scope& s) { // requires (params) { requirements }
+        const u32 at = p; p++; const u32 save_locals = locals; const int pk = packi;
+        const bool em = emit, cs = cst; emit = false; cst = true;
+        if (isp(p, '(')) {
+            const u32 e = tk(p).match; u32 q = p + 1;
+            while (q < e && !bad) {
+                const u32 qe = arg_end(q, e); u32 r = q, nm = 0; const u32 t0 = specs(r, s);
+                u32 t = 0; if (t0 && !bad) t = declarator(r, t0, s, nm);
+                if (t && !bad && nm) local(nm, param_type(t), LF_PARAM);
+                bad = 0; msg = 0; q = qe + (isp(qe, ',') ? 1 : 0);
+            }
+            if (isp(p, '(')) p = tk(p).match + 1;
+        }
+        bool ok = true;
+        if (!isp(p, '{')) { emit = em; cst = cs; locals = save_locals; packi = pk; return val(K_BOOL, true); }
+        const u32 e = tk(p).match; p++;
+        while (p < e && !bad && ok) {
+            if (isp(p, ';')) { p++; continue; }
+            if (isp(p, '{')) { // compound requirement { expression } [noexcept] [-> type-constraint]
+                const u32 ce = tk(p).match; u32 q = p + 1;
+                const u32 sb = bad; const char* sm = msg; bad = 0;
+                const u32 ps = stop; stop = ce; const Val v = expr(q, s, 1); stop = ps; (void)v;
+                const bool good = !bad && q == ce; bad = sb; msg = sm;
+                if (!good) { ok = false; p = ce + 1; break; }
+                p = ce + 1; if (isk(p, h_noexcept)) p++;
+                if (isp(p, ARROW)) p++;
+                if (p < e && !isp(p, ';')) p = past(p, ';');
+                if (p < e && isp(p, ';')) p++; else if (p == e) break;
+            } else if (isk(p, h_typename)) { // type requirement typename T::name;
+                p++; u32 q = p; const u32 sb = bad; const char* sm = msg; bad = 0;
+                const u32 t = ptype(q, s); const bool good = t && !bad && isp(q, ';');
+                bad = sb; msg = sm; if (!good) { ok = false; p = past(p, ';'); if (p < e && isp(p, ';')) p++; break; }
+                p = q + 1;
+            } else if (isk(p, h_requires)) { // nested requirement requires constraint-expression;
+                p++; const u32 semi = past(p, ';'); const u32 sb = bad; const char* sm = msg; bad = 0;
+                const u32 ps = stop; stop = semi; Val v = expr(p, s, 0); stop = ps;
+                bool good = !bad && p == semi;
+                if (good) { const bool em2 = emit, cs2 = cst; emit = false; cst = true; v = truth(v, at); emit = em2; cst = cs2; if (!bad && v.known && !v.v) good = false; }
+                bad = sb; msg = sm; if (!good) { ok = false; p = semi; if (p < e && isp(p, ';')) p++; break; }
+                p = semi; if (p < e && isp(p, ';')) p++;
+            } else { // simple requirement expression;
+                const u32 semi = past(p, ';'); const u32 sb = bad; const char* sm = msg; bad = 0;
+                const u32 ps = stop; stop = semi; u32 q = p; const Val v = expr(q, s, 1); stop = ps; (void)v;
+                const bool good = !bad && q == semi; bad = sb; msg = sm;
+                if (!good) { ok = false; p = semi; if (p < e && isp(p, ';')) p++; break; }
+                p = semi; if (p < e && isp(p, ';')) p++;
+            }
+        }
+        emit = em; cst = cs; locals = save_locals; packi = pk; p = e + 1;
+        return val(K_BOOL, ok);
+    }
     NI Val unary(u32& p, const Scope& s) {
         const u32 at = p; const Tok& T = tk(p); if (low()) { err(p, "nested too deeply"); return none(); }
-        if (isk(p, h_requires)) { const u32 q = cx_skip_requires(*this, p); if (q == p) { err(p, "requires expression expected"); return none(); } p = q; return postfix(p, s, val(K_BOOL, 1, true)); }
+        if (isk(p, h_requires)) { const Val v = requires_expr(p, s); return postfix(p, s, v); }
         if (isk(p, H("typeid"))) { const Val v = typeid_(p, s); return bad ? none() : postfix(p, s, v); }
         if (isk(p, H("__uuidof"))) { const Val v = win_uuidof(p, s); return bad ? none() : postfix(p, s, v); }
         if (isp(p, '[')) { const Val v = lambda_(p, s); return bad ? none() : postfix(p, s, v); }

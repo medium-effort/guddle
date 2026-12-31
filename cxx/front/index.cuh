@@ -177,21 +177,23 @@ struct Index : Core {
         }
         if (isp(p, '{')) { c.name = alias; c.h = mix(0xA0A0, p); if (tk(p).attr) c.bits = tk(p).attr; if (tk(p).align > c.align) c.align = tk(p).align; }
         else {
-            u32 owner = 0;
+            i32 owner = -1; bool ns_owner = false; u64 ns_scope = w.scope;
             while (isid(p) && isp(p + 1, COLONS)) {
-                const u64 sc = owner ? en((i32)owner).sub : w.scope;
-                i32 f = -1; for (i32 i = find(sc, tk(p).h); i >= 0; i = en(i).next) if (en(i).kind == E_CLASS) { f = i; break; }
-                if (f < 0) { owner = 0; while (isid(p) && isp(p + 1, COLONS)) p += 2; break; }
-                owner = (u32)f; p += 2;
+                const u64 sc = owner >= 0 ? en(owner).sub : ns_scope;
+                i32 f = -1; for (i32 i = find(sc, tk(p).h); i >= 0; i = en(i).next) if (en(i).kind == E_CLASS || en(i).kind == E_NS) { f = i; break; }
+                if (f >= 0) { owner = f; ns_owner = en(f).kind == E_NS; ns_scope = en(f).sub; }
+                else { owner = -1; ns_owner = true; ns_scope = mix(sc, tk(p).h); }
+                p += 2;
             }
             if (!isid(p)) return key;
             if (tk(p).adj & 2) c.flags |= F_ALIGNED; if (tk(p).align > c.align) c.align = tk(p).align; if (tk(p).attr) c.bits = tk(p).attr;
             c.name = p; c.h = tk(p).h; p++;
             if (isp(p, '<')) { const u32 a = angles(p); if (!a) return key; c.kind = E_SPEC; c.decl = p; p = a; }
             if (isk(p, h_final) && !isp(p + 1, ';')) { c.flags |= F_FINAL; p++; }
-            if (owner) {
-                w.scope = en((i32)owner).sub; w.parent = (i32)owner; i32 last = -1;
-                for (i32 ch = en((i32)owner).child; ch >= 0; ch = en(ch).sib) last = ch;
+            if (ns_owner) { w.scope = ns_scope; w.parent = -1; if (owner >= 0) w.ns = owner; w.last = -1; }
+            else if (owner >= 0) {
+                w.scope = en(owner).sub; w.parent = owner; i32 last = -1;
+                for (i32 ch = en(owner).child; ch >= 0; ch = en(ch).sib) last = ch;
                 w.last = last;
             }
         }
@@ -257,11 +259,11 @@ struct Index : Core {
         if (isk(p, h_template)) {
             if (!isp(p + 1, '<')) return past(p, ';') + 1; // explicit instantiation
             p = tparams(p + 1, e.tp0, e.ntp);
-            if (isk(p, h_requires)) p = cx_skip_clause(*this, p + 1);
+            if (isk(p, h_requires)) { if (!e.req) e.req = p + 1; p = cx_skip_clause(*this, p + 1); }
             if (isk(p, h_template)) { // member template of a class template defined outside its class: outer and inner template headers
                 if (!isp(p + 1, '<')) return past(p, ';') + 1;
                 u32 t0 = 0, n = 0; p = tparams(p + 1, t0, n); e.ntp += n;
-                if (isk(p, h_requires)) p = cx_skip_clause(*this, p + 1);
+                if (isk(p, h_requires)) { if (!e.req) e.req = p + 1; p = cx_skip_clause(*this, p + 1); }
             }
             e.flags |= e.ntp ? F_TEMPLATE : F_FULLSPEC;
         }

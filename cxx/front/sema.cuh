@@ -161,13 +161,17 @@ struct Sema : Index {
         return -1;
     }
     NI u32 tp_kind(i32 e, u32 i) const { return tp_concept(e, i) >= 0 ? 0 : tp(e, i).kind; }
+    NI bool concept_ok_args(i32 c, u32 args) { // check a concept-id with its template arguments
+        const Ent& ce = en(c); if (!ce.init) return true;
+        if (ce.ntp) { if (!args || ln(args) != ce.ntp) return true; for (u32 i = 0; i < ce.ntp; i++) if (tp(c, i).pack) return true; }
+        const u32 sb = bad; const char* sm = msg; bad = 0; const Keep k = outside(true);
+        u32 rp = ce.init; const Val v = constant(rp, Scope{ ce.ntp ? c : -1, args, 0, ce.ns }, 1);
+        back(k); const bool ok = !bad && v.known ? v.v != 0 : true; const bool stop = stopped(); bad = sb; msg = sm; return stop ? true : ok;
+    }
     NI bool concept_ok(i32 c, u32 arg) { // check a single-parameter concept-id; unsupported constraints stay satisfied
         const Ent& ce = en(c); if (!ce.init || ce.ntp > 1) return true;
-        List32 a(*this, true); u32 na = 0;
-        if (ce.ntp == 1) { const TPar& cp = tp(c, 0); if (cp.kind != 0 || cp.pack) return true; a[0] = arg; na = 1; }
-        const u32 sb = bad; const char* sm = msg; bad = 0; const Keep k = outside(true);
-        u32 p = ce.init; const Val v = constant(p, Scope{ ce.ntp ? c : -1, na ? mklist(a, na) : 0, 0, ce.ns }, 1);
-        back(k); const bool ok = !bad && v.known ? v.v != 0 : true; bad = sb; msg = sm; return ok;
+        if (ce.ntp == 1) { const TPar& cp = tp(c, 0); if (cp.kind != 0 || cp.pack) return true; return concept_ok_args(c, mklist(&arg, 1)); }
+        return concept_ok_args(c, 0);
     }
     NI bool param(i32 e, u32 args, u64 h, Name& n) { // is h a template parameter of e?
         if (e < 0 || !args || !h) return false;
@@ -340,6 +344,12 @@ struct Sema : Index {
                 ok = unify_list(P, args_, b); for (u32 j = 0; j < x.ntp && ok; j++) if (!b[j]) { if (tp(i, j).pack) b[j] = mk(K_PACK, 0, 0, mklist(b, 0)); else ok = false; }
                 for (u32 j = 0; j < x.ntp && ok; j++) if (tp_kind(i, j) == 1) { b[j] = to_param(i, j, b, cls); ok = b[j] != 0; }
                 if (ok) { a = mklist(b, x.ntp); s.ta = a; p = spec_args(i); u32 Q = args(p, s); if (Q) Q = bind(e, Q, cls, p); ok = Q == args_ && !bad; } // fill in and compare: this is where SFINAE happens
+            }
+            if (ok && x.req) { const u32 cb = bad; const char* cm = msg; bad = 0; u32 rq = x.req; const Val v = constant(rq, Scope{ x.ntp ? i : -1, a, cls, x.ns }, 1); ok = !bad && v.known ? v.v != 0 : true; bad = cb; msg = cm; if (stopped()) return e; }
+            if (ok) for (u32 j = 0; j < x.ntp && !bad; j++) {
+                const i32 c = tp_concept(i, j); if (c < 0 || !b[j]) continue;
+                if (ty(b[j]).k == K_PACK) { const u32 l = ty(b[j]).list; for (u32 q = 0; q < ln(l); q++) if (!concept_ok(c, li(l, q))) { ok = false; break; } }
+                else if (!concept_ok(c, b[j])) ok = false;
             }
             bad = sb; msg = sm; if (!ok) continue;
             if (best >= 0 && P == bestp) { if (!x.body || en(best).body) continue; } // declared more than once: the one with a body counts, in whatever order the threads added them

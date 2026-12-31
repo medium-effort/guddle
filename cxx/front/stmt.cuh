@@ -391,8 +391,16 @@
         }
     }
     NI void dtor_end(Chain& c, u32 cls) { // after the body: the fields and bases, last one first
-        const i32 d = def_of(cls); if (en(d).flags & F_UNION) return; i32 f[64]; int n = 0; for (i32 m = next_field(en(d).child); m >= 0; m = next_field(en(m).sib)) { if (n >= 64) { err(1, "too many fields"); return; } f[n++] = m; }
-        while (n-- > 0 && !bad) { const u32 t = var_type(field_name(f[n], nocv(cls))); if (!t) return; if (isref(t)) continue; const u32 k = destroy(node(X_FIELD, t, me(), (u32)f[n]), t, false); if (k) add(c, node(S_EXPR, 0, k)); }
+        const i32 d = def_of(cls); if (en(d).flags & F_UNION) return;
+        i32 end = -1;
+        for (;;) {
+            i32 last = -1;
+            for (i32 m = next_field(en(d).child); m >= 0 && m != end; m = next_field(en(m).sib)) last = m;
+            if (last < 0) break;
+            const u32 t = var_type(field_name(last, nocv(cls))); if (!t) return;
+            if (!isref(t)) { const u32 k = destroy(node(X_FIELD, t, me(), (u32)last), t, false); if (k) add(c, node(S_EXPR, 0, k)); }
+            end = last; if (bad) return;
+        }
         u32 b[8]; u8 vf[8]; u32 nb = vb_bases_v(nocv(cls), b, vf);
         while (nb-- > 0 && !bad) {
             if (vf[nb]) continue;
