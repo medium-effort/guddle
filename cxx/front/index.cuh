@@ -296,6 +296,7 @@ struct Index : Core {
             if (tk(p).align > e.align) e.align = tk(p).align;
             const u64 h = tk(p).h;
             e.flags |= h == h_static ? F_STATIC : h == h_extern ? F_EXTERN : h == h_virtual ? F_VIRTUAL : h == h_explicit ? F_EXPLICIT : (h == h_constexpr || h == h_consteval) ? F_CONSTEXPR | F_INLINE : h == h_inline ? F_INLINE : h == h_mutable ? F_MUTABLE : 0;
+            if (h == h_consteval) e.ceval = 1;
             if (h == h_explicit && isp(p + 1, '(')) { e.flags &= ~F_EXPLICIT; e.aux = p + 2; p = tk(p + 1).match; } // explicit(condition)
             p++;
         }

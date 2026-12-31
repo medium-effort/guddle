@@ -166,6 +166,10 @@
         const bool same = n == 1 && a[0].t && base_depth(a[0].t, c) >= 0; Pick k; bool ok = takes_ctors(c) && ctor(c, a, n, k, how == 2, how != 3); if (stopped()) return err(at, "stopped");
         if (same && !copies(c)) { const int q = a[0].cat == 1 ? (cvof(a[0].t) & 1 ? 0 : 1) : 0; if (!ok || k.cost[0] > q || (k.cost[0] == q && (en(k.e).flags & F_TEMPLATE))) { if (!can_copy(c, a[0].cat != 1)) return err(at, "this class cannot be copied"); const u32 from = emit ? to_base(as_lvalue(a[0]), a[0].t, c) : 0; if (trivial(c, 0)) return is_empty(c) ? 0 : assign(to, from); return special(c, a[0].cat != 1 && (!(cvof(a[0].t) & 1)) ? 2 : 1, to, from); } }
         if (ok && n == 1 && !same && k.cost[0] >= USER && is_class(a[0].t) && kind_of(k.e, c) >= 0) { Pick f; if (conv_fn(a[0], c, &f, how == 1) >= 0) { const Val z = call_fn(f, a, nullptr, 0, at, false); return bad ? 0 : build(to, t, &z, 1, how, at); } } // the class's own conversion gives the object; no copy
+        if (ok && en(k.e).ceval && is_empty(c)) { // a consteval empty-class constructor only validates its constant argument and leaves no runtime bytes (for example std::_Literal_zero)
+            bool cargs = true; for (int i = 0; i < n; i++) if (!a[i].known) cargs = false;
+            if (cargs) return node(X_ZERO, c, to);
+        }
         if (ok) return construct(k, c, to, a, n, at);
         if (!n && !own_ctors(c)) { if (!constructible(c, nullptr, 0, at, emit && nd(to).op == X_BASE)) return err(at, "this class has no default constructor"); const u32 z = how ? node(X_ZERO, c, to) : 0; return trivial(c, F_CTOR) ? z : comma(z, special(c, 0, to, 0)); }
         return err(at, n || own_ctors(c) ? "no constructor fits" : "cannot be built");

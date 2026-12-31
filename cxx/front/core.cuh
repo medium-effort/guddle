@@ -77,6 +77,7 @@ struct Ent {
     u8 align;           // __declspec(align(N)) on this declaration, 0 = none
     u8 dll;             // __declspec(dllexport) on this declaration
     u8 transparent;     // extern "C"/"C++" linkage block: transparent lookup scope, not anonymous namespace
+    u8 ceval;           // consteval declaration
 };
 struct TPar { u64 h; u32 kind, pack, type, def; };   // kind: 0 type, 1 value, 2 template
 struct Par { u32 ts, te, def; };
