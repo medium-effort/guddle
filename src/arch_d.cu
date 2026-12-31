@@ -10,6 +10,9 @@
 #include "host_elf_merge.hpp"
 #include <cub/cub.cuh>
 #include <chrono>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 #include <unordered_set>
 
@@ -5336,14 +5339,27 @@ void gpu_run_backend_arch_d(
                 int fd = (sink.dir_fd >= 0 && t < sink.rel_names.size())
                              ? ::openat(sink.dir_fd, sink.rel_names[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
                              : ::open(sink.paths[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                if (fd < 0) return false;
+                if (fd < 0) {
+                    fprintf(stderr, "gpu2exe: error: cannot write %s: %s\n", sink.paths[t].c_str(), strerror(errno));
+                    return false;
+                }
                 size_t done = 0;
                 while (done < sz) {
                     ssize_t w = ::write(fd, data + done, sz - done);
-                    if (w <= 0) { ::close(fd); return false; }
+                    if (w <= 0) {
+                        const int e = errno;
+                        fprintf(stderr, "gpu2exe: error: cannot write %s: %s\n", sink.paths[t].c_str(), strerror(e));
+                        ::close(fd);
+                        ::remove(sink.paths[t].c_str());
+                        return false;
+                    }
                     done += (size_t)w;
                 }
-                ::close(fd);
+                if (::close(fd) != 0) {
+                    fprintf(stderr, "gpu2exe: error: cannot close %s: %s\n", sink.paths[t].c_str(), strerror(errno));
+                    ::remove(sink.paths[t].c_str());
+                    return false;
+                }
                 return true;
             };
 

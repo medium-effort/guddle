@@ -15,6 +15,8 @@
 #include <functional>
 #include <mutex>
 #include <errno.h>
+#include <cstdio>
+#include <cstring>
 
 static std::string self_exe_path() {
 #if defined(_WIN32)
@@ -367,7 +369,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
                      ? ::openat(j.sink.dir_fd, j.sink.rel_names[i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
                      : ::open(j.sink.paths[i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         }
-        if (fd < 0) { fprintf(stderr, "gpu2exe: error: cannot write %s\n", j.sink.paths[i].c_str()); return false; }
+        if (fd < 0) { fprintf(stderr, "gpu2exe: error: cannot write %s: %s\n", j.sink.paths[i].c_str(), strerror(errno)); return false; }
         const uint8_t* p = j.base_ptr + j.tu_off[i];
         size_t sz = j.tu_size[i], done = 0;
 #if GPU2EXE_WIN64
@@ -382,10 +384,20 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
 #endif
         while (done < sz) {
             ssize_t w = ::write(fd, p + done, sz - done);
-            if (w <= 0) { ::close(fd); return false; }
+            if (w <= 0) {
+                const int e = errno;
+                fprintf(stderr, "gpu2exe: error: cannot write %s: %s\n", j.sink.paths[i].c_str(), strerror(e));
+                ::close(fd);
+                ::remove(j.sink.paths[i].c_str());
+                return false;
+            }
             done += (size_t)w;
         }
-        ::close(fd);
+        if (::close(fd) != 0) {
+            fprintf(stderr, "gpu2exe: error: cannot close %s: %s\n", j.sink.paths[i].c_str(), strerror(errno));
+            ::remove(j.sink.paths[i].c_str());
+            return false;
+        }
         return true;
     };
     size_t n = j.sink.paths.size();
@@ -1319,7 +1331,11 @@ static bool write_bin_file(const std::string& path, const std::vector<uint8_t>& 
     std::ofstream f(path, std::ios::binary);
     if (!f) return false;
     f.write((const char*)data.data(), (std::streamsize)data.size());
-    return (bool)f;
+    f.flush();
+    const bool ok = (bool)f;
+    f.close();
+    if (!ok || f.fail()) { ::remove(path.c_str()); return false; }
+    return true;
 }
 
 // Opt-in direct C++ IR bundle path: front --ir-bundle -> GPU optimize/lower -> host ELF -> COFF.

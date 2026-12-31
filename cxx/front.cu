@@ -23,7 +23,9 @@ int main(int ac, char** av) {
         }
         std::string b = toir::ToIr::to_bundle(rep);
         FILE* o = fopen(bundle_path, "wb"); if (!o) { fprintf(stderr, "cannot write %s\n", bundle_path); return 2; }
-        fwrite(b.data(), 1, b.size(), o); fclose(o);
+        const size_t wrote = fwrite(b.data(), 1, b.size(), o);
+        const int closed = fclose(o);
+        if (wrote != b.size() || closed != 0) { fprintf(stderr, "cannot write %s\n", bundle_path); return 2; }
         return 0;
     }
     if (ir) {
@@ -33,7 +35,7 @@ int main(int ac, char** av) {
         return 0;
     }
     if (a.size() > 1) {
-        std::string c; if (!f.compile(c)) return 1; const double t3 = now(); FILE* o = fopen(a[1], "wb"); if (!o) { fprintf(stderr, "cannot write %s\n", a[1]); return 2; } fwrite(c.data(), 1, c.size(), o); fclose(o);
+        std::string c; if (!f.compile(c)) return 1; const double t3 = now(); FILE* o = fopen(a[1], "wb"); if (!o) { fprintf(stderr, "cannot write %s\n", a[1]); return 2; } const size_t wrote = fwrite(c.data(), 1, c.size(), o); const int closed = fclose(o); if (wrote != c.size() || closed != 0) { fprintf(stderr, "cannot write %s\n", a[1]); return 2; }
         printf("%s: %u tokens, %u declarations, %u functions and variables, %u waves, %zu bytes of C | read %.1f ms, translated %.1f ms\n", where, f.h.ntok, f.items, f.functions, f.waves, c.size(), t2 - t0, t3 - t2); return 0;
     }
     u32 k[16] = {}; for (const Ent& e : f.m.read(f.h.ent, f.count(C_ENT))) k[e.kind]++;

@@ -497,17 +497,32 @@ def coff_check(path):
     try:
         with open(path, "rb") as handle:
             header = handle.read(20)
+            if len(header) < 20:
+                return False, "bad_coff_magic", size
+            machine = int.from_bytes(header[0:2], "little")
+            sections = int.from_bytes(header[2:4], "little")
+            symptr = int.from_bytes(header[8:12], "little")
+            symbols = int.from_bytes(header[12:16], "little")
+            if machine != COFF_MACHINE_X64:
+                return False, "bad_coff_magic", size
+            if sections == 0 or symbols == 0:
+                return False, "empty_object", size
+            table = handle.read(40 * sections)
+            if len(table) < 40 * sections:
+                return False, "truncated_object", size
+            raw_payload = 0
+            for i in range(sections):
+                sec = table[40 * i : 40 * (i + 1)]
+                raw_size = int.from_bytes(sec[16:20], "little")
+                raw_ptr = int.from_bytes(sec[20:24], "little")
+                if raw_size and raw_ptr + raw_size <= size:
+                    raw_payload += raw_size
+            if raw_payload == 0:
+                return False, "empty_object", size
+            if symptr == 0 or symptr + 18 * symbols > size:
+                return False, "truncated_object", size
     except OSError:
         return False, "gpu2exe_no_object", size
-    if len(header) < 20:
-        return False, "bad_coff_magic", size
-    machine = int.from_bytes(header[0:2], "little")
-    sections = int.from_bytes(header[2:4], "little")
-    symbols = int.from_bytes(header[12:16], "little")
-    if machine != COFF_MACHINE_X64:
-        return False, "bad_coff_magic", size
-    if sections == 0 or symbols == 0:
-        return False, "empty_object", size
     return True, "", size
 
 
