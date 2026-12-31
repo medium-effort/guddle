@@ -1697,6 +1697,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             if (
                 not item.get("steal_retry")
                 and cl_path is not None
+                and not opts.get("direct_ir")
                 and item["tu_bytes"] >= int(opts.get("steal_min_bytes", 0))
             ):
                 item["stealable"] = True
