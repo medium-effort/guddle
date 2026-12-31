@@ -237,6 +237,7 @@
     // ------------------------------------------------------------ operators
     NI u32 common(u32 a, u32 b) const { // usual arithmetic conversions
         u32 x = ty(nocv(noref(a))).k, y = ty(nocv(noref(b))).k; if (x == K_ENUM) x = K_INT; if (y == K_ENUM) y = K_INT;
+        if (x >= K_BUILTINS || y >= K_BUILTINS) return 0; // non-builtin kinds (e.g. K_MEMPTR) are not usable as type ids
         if (x >= K_FLOAT || y >= K_FLOAT) return x > y ? x : y;
         auto up = [](u32 k) -> u32 { return k == K_CHAR32 ? K_UINT : k < K_INT ? K_INT : k; }; x = up(x); y = up(y); if (x < y) { const u32 z = x; x = y; y = z; }
         return x == K_LONG && y == K_UINT ? K_ULONG : x;

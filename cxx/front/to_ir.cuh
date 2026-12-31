@@ -2013,8 +2013,21 @@ private:
         if (is_class(ta) || is_class(tb))
             return gap(f, "class-binary", "binary operator on class value (expected lowered calls)");
         bool pa = is_ptr(ta), pb = is_ptr(tb);
+        bool ma = (ty(nocv(ta)).k == K_MEMPTR), mb = (ty(nocv(tb)).k == K_MEMPTR);
         bool cmp = (op == P2('=', '=') || op == P2('!', '=') || op == '<' || op == '>' ||
                     op == P2('<', '=') || op == P2('>', '='));
+        if ((ma || mb) && (op == P2('=', '=') || op == P2('!', '='))) {
+            if (!lower_value(f, an)) return false;
+            uint32_t s = 0;
+            if (!alloc_scratch(f, s)) return false;
+            save_rax(f, s);
+            if (!lower_value(f, bn)) { free_scratch(f); return false; }
+            emit_mov_rr64(f, RCX, RAX);
+            load_rax(f, s); free_scratch(f);
+            emit_cmp_rr64(f, RAX, RCX);
+            emit_setcc(f, cc_for_cmp(op, true));
+            return true;
+        }
         if (pa || pb) return lower_pointer_binary(f, x, ta, tb, op, pa, pb, cmp);
         u32 ct = cmp ? common_safe(ta, tb) : x.t;
         if (!ct) ct = ta;
