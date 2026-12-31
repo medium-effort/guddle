@@ -174,6 +174,7 @@ struct Front {
         if (text.find(" _Raise_handler;") != std::string::npos) stops += "static _Prhand _Raise_handler = nullptr;\n";
         if (text.find("_Xbad_function_call(") != std::string::npos) stops += "static void _Xbad_function_call() { ::__gpu2exe_stop(\"bad function call\"); }\n";
         if (!stops.empty()) text += "extern \"C\" int _write(int, const void*, unsigned int); extern \"C\" void abort(); static inline void __gpu2exe_stop(const char* m) { unsigned int n = 0; while (m[n]) n++; _write(2, m, n); _write(2, \"\\n\", 1); ::abort(); }\nnamespace std { " + stops + "}\n";
+        { const std::string decl = "extern  _Prhand _Raise_handler;"; for (size_t pos = text.find(decl); pos != std::string::npos; pos = text.find(decl, pos + 1)) for (size_t k = 0; k < decl.size(); k++) text[pos + k] = ' '; }
         h.nsrc = (u32)text.size(); text.append(16, '\0'); const u32 u = h.nsrc / 16 + 4096;
         h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u + 65536; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1 << 18; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1; h.stack = stack ? stack : m.cpu ? 4 * STACK : STACK; h.cap_memo = s / 2 + 100000; // room for every thread to add one more after the table is half full
         char* src = m.alloc<char>(text.size()); m.put(src, text.data(), text.size()); h.src = src;
