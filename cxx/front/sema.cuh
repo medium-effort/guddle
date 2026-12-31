@@ -15,7 +15,7 @@ struct Val { // lit: written as a number; n: its tree; decl: the type it was dec
 static constexpr u32 MAXT = 32;                     // most template arguments or parameters at one place
 
 struct Sema : Index {
-    const char* msg; int packi; bool waiting, full, two; // two: a name was both a type and something else
+    const char* msg; int packi; bool waiting, full, two; u32 ctad_np; bool ctad_skip_size; // two: a name was both a type and something else; ctad_np: number of class template params during CTAD; ctad_skip_size: constructor is a template (size param is constructor-level)
     u32 on; struct Seen { u32 p, end; Scope s; int packi; u32 type; Name n; } seen[16]; // on: the instance it waits for
     // While a function is written: emit: build its tree; cst: a constant is needed; throws_: 1 while noexcept(...) looks for calls that may throw, 2 if it found one
     bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[64], ntemp, self, nn, nend, swtype, stop, in_enum, selfn, w_cls, vb_skip_local, label_head; i32 w_mem; i64 w_off; bool keep_list; int branch; i32 using_active[8]; u32 using_n; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`; label_head: labels in the function
@@ -32,7 +32,7 @@ struct Sema : Index {
         HD operator T*() const { return p; }
     };
     using List32 = Room<u32, MAXT>;
-    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = w_cls = vb_skip_local = label_head = 0; w_mem = -1; w_off = 0; keep_list = false; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; using_n = 0; for (Seen& c : seen) c.p = 0; }
+    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = w_cls = vb_skip_local = label_head = 0; w_mem = -1; w_off = 0; keep_list = false; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; ctad_np = 0; ctad_skip_size = false; on = 0; stop = 0; using_n = 0; for (Seen& c : seen) c.p = 0; }
     // GPU threads have a small stack. A thread that has used half of it does not go deeper: it asks for the constant or
     // alias it needs, stops, and is run again after another thread has worked that out. See Front::asserts.
     NI u32 used() const { volatile char c = 0; const char* a = (const char*)this; const char* b = (const char*)&c; (void)c; return (u32)(a > b ? a - b : b - a); }
@@ -302,7 +302,7 @@ struct Sema : Index {
             if (b[x.a]) return b[x.a] == A || (ty(b[x.a]).k == K_VALUE && y.k == K_VALUE && ty(b[x.a]).val == y.val); b[x.a] = A; return true;
         case K_CV: { const u32 q = cvof(A); if ((q & x.n) != x.n) return false; const u32 r = q & ~x.n; return unify(x.a, mkcv(uncv(A), r), b); }
         case K_PTR: case K_LREF: case K_RREF: case K_UARR: return y.k == x.k && unify(x.a, y.a, b);
-        case K_ARR: return y.k == K_ARR && (x.own ? unify(x.own, mkval(K_ULLONG, y.n), b) : x.n == y.n) && unify(x.a, y.a, b); // own: the parameter in T[N]
+        case K_ARR: { if (x.own) { if (ctad_skip_size) { /* constructor-level template param: accept any size */ } else if (!unify(x.own, mkval(K_ULLONG, y.n), b)) return false; } else if (x.n != y.n) return false; return y.k == K_ARR && unify(x.a, y.a, b); } // own: the parameter in T[N]
         case K_MEMPTR: return y.k == K_MEMPTR && unify(x.a, y.a, b) && unify(x.own, y.own, b);
         case K_FUNC: return y.k == K_FUNC && x.n == y.n && unify(x.a, y.a, b) && unify_list(x.list, y.list, b);
         case K_CLASS: return y.k == K_CLASS && x.a == y.a && (x.own == y.own || unify(x.own, y.own, b)) && (x.list == y.list || unify_list(x.list, y.list, b));

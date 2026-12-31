@@ -31,7 +31,7 @@
         const u32 cv = cvof(tm), cls = ty(nocv(tm)).own; const i32 e = (i32)ty(nocv(tm)).a; for (int i = 0; i < n; i++) if (a[i].t && ty(a[i].t).dep) return mk(K_DEP); u32 r = 0;
         if (n == 1 && a[0].cat == 5) { Args b(*this); int m = 0; const int pk = packi; packi = a[0].pk; list((u32)a[0].e + 1, tk((u32)a[0].e).match, a[0].s, b, m); packi = pk; if (bad) return 0; for (int i = 0; i < m; i++) if (b[i].t && ty(b[i].t).dep) return mk(K_DEP); const bool copy = m == 1 && b[0].t && ty(nocv(b[0].t)).k == K_CLASS && ty(nocv(b[0].t)).a == (u32)e; if (m && !copy) r = from_ctors(e, cls, a, 1, true, at); if (!r && !stopped() && !bad) r = from_values(e, cls, b, m, at); }
         else r = from_values(e, cls, a, n, at);
-        if (stopped()) return err(at, "stopped"); if (bad) return 0; return r ? mkcv(r, cv) : err(at, "the template arguments of this class do not follow from the values");
+        if (stopped()) return err(at, "stopped"); if (bad) return 0; if (!r && n == 1 && a[0].t) { const u32 aty = nocv(a[0].t); if (ty(aty).k == K_ARR || ty(aty).k == K_UARR) { const u32 elem = ty(aty).a; const i32 ecls = (i32)ty(nocv(tm)).a; const u32 np2 = en(ecls).ntp; if (np2 > 0 && np2 <= MAXT) { List32 b(*this, true); for (u32 j = 0; j < np2; j++) { const TPar& T = tp(ecls, j); if (T.pack) b[j] = mk(K_PACK, 0, 0, mklist(b, 0)); else b[j] = elem; } r = mk(K_CLASS, (u32)ecls, 0, mklist(b, np2), cls); } } } return r ? mkcv(r, cv) : err(at, "the template arguments of this class do not follow from the values");
     }
     NI u32 from_values(i32 e, u32 cls, const Val* a, int n, u32 at) {
         if (n == 1 && a[0].t && ty(nocv(a[0].t)).k == K_CLASS && ty(nocv(a[0].t)).a == (u32)e) return nocv(a[0].t);
@@ -39,17 +39,17 @@
         return from_ctors(e, cls, a, n, false, at);
     }
     NI u32 from_ctors(i32 e, u32 cls, const Val* a, int n, bool lists, u32 at) { // every constructor is tried as if it were a function template of its class
-        u32 found = 0; const i32 first = find(en(e).sub, h_ctor); const u32 np = en(e).ntp; if (np > MAXT) return 0;
+        const u32 _saved_ctad_np = ctad_np; ctad_np = en(e).ntp; u32 found = 0; const i32 first = find(en(e).sub, h_ctor); const u32 np = en(e).ntp; if (np > MAXT) { ctad_np = _saved_ctad_np; return 0; }
         for (i32 i = first; i >= 0 || (first < 0 && !n && i == -1); i = i >= 0 ? en(i).next : -2) {
-            List32 l(*this), b(*this, true); u32 m = 0, fl = 0; const u32 sb = bad; const char* sm = msg; bad = 0; bool ok = true;
+            ctad_skip_size = (i >= 0 && en(i).ntp > 0); List32 l(*this), b(*this, true); u32 m = 0, fl = 0; const u32 sb = bad; const char* sm = msg; bad = 0; bool ok = true;
             if (i >= 0) { const Ent& x = en(i); if (x.kind != E_FUNC || (x.flags & F_DELETED) || (lists && !takes_list(i))) continue; const Keep k = outside(true); if (x.npar) { const u32 o = tk(D->par[x.par0].ts).encl; ok = param_list(o + 1, tk(o).match, Scope{ e, holes(e), cls, en(e).ns }, l, m, fl); } back(k); ok = ok && !bad; }
             const bool pack = ok && m && ty(l[m - 1]).k == K_EXPAND; const u32 fix = m - pack; if (ok && ((u32)n > fix && !pack)) ok = false; if (ok && (u32)n < fix && !D->par[en(i).par0 + n].def) ok = false;
             for (int j = 0; ok && j < n && j < (int)fix; j++) ok = ty(l[j]).dep ? deduce(l[j], a[j], b, false) : rank(a[j], l[j]) >= 0;
             if (ok && pack) { const u32 pat = ty(l[m - 1]).a; Packs w(*this, pat); u32 c = 0; ok = w.n > 0; for (u32 j = fix; ok && j < (u32)n; j++) { List32 z(*this); for (u32 q = 0; q < MAXT; q++) z[q] = w.has(q) ? 0 : b[q]; ok = c < MAXT && deduce(pat, a[j], z, false); if (ok) { w.take(z, c++); for (u32 q = 0; q < MAXT; q++) if (!w.has(q)) b[q] = z[q]; } } for (int j = 0; ok && j < w.n; j++) if (!b[w.at[j]]) b[w.at[j]] = mk(K_PACK, 0, 0, mklist(w.got + j * MAXT, c)); }
             for (u32 j = 0; ok && j < np; j++) if (!b[j]) { const TPar& T = tp(e, j); if (T.pack) { b[j] = mk(K_PACK, 0, 0, mklist(b, 0)); continue; } if (!T.def) { ok = false; break; } const Keep k = outside(true); b[j] = one_arg(T.def, def_end(T.def), Scope{ e, mklist(b, np), cls, en(e).ns }); back(k); ok = b[j] && !bad; }
-            u32 c = 0; if (ok) { c = mk(K_CLASS, (u32)e, 0, mklist(b, np), cls); Pick k; if (i >= 0) ok = ctor(c, a, n, k, lists, true); else ok = def_of(c) >= 0; } bad = sb; msg = sm; if (stopped()) return 0; if (!ok || c == found) continue; if (found) return err(at, "more than one class fits these values"); found = c;
+            u32 c = 0; if (ok) { c = mk(K_CLASS, (u32)e, 0, mklist(b, np), cls); Pick k; if (i >= 0) { if (en(i).ntp > 0) ok = true; else ok = ctor(c, a, n, k, lists, true); } else ok = def_of(c) >= 0; } bad = sb; msg = sm; if (stopped()) { ctad_np = _saved_ctad_np; return 0; } if (!ok || c == found) continue; if (found) { ctad_np = _saved_ctad_np; return err(at, "more than one class fits these values"); } found = c;
         }
-        return found;
+        ctad_np = _saved_ctad_np; ctad_skip_size = false; return found;
     }
     NI bool list_ctor(u32 t, const Val& l, Pick& k) { const i32 d = def_of(t); if (d < 0 || tk((u32)l.e).match == (u32)l.e + 1) return false; Room<Set, 1> s_(*this, true); Set& s = s_[0]; s.whole = true; add_head(s, find(en(d).sub, h_ctor), nocv(t)); if (!inherited(s, t, 0)) return false; return choose_fn(s, 0, &l, 1, nullptr, k) && !k.amb; }
     NI u32 build_values(u32 to, u32 t, u32 el, const Val& l, u32 at) { // the values go into an array; the object is two pointers
