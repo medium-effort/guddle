@@ -171,6 +171,7 @@
             if (cargs) return node(X_ZERO, c, to);
         }
         if (ok) return construct(k, c, to, a, n, at);
+        if (!ok && n == 1 && a[0].t && !same && is_class(a[0].t)) { Pick f; if (conv_fn(a[0], c, &f, how == 1) >= 0) { const Val z = call_fn(f, &a[0], nullptr, 0, at, false); if (bad) return 0; return build(to, t, &z, 1, how, at); } }
         if (!n && !own_ctors(c)) { if (!constructible(c, nullptr, 0, at, emit && nd(to).op == X_BASE)) return err(at, "this class has no default constructor"); const u32 z = how ? node(X_ZERO, c, to) : 0; return trivial(c, F_CTOR) ? z : comma(z, special(c, 0, to, 0)); }
         return err(at, n || own_ctors(c) ? "no constructor fits" : "cannot be built");
     }
