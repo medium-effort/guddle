@@ -13,7 +13,7 @@ struct Lexer : Core {
     // The last one may go on after `to`; `out` says where the next piece really begins.
     NI u32 piece(const LexState& in, u32 to, LexState& out, u32 k, bool write) const {
         const char* s = D->src; const u32 n = D->nsrc, k0 = k; u32 i = in.pos, end = in.end; u8 al = (u8)in.al, alv = in.alv, pack = in.pack, pd = in.pd, dl = in.dl; u32 attr = in.attr; u64 pst = in.pst;
-        auto put = [&](u8 kind, u32 off, u32 len, u64 h) { if (write) { Tok& t = D->tok[k]; t.kind = kind; t.off = off; t.len = len; t.h = h; t.match = t.encl = 0; t.adj = (u8)((off == end) | al | (dl ? 4 : 0)); t.pack = pack; t.align = alv; t.attr = attr; } al = 0; alv = 0; attr = 0; dl = 0; end = off + len; };
+        auto put = [&](u8 kind, u32 off, u32 len, u64 h) { if (write) { Tok& t = D->tok[k]; t.kind = kind; t.off = off; t.len = len; t.h = h; t.match = t.encl = 0; t.adj = (u8)((off == end) | al | ((dl & 1) ? 4 : 0) | ((dl & 2) ? 8 : 0)); t.pack = pack; t.align = alv; t.attr = attr; } al = 0; alv = 0; attr = 0; dl = 0; end = off + len; };
         while (i < to) {
             char c = s[i];
             if (c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { i++; continue; }
@@ -287,7 +287,8 @@ struct Index : Core {
             if (!isp(q, '{')) return q + 1; // only gives access, which is not checked
         }
         for (;;) {
-            if (tk(p).adj & 4) e.dll = 1;
+            if (tk(p).adj & 4) e.dll |= 1;
+            if (tk(p).adj & 8) e.dll |= 2;
             if (isk(p, h_alignas) && isp(p + 1, '(')) {
                 if (!e.win) e.win = p; if (tk(p).align > e.align) e.align = tk(p).align;
                 p = tk(p + 1).match + 1; continue;
@@ -331,7 +332,8 @@ struct Index : Core {
             u32 name = 0, q = p; bool inner = false, fn_ptr = false; u32 fn_at = 0;
             // The name is the last word before one of ( ; = { , : [
             for (; tk(q).kind != T_EOF; q++) {
-                if (tk(q).adj & 4) e.dll = 1;
+                if (tk(q).adj & 4) e.dll |= 1;
+                if (tk(q).adj & 8) e.dll |= 2;
                 if (isid(q)) {
                     if (isk(q, h_alignas) && isp(q + 1, '(')) { if (!e.win) e.win = q; if (tk(q).align > e.align) e.align = tk(q).align; q = tk(q + 1).match; continue; }
                     const u64 h = tk(q).h;

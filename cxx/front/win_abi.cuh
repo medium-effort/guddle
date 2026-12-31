@@ -45,7 +45,7 @@ NI void win_pragma_pack(const char* s, u32 a, u32 b, u8& pack, u8& pd, u64& pst)
     if (win_word(s, i, b, "show")) return;
     if (c_digit(s[i])) { u32 v; const u32 z = win_uint(s, i, b, v); if (z) pack = win_pack_norm(v); }
 }
-// __declspec(...) body [a, b): finds align(N), uuid("...") and dllexport.
+// __declspec(...) body [a, b): finds align(N), uuid("..."), dllexport (bit 0) and dllimport (bit 1).
 NI void win_scan_declspec(const char* s, u32 a, u32 b, u8& align, u32& uuid, u8& dl) {
     for (u32 i = a; i < b;) {
         const char c = s[i];
@@ -64,7 +64,9 @@ NI void win_scan_declspec(const char* s, u32 a, u32 b, u8& align, u32& uuid, u8&
                 u32 k = win_skip_ws(s, i, b);
                 if (k < b && s[k] == '(') { k = win_skip_ws(s, k + 1, b); if (k < b && s[k] == '"') uuid = k + 1; }
             } else if (n == 9 && s[j0] == 'd' && s[j0 + 1] == 'l' && s[j0 + 2] == 'l' && s[j0 + 3] == 'e' && s[j0 + 4] == 'x' && s[j0 + 5] == 'p' && s[j0 + 6] == 'o' && s[j0 + 7] == 'r' && s[j0 + 8] == 't') {
-                dl = 1;
+                dl |= 1;
+            } else if (n == 9 && s[j0] == 'd' && s[j0 + 1] == 'l' && s[j0 + 2] == 'l' && s[j0 + 3] == 'i' && s[j0 + 4] == 'm' && s[j0 + 5] == 'p' && s[j0 + 6] == 'o' && s[j0 + 7] == 'r' && s[j0 + 8] == 't') {
+                dl |= 2;
             }
             continue;
         }

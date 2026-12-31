@@ -348,12 +348,12 @@ struct Print : Sema {
         return true;
     }
 #include "mangle.cuh"
-    NI void extern_name(const Ent& x, const Inst& I) { // what a function or variable that is defined elsewhere is called there
+    NI void extern_name(const Ent& x, const Inst& I, bool imp = false) { // what a function or variable that is defined elsewhere is called there
         const u64 nw = h_oper(h_new), dl = h_oper(h_delete);
         if ((x.h == nw || x.h == h_oper(mix(h_new, '['))) && x.npar == 1) { s(" __asm__(\"malloc\")"); return; }
         if ((x.h == dl || x.h == h_oper(mix(h_delete, '['))) && x.npar == 1) { s(" __asm__(\"free\")"); return; }
         if (!(x.flags & F_EXTC) && !m_ok_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0)) return;
-        s(" __asm__(\""); if (x.flags & F_EXTC) src(tk(x.name).off, tk(x.name).len); else m_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0, x.name); s("\")");
+        s(" __asm__(\""); if (imp) s("__imp_"); if (x.flags & F_EXTC) src(tk(x.name).off, tk(x.name).len); else m_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0, x.name); s("\")");
     }
     // The name of a type as Microsoft's typeid(T).name() gives it.
     NI void words(const Tok& t) { src(t.off, t.len); }
@@ -393,15 +393,24 @@ struct Print : Sema {
         if (data_sec) { if (any) s(", "); s("section(\".data\")"); }
         s("))");
     }
+    HD bool skip_tls_body(const Inst& I) const {
+        if (I.args >= SPECIAL || !I.root || !O.main_ent) return false;
+        bool tls = false; for (u32 l = I.vars; l; l = nd(l).e) if (nd(l).op == L_VAR && (nd(l).c & LF_TLS)) { tls = true; break; }
+        if (!tls) return false;
+        const Ent& x = en(I.ent); if (!x.body || O.main_ent[I.ent]) return false;
+        return export_fn(I);
+    }
     NI void proto(u32 i) {
-        const Inst& I = D->inst[i]; cur = i; statics(I.vars); if (is_main(I) || helper(I)) return;
+        const Inst& I = D->inst[i]; cur = i; const bool skip = skip_tls_body(I); if (!skip) statics(I.vars); if (is_main(I) || helper(I)) return;
         if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k + (vtable_has_col(I) ? 1u : 0u)); s("];\n"); return; }
-        if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); if (I.params == 2) s("extern "); else if (!export_var(I)) s("static "); type(I.sig); s(" "); id('g', i); if (I.params == 2 || export_var(I)) extern_name(x, I); attrs(export_var(I) && weak_def(I), x.dll != 0, I.params == 3 && (I.root || I.fini)); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
+        if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); if (I.params == 2) s("extern "); else if (!export_var(I)) s("static "); type(I.sig); s(" "); id('g', i); if (I.params == 2 || export_var(I)) extern_name(x, I); attrs(export_var(I) && weak_def(I), x.dll & 1, I.params == 3 && (I.root || I.fini)); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
         // Only functions defined in this TU may carry weak; a declaration-only member function is a normal external reference that must pull archive members.
-        const Ent& x = en(I.ent); const bool ext = !I.root; const bool exp = export_fn(I); const u32 sf = self_of(I); const bool ctor = ctor_fn(I); s(ext || exp ? "extern " : "static "); if (ctor) { type(sf); c('*'); } else rtype_(I.ret); c(' '); id('f', i); signature(I.ret, sf, I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext || exp) extern_name(x, I); attrs(exp && I.root && weak_def(I), x.dll != 0, false); s(";\n");
+        const Ent& x = en(I.ent); const bool ext = !I.root || skip; const bool exp = export_fn(I); const u32 sf = self_of(I); const bool ctor = ctor_fn(I);
+        if (!ctor && (x.dll & 2)) { s("extern "); rtype_(I.ret); s(" (__cdecl *"); id('f', i); c(')'); signature(I.ret, sf, I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); extern_name(x, I, true); s(";\n"); return; }
+        s(ext || exp ? "extern " : "static "); if (ctor) { type(sf); c('*'); } else rtype_(I.ret); c(' '); id('f', i); signature(I.ret, sf, I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext || exp) extern_name(x, I); attrs(!skip && exp && I.root && weak_def(I), x.dll & 1, false); s(";\n");
     }
     NI void body(u32 i) {
-        const Inst& I = D->inst[i]; cur = i; static_ends(I.vars);
+        const Inst& I = D->inst[i]; cur = i; if (skip_tls_body(I)) return; static_ends(I.vars);
         if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; const bool col = vtable_has_col(I); s("static void* g"); num_(i); c('['); num_(k + (col ? 1u : 0u)); s("] = { "); if (col) { s("(void*)&__rtti_col_"); num_(nocv(I.cls)); s(", "); } for (u32 n = I.root; n; n = nd(n).next) { s("(void*)"); expr_(n); s(", "); } s("0 };\n"); return; }
         if (is_var(I)) { if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void) {\n"); locals_(I.vars); stmts(I.root); s("}\n"); } if (I.fini) { s("static void d"); num_(i); s("(void) {\n"); stmts(I.fini); s("}\n"); } return; }
         if (!I.root) return; const bool mn = is_main(I); if (!mn && !export_fn(I)) s("static "); const u32 sf = self_of(I); const bool ctor = ctor_fn(I); if (ctor) { type(sf); c('*'); } else rtype_(I.ret); c(' '); fname(i); c('('); bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; u32 p = I.params;

@@ -162,21 +162,21 @@
         if (x.k == K_PTR) { const u32 d = decay(v.t); if (ty(d).k != K_PTR) return err(at, "auto* needs a pointer"); Val in = v; in.t = ty(d).a; const u32 a = ty(x.a).k == K_CV && ty(x.a).a == K_AUTO ? mkcv(ty(d).a, ty(x.a).n) : x.a == K_AUTO ? ty(d).a : auto_type(x.a, in, at); return mkptr(a, at); } return err(at, "this use of auto is not supported yet");
     }
     NI void declaration(u32& p, const Scope& s, Chain& c, bool one = false) { // local variables. one: inside a condition or a range-for
-        bool cx = false, st = false; for (u32 q = p; isid(q) && (is_spec(q) || isk(q, h_const)); q++) { cx |= isk(q, h_constexpr); st |= isk(q, h_static) || isk(q, h_thread_local); if (isk(q, h_extern)) { err(q, "local extern is not supported yet"); return; } }
+        bool cx = false, st = false, tl = false; for (u32 q = p; isid(q) && (is_spec(q) || isk(q, h_const)); q++) { cx |= isk(q, h_constexpr); st |= isk(q, h_static) || isk(q, h_thread_local); tl |= isk(q, h_thread_local); if (isk(q, h_extern)) { err(q, "local extern is not supported yet"); return; } }
         const u32 base = specs(p, s); if (!base) return;
         for (;;) {
-            const u32 at = p; u32 t = base; if (isp(p, '(') || memptr_at(p)) { u32 nm = 0; t = declarator(p, t, s, nm); if (!t) return; var_init(p, s, c, t, nm, cx, st, at, one); if (bad || one) return; if (isp(p, ',')) { p++; continue; } return; }
+            const u32 at = p; u32 t = base; if (isp(p, '(') || memptr_at(p)) { u32 nm = 0; t = declarator(p, t, s, nm); if (!t) return; var_init(p, s, c, t, nm, cx, st, tl, at, one); if (bad || one) return; if (isp(p, ',')) { p++; continue; } return; }
             t = declarator_result(p, t, s); if (!t) return; if (isp(p, '[') && has_auto(t)) { bindings(p, s, c, t); return; } if (!isid(p)) { err(p, "name expected"); return; } const u32 nm = p; p++;
             if (isp(p, '[')) { if (isp(p + 1, ']')) { u32 q = p + 2; if (isp(q, '[')) { t = suffix(q, t, s); } p = q; t = t ? mk(K_UARR, t) : 0; } else t = suffix(p, t, s); if (!t) return; }
-            var_init(p, s, c, t, nm, cx, st, at, one); if (bad || one) return; if (isp(p, ',')) { p++; continue; } return;
+            var_init(p, s, c, t, nm, cx, st, tl, at, one); if (bad || one) return; if (isp(p, ',')) { p++; continue; } return;
         }
     }
     NI u32 count_list(u32 p, const Scope& s) { u32 n = 0; const u32 e = tk(p).match; for (p++; p < e;) { const u32 q = arg_end(p, e); if (isp(q - 1, DOTS)) { const int c = pack_len(p, q - 1, s); n += c > 0 ? c : 0; } else n++; p = q + (isp(q, ',') ? 1 : 0); } return n; }
-    NI void var_init(u32& p, const Scope& s, Chain& c, u32 t, u32 nm, bool cx, bool st, u32 at, bool one) {
+    NI void var_init(u32& p, const Scope& s, Chain& c, u32 t, u32 nm, bool cx, bool st, bool tl, u32 at, bool one) {
         if (cx) t = mkcv(t, 1); Args a(*this); int n = 0, how = 0; const u32 init = p; if (isp(p, '=')) { how = 3; p++; a[0] = isp(p, '{') ? listval(p, &s) : expr(p, s, 1); n = 1; } else if (isp(p, '{')) { how = 2; a[0] = listval(p, &s); n = 1; if (has_auto(t)) { u32 q = init + 1; a[0] = expr(q, s, 1); how = 1; } } else if (isp(p, '(') && !one) { how = 1; list(p + 1, tk(p).match, &s, a, n); p = tk(p).match + 1; }
         if (bad) return; if (ty(nocv(t)).k == K_TMPL) { t = class_from(t, a, n, at); if (!t) return; } if (has_auto(t)) { if (n != 1) { err(at, "auto needs a value"); return; } t = auto_type(t, a[0], at); if (!t) return; }
         if (ty(t).k == K_UARR) { if (n != 1) { err(at, "array of unknown length"); return; } const u32 q = how == 2 ? init : init + 1; if (isp(q, '{')) { const bool em = emit; emit = false; t = counted(t, q, s); emit = em; if (bad) return; } else if (is_arr(a[0].t)) t = mk(K_ARR, ty(t).a, ty(nocv(a[0].t)).n); else { err(at, "array of unknown length"); return; } } if (ty(t).dep) { err(at, "this type depends on a template parameter"); return; } if (!isref(t) && nocv(t) == K_VOID) { err(at, "a variable of type void"); return; }
-        const u32 v = local(nm, t, (st ? LF_STATIC : 0) | (cx ? LF_CONSTEXPR : 0)); nd(v).b = nd(v).b; const u32 o = use(v); u32 code = 0;
+        const u32 v = local(nm, t, (st ? LF_STATIC : 0) | (tl ? LF_TLS : 0) | (cx ? LF_CONSTEXPR : 0)); nd(v).b = nd(v).b; const u32 o = use(v); u32 code = 0;
         if (isref(t)) { if (n != 1) { err(at, "a reference needs a value"); return; } u32 keep = 0; const u32 r = bind(a[0], t, at, &keep); if (bad) return; code = assign(o, addr(r, ty(t).a)); if (keep) { nd(keep).b = nd(v).b; nd(v).b = keep; } }
         else {
             if ((cx || (cvof(t) & 1)) && !is_arr(t) && (is_int(t) || is_enum(t) || is_ptr(t)) && how) { Val k = a[0]; if (cx) { const u32 sb = bad; const char* sm = msg; bad = 0; u32 q = how == 3 ? init + 1 : init + 1; const u32 lo = locals; locals = nd(v).b; if (!isp(q, '{')) k = constant(q, s, 1); locals = lo; if (bad && !stopped()) { bad = sb; msg = sm; k.known = false; } } if (k.known && k.cat != 5) { nd(v).c |= LF_KNOWN; nd(v).next = lnode(X_INT, nocv(t)); const i64 w = fit(k.v, is_enum(t) ? underlying(t) : t); nd(nd(v).next).a = (u32)(u64)w; nd(nd(v).next).b = (u32)((u64)w >> 32); } }

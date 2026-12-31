@@ -358,7 +358,7 @@ struct Front {
         };
         std::vector<u32> host_main_ent(e.size(), 0);
         for (u32 i = 0; i < e.size(); i++) {
-            const Ent& x = e[i]; if (x.kind != E_CLASS || !x.body) continue;
+            const Ent& x = e[i]; if ((x.kind != E_CLASS && x.kind != E_FUNC) || !x.body) continue;
             if (in_main_file(x.body)) host_main_ent[i] = 1;
             else { const std::string* fn = tok_file(x.body); if (fn && same_dir(*fn)) host_main_ent[i] = 1; }
         }
