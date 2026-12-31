@@ -292,6 +292,8 @@ struct Print : Sema {
             case S_BLOCK: s("{\n"); stmts(x.a); s("}\n"); break;
             case S_SWITCH: s("switch ("); expr_(x.a); s(") {\n"); stmts(x.b); s("}\n"); break;
             case S_CASE: s("case "); expr_(x.a); s(":;\n"); break; case S_DEFAULT: s("default:;\n"); break;
+            case S_LABEL: s("L"); num_(x.a); s(":;\n"); break;
+            case S_GOTO: s("goto L"); num_(x.c); s(";\n"); break;
             case S_ONCE: s("if (!"); vname('o', x.a); s(") { "); vname('o', x.a); s(" = 1;\n"); stmts(x.b); if (nd(x.a).c & LF_DTOR) { s("atexit("); vname('d', x.a); s(");\n"); } s("}\n"); break;
             default: err(1, "internal error: this statement cannot be written"); return;
             }

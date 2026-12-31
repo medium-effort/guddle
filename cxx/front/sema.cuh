@@ -18,7 +18,7 @@ struct Sema : Index {
     const char* msg; int packi; bool waiting, full, two; // two: a name was both a type and something else
     u32 on; struct Seen { u32 p, end; Scope s; int packi; u32 type; Name n; } seen[16]; // on: the instance it waits for
     // While a function is written: emit: build its tree; cst: a constant is needed; throws_: 1 while noexcept(...) looks for calls that may throw, 2 if it found one
-    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[64], ntemp, self, nn, nend, swtype, stop, in_enum, selfn, w_cls, vb_skip_local; i32 w_mem; i64 w_off; bool keep_list; int branch; i32 using_active[8]; u32 using_n; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`
+    bool emit, cst; u8 throws_; u32 locals, vars, nlocal, temps[64], ntemp, self, nn, nend, swtype, stop, in_enum, selfn, w_cls, vb_skip_local, label_head; i32 w_mem; i64 w_off; bool keep_list; int branch; i32 using_active[8]; u32 using_n; // locals: names that can be seen now; vars: all variables of the function; self: the class of `this`; label_head: labels in the function
     struct Keep { u32 locals, self, stop, swtype; int packi, branch; bool emit, cst; u8 throws_; };
     NI Keep outside(bool c) { const Keep k{ locals, self, stop, swtype, packi, branch, emit, cst, throws_ }; locals = self = stop = 0; packi = -1; branch = 0; emit = false; cst = c; throws_ = 0; return k; } // goes on reading somewhere else, where the names of this function mean nothing
     NI void back(const Keep& k) { locals = k.locals; self = k.self; stop = k.stop; swtype = k.swtype; packi = k.packi; branch = k.branch; emit = k.emit; cst = k.cst; throws_ = k.throws_; }
@@ -32,7 +32,7 @@ struct Sema : Index {
         HD operator T*() const { return p; }
     };
     using List32 = Room<u32, MAXT>;
-    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = w_cls = vb_skip_local = 0; w_mem = -1; w_off = 0; keep_list = false; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; using_n = 0; for (Seen& c : seen) c.p = 0; }
+    HD void start(Db* d, u32 i) { init(d, false); room = d->room + (size_t)(i % d->rooms) * d->room_size; rtop = 0; emit = cst = false; throws_ = 0; locals = vars = nlocal = ntemp = self = nn = nend = swtype = in_enum = selfn = w_cls = vb_skip_local = label_head = 0; w_mem = -1; w_off = 0; keep_list = false; branch = 0; msg = nullptr; packi = -1; waiting = full = two = false; on = 0; stop = 0; using_n = 0; for (Seen& c : seen) c.p = 0; }
     // GPU threads have a small stack. A thread that has used half of it does not go deeper: it asks for the constant or
     // alias it needs, stops, and is run again after another thread has worked that out. See Front::asserts.
     NI u32 used() const { volatile char c = 0; const char* a = (const char*)this; const char* b = (const char*)&c; (void)c; return (u32)(a > b ? a - b : b - a); }

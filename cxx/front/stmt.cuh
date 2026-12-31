@@ -225,7 +225,21 @@
         if (h == h_break || h == h_continue) { leave(c, h == h_break ? loop.brk : loop.cont); add(c, node(h == h_break ? S_BREAK : S_CONT)); p += 2; return; }
         if (h == h_switch) { const u32 e = tk(p + 1).match, mark = locals; u32 q = p + 2; Chain o{ 0, 0 }; const u32 semi = past(q, ';'); if (semi < e) { stmt(q, s, o); if (bad) return; } Val v = expr(q, s, 0); if (!bad) v = scalar(v, at); if (bad) return; if (!is_int(v.t) && !is_enum(v.t)) { err(at, "switch on this type"); return; } const u32 k = full_expr(value(v), nocv(v.t)); p = e + 1; const Loop sv = loop; loop.brk = locals; const u32 st = swtype; swtype = nocv(v.t); const u32 b = sub_stmt(p, s); swtype = st; loop = sv; if (bad) return; add(o, node(S_SWITCH, 0, k, b)); leave(o, mark); locals = mark; add(c, node(S_BLOCK, 0, o.first)); return; }
         if (h == h_case) { p++; const Val v = constant(p, s, 2); if (bad) return; if (!v.known || !isp(p, ':')) { err(at, "this is not a constant"); return; } p++; add(c, node(S_CASE, swtype, emit ? num(nocv(v.t), v.v) : 0)); return; } if (h == h_default) { p += 2; add(c, node(S_DEFAULT)); return; }
-        if (h == h_goto || (isid(p) && isp(p + 1, ':'))) { err(at, "goto is not supported yet"); return; } if (h == H("try")) { err(at, "exceptions are not supported yet"); return; } if (h == h_static_assert) { u32 q = p + 2; const Val v = constant(q, s, 1); if (bad) return; if (v.t && ty(v.t).dep) return; if (!v.known || !v.v) { err(at, v.known ? "static_assert failed" : "this is not a constant"); return; } p = past(p, ';') + 1; return; }
+        if (h == h_goto) {
+            p++; if (!isid(p)) { err(p, "label expected"); return; } const u32 nm = p;
+            if (!isp(p + 1, ';')) { err(p + 1, "';' expected"); return; } p += 2;
+            const u32 g = node(S_GOTO, 0, nm, locals); if (!g) return;
+            const u32 wrap = node(S_BLOCK, 0, g); if (!wrap) return;
+            add(c, wrap); return;
+        }
+        if (isid(p) && isp(p + 1, ':')) {
+            for (u32 q = label_head; q; q = nd(q).e) if (tk(nd(q).a).h == h) { err(at, "duplicate label"); return; }
+            const u32 ln = node(S_LABEL, 0, at, locals); if (!ln) return;
+            nd(ln).e = label_head; label_head = ln; add(c, ln);
+            p += 2; if (isp(p, '}') || tk(p).kind == T_EOF) { err(p, "a statement must follow a label"); return; }
+            stmt(p, s, c); return;
+        }
+        if (h == H("try")) { err(at, "exceptions are not supported yet"); return; } if (h == h_static_assert) { u32 q = p + 2; const Val v = constant(q, s, 1); if (bad) return; if (v.t && ty(v.t).dep) return; if (!v.known || !v.v) { err(at, v.known ? "static_assert failed" : "this is not a constant"); return; } p = past(p, ';') + 1; return; }
         if (h == h_using || h == h_typedef) { if (h == h_using && isk(p + 1, h_namespace)) { u32 q = p + 2; const Name n = name(q, s, true); if (!bad && n.kind != N_NS) err(at, "namespace expected"); if (bad) return; locals = lnode(L_NS, 0, 0, locals, (u32)n.e); p = past(p, ';') + 1; return; }
             if (h == h_using && !isp(p + 2, '=')) { u32 q = p + 1; const Name n = name(q, s, false); if (!bad && (n.e < 0 || !isp(q, ';'))) err(at, "this using declaration is not supported yet"); if (bad) return; locals = lnode(L_USE, 0, q - 1, locals, (u32)n.e, n.cls); p = q + 1; return; } u32 nm = 0, t; if (h == h_using) { nm = p + 1; u32 q = p + 3; t = ptype(q, s); } else { u32 q = p + 1; t = specs(q, s); if (t) t = declarator(q, t, s, nm); } if (bad) return; locals = lnode(L_TYPE, t, nm, locals); p = past(p, ';') + 1; return; }
         if ((h == h_struct || h == h_class || h == h_union || h == h_enum) ) { const i32 d = local_def(p); u32 q = p; if (d >= 0) { if (!local_type(q, s, d)) return; if (isp(q + 1, ';')) { p = q + 2; return; } } }
@@ -272,7 +286,41 @@
         const u64 owner = cls ? en(def_of(cls)).h : en(x.ns).h; for (i32 ns = x.ns, up = 1; up; up = ns >= 0, ns = ns >= 0 ? en(ns).ns : ns) for (i32 i = find(ns_scope(ns), tk(x.name).h); i >= 0; i = en(i).next) { const Ent& o = en(i); if (o.kind != E_OUTDEF || !o.body || o.npar != x.npar || ((o.flags ^ x.flags) & (F_CONST | F_DTOR | F_LREF | F_RREF)) || !outer_is(o.name, owner) || ns_scope(out_ns(i)) != ns_scope(x.ns)) continue; u32 a = !o.ntp ? 0 : cls ? D->selargs[nocv(cls)] : 0; if (o.ntp && (x.flags & F_TEMPLATE)) { if (a) { List32 c(*this); u32 k = 0; for (u32 j = 0; j < ln(a) && k < MAXT; j++) c[k++] = li(a, j); for (u32 j = 0; j < ln(args_) && k < MAXT; j++) c[k++] = li(args_, j); a = bad ? 0 : mklist(c, k); } else a = args_; } if ((o.ntp || args_) && !a) continue; const u32 sb = bad; bad = 0; const u32 Q = sig(i, cls, a); const bool ok = Q == P && !bad; bad = sb; if (ok) { args_ = a; return i; } } return e;
     }
     NI bool outer_is(u32 name, u64 h) const { u32 q = name; if (isp(q - 1, '~')) q--; if (!isp(q - 1, COLONS)) return false; q -= 2; if (isp(q, '>')) { int d = 0; for (;; q--) { if (isp(q, '>')) d++; else if (isp(q, '<') && !--d) { q--; break; } } } return isid(q) && tk(q).h == h; }
-    NI void begin(Inst& I, u32 cls, bool is_const) { emit = true; cst = false; locals = vars = 0; nlocal = 0; ntemp = 0; branch = 0; throws_ = 0; retv = selfn = 0; loop = { 0, 0 }; swtype = 0; packi = -1; stop = 0; self = cls ? mkcv(cls, is_const ? 1 : 0) : 0; (void)I; }
+    NI u32 find_label(u64 h) const { for (u32 q = label_head; q; q = nd(q).e) if (tk(nd(q).a).h == h) return q; return 0; }
+    NI bool local_active(u32 head, u32 l) const { for (u32 q = head; q; q = nd(q).b) if (q == l) return true; return false; }
+    NI u32 goto_chain(u32 g) { // prepend destructors for the scopes a goto leaves
+        const u32 at = nd(g).a, lab = find_label(tk(at).h);
+        if (!lab) { err(at, "unknown label"); return g; }
+        const u32 lv = nd(lab).b, gv = nd(g).b; nd(g).c = nd(lab).a;
+        for (u32 l = lv; l; l = nd(l).b) if (nd(l).op == L_VAR && !(nd(l).c & LF_STATIC) && !local_active(gv, l)) { err(at, "goto enters the scope of a local variable"); return g; }
+        u32 first = 0, last = 0;
+        for (u32 l = gv; l && !bad; l = nd(l).b) {
+            if (nd(l).op != L_VAR || !(nd(l).c & LF_DTOR) || (nd(l).c & LF_STATIC) || local_active(lv, l)) continue;
+            const u32 t = noref(nd(l).t), o = nd(l).c & LF_BYPTR ? node(X_DEREF, t, use(l)) : use(l);
+            const u32 d = destroy(o, t, false); if (bad) return g; if (!d) continue;
+            const u32 s = node(S_EXPR, 0, d); if (!s) return g;
+            if (last) nd(last).next = s; else first = s; last = s;
+        }
+        if (!first) return g; nd(last).next = g; return first;
+    }
+    NI void resolve_gotos(u32 n) {
+        for (; n && !bad && !stopped(); n = nd(n).next) {
+            if (low()) { err(1, "nested too deeply"); return; }
+            const Node x = nd(n);
+            switch (x.op) {
+            case S_BLOCK:
+                if (x.a && nd(x.a).op == S_GOTO && !nd(x.a).next) { const u32 h = goto_chain(x.a); if (!bad) nd(n).a = h; }
+                else resolve_gotos(x.a);
+                break;
+            case S_IF: resolve_gotos(x.b); if (!bad) resolve_gotos(x.c); break;
+            case S_WHILE: case S_DO: resolve_gotos(x.b); break;
+            case S_FOR: resolve_gotos(x.d); break;
+            case S_SWITCH: resolve_gotos(x.b); break;
+            default: break;
+            }
+        }
+    }
+    NI void begin(Inst& I, u32 cls, bool is_const) { emit = true; cst = false; locals = vars = 0; nlocal = 0; ntemp = 0; branch = 0; throws_ = 0; retv = selfn = 0; loop = { 0, 0 }; swtype = 0; packi = -1; stop = 0; label_head = 0; self = cls ? mkcv(cls, is_const ? 1 : 0) : 0; (void)I; }
     NI u32 param_nodes(u32 mark) { u32 first = 0; for (u32 l = locals; l != mark; l = nd(l).b) if (nd(l).op == L_VAR) { const u32 u = lnode(X_LOCAL, nd(l).t, l); nd(u).next = first; first = u; } return first; } // in order
     NI void run_fn(Inst& I) {
         if (I.args >= SPECIAL) { const u32 w = I.args - SPECIAL, k = w & 15; if (k == SP_VTABLE) { begin(I, I.cls, false); run_vtable(I, w >> 4 & 15); } else if (k == SP_THUNK) run_thunk(I, w >> 4 & 15, w >> 8); else if (k == SP_VFPTR) run_vfptr(I); else if (k == SP_DELETE) run_delete(I); else if (k == SP_STATIC) run_static(I); else if (k == SP_ARR_NEW || k == SP_ARR_DEL) run_array(I, k == SP_ARR_DEL); else run_special(I, k, (int)(w >> 4 & 15)); return; }
@@ -282,7 +330,7 @@
         Chain c{ 0, 0 }; vb_skip_local = 0; if (x0.flags & F_LAMBDA) open_captures(I.cls, c); const u32 mark = locals; push_params(e, I.sig); I.params = param_nodes(mark);
         if (x0.flags & F_CTOR) ctor_start(c, x.init, x.body, I.cls, s, x.name); if (bad) return;
         if ((x0.flags & F_DTOR) && has_vbases(I.cls)) vb_skip_local = vb_begin_skip(c, 1);
-        const u32 body = block(x.body, s); if (bad) return; add(c, body); if (x0.flags & F_DTOR) dtor_end(c, I.cls); leave(c, 0); if (bad) return; if (has_auto(rtype)) rtype = K_VOID; I.ret = rtype;
+        const u32 body = block(x.body, s); if (bad) return; resolve_gotos(body); if (bad) return; add(c, body); if (x0.flags & F_DTOR) dtor_end(c, I.cls); leave(c, 0); if (bad) return; if (has_auto(rtype)) rtype = K_VOID; I.ret = rtype;
         if (retv) { const u32 u = lnode(X_LOCAL, nd(retv).t, retv); nd(u).next = I.params; I.params = u; } I.root = node(S_BLOCK, 0, c.first); I.vars = vars;
     }
     HD Val self_part(u32 cat) { Val v = made(self, (u8)cat, node(X_DEREF, self, self_ptr())); return v; }

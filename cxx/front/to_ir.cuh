@@ -241,6 +241,7 @@ private:
         std::vector<int> pending;
         std::vector<Flow> flow;
         std::unordered_map<uint32_t, int> case_label;
+        std::unordered_map<uint32_t, int> user_label;
         bool gap_flag = false;
         std::string gap_kind;
         std::string gapmsg;
@@ -1023,6 +1024,13 @@ private:
         return (uint32_t)f.ops.size() - 1;
     }
     uint32_t new_label(FnCtx& f) { f.labels.push_back(-1); return (uint32_t)f.labels.size() - 1; }
+    uint32_t user_label(FnCtx& f, uint32_t tok) {
+        auto it = f.user_label.find(tok);
+        if (it != f.user_label.end()) return (uint32_t)it->second;
+        uint32_t id = new_label(f);
+        f.user_label[tok] = (int)id;
+        return id;
+    }
     void bind_label(FnCtx& f, uint32_t l) { f.pending.push_back((int)l); }
     uint32_t emit_jmp(FnCtx& f, uint32_t label) {
         uint32_t at = emit(f, IR_JMP, 0, 0, 0);
@@ -2691,8 +2699,12 @@ private:
             break;
         }
         case S_GOTO:
+            emit_jmp(f, user_label(f, x.c));
+            ok = true;
+            break;
         case S_LABEL:
-            ok = gap_node(f, "unsupported statement", n);
+            bind_label(f, user_label(f, x.a));
+            ok = true;
             break;
         default:
             ok = gap_node(f, "unsupported statement", n);

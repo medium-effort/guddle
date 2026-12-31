@@ -168,7 +168,7 @@ parameter packs, overloads, lambdas, `constexpr`, structured bindings, pointers 
 Microsoft's own headers for vectors, strings, maps, sets, lists, smart pointers, algorithms, `std::function`,
 `std::optional`, `std::variant` and `std::tuple`.
 
-**Does not work yet:** `<iostream>`, exceptions, virtual base classes, `goto`, `alignas`, `dynamic_cast`, and C++20.
+**Does not work yet:** `<iostream>`, exceptions, virtual base classes, `alignas`, `dynamic_cast`, and C++20.
 Headers are read with exceptions turned off. Larger programs can still be refused or, in the worst case, give wrong results.
 
 **Speed:** this step is slow on the GPU so far. One CPU core runs the same C++ front end 15 to 25 times faster in the

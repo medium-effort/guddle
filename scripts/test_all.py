@@ -26,6 +26,7 @@ def all_tests(seed):
         ("limits", SLOTS, [python, TESTS / "test_limits.py"]),
         ("kernels", 0, [python, TESTS / "check_kernels.py"]),
         ("cxx", 1, [python, ROOT / "cxx" / "test.py"]),
+        ("cxxgoto", 1, [python, ROOT / "cxx" / "test_goto.py"]),
         ("server", 1, [python, TESTS / "test_server.py"]),
         ("language", 1, ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SCRIPTS / "test_win64.ps1"]),
         ("random", 1, [python, TESTS / "test_optimizer.py", seed, 30]),
