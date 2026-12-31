@@ -64,6 +64,21 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 }
 
 # ---- nvcc ----
+$nvccCompat = @()
+$msvc_major = 0; $msvc_minor = 0
+if ($env:VCToolsVersion -match '^(\d+)\.(\d+)') {
+    $msvc_major = [int]$Matches[1]; $msvc_minor = [int]$Matches[2]
+} elseif (Get-Command cl.exe -ErrorAction SilentlyContinue) {
+    $cl_banner = (& cl.exe 2>&1 | Select-Object -First 1 | Out-String)
+    if ($cl_banner -match 'Version\s+(\d+)\.(\d+)') {
+        $cl_major = [int]$Matches[1]; $cl_minor = [int]$Matches[2]
+        if ($cl_major -eq 19) { $msvc_major = 14; $msvc_minor = $cl_minor }
+    }
+}
+if ($msvc_major -gt 14 -or ($msvc_major -eq 14 -and $msvc_minor -ge 50)) {
+    $nvccCompat += "-allow-unsupported-compiler"
+}
+
 $nvcc = (Get-Command nvcc.exe -ErrorAction SilentlyContinue).Source
 if (-not $nvcc -and $env:CUDA_PATH) {
     $cand = Join-Path $env:CUDA_PATH "bin\nvcc.exe"
@@ -96,7 +111,18 @@ $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 $target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
 Write-Host "gpu2exe build: $Arch, $nvcc"
 
-$common = $target + @("-std=c++17",
+# Each split ptxas job needs roughly 1-2 GB; several units already compile in parallel,
+# so avoid a nested split-compile storm when free RAM is limited.
+$freeGb = 0
+try {
+    $freeGb = [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB)
+} catch { $freeGb = 0 }
+if (-not $PSBoundParameters.ContainsKey('Jobs') -and $freeGb -gt 0 -and $freeGb -lt 12 -and $Jobs -gt 1) {
+    Write-Host "  low free RAM (${freeGb} GB): capping -Jobs from $Jobs to 1"
+    $Jobs = 1
+}
+
+$common = $target + $nvccCompat + @("-std=c++17",
             "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",
             "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
             "-diag-suppress=177,550")
