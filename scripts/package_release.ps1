@@ -11,7 +11,7 @@
   Base name of the built executable and runtime library (default: gpu2exe, which packs
   build\gpu2exe.exe and build\gpu2exe_rt.lib).
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.0
+  powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.1
 #>
 param(
     [Parameter(Mandatory)][string]$Version,
