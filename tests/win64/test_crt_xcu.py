@@ -34,7 +34,7 @@ def msvc_env():
     vs = subprocess.run([str(vswhere), "-latest", "-products", "*", "-property", "installationPath"],
                         capture_output=True, text=True, timeout=30).stdout.strip()
     out = subprocess.run(f'"{vs}\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>&1 && set',
-                         shell=True, capture_output=True, text=True, timeout=60).stdout
+                         shell=True, capture_output=True, text=True, timeout=180).stdout
     env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     env["TEMP"] = os.environ.get("TEMP", tempfile.gettempdir())
     env["TMP"] = os.environ.get("TMP", tempfile.gettempdir())
