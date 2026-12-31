@@ -51,6 +51,68 @@ inline int shared_data = 40;
 int other() { return twice(3) + add(1, 3) + shared_data; }
 """
 
+# One TU through Direct IR, the other through MSVC cl.exe: exercises exported
+# symbol names/flags (MSVC mangling, ctors/dtors/operators, template
+# specializations, global variables, extern "C", and cross-TU inline/template data).
+TU_ABI_A = """int g_counter = 5;
+int add(int a, int b) { return a + b; }
+int g_inited = add(2, 3);
+extern "C" int c_add(int a, int b) { return a + b + 100; }
+template<class T> T tmax(T a, T b) { return a > b ? a : b; }
+template<class T> struct Box { T v; Box(T x) : v(x) {} T get() const { return v; } };
+struct Counter {
+    int v;
+    Counter(int x);
+    ~Counter();
+    int get() const;
+    int operator+(const Counter& o) const { return v + o.v; }
+};
+Counter::Counter(int x) : v(x) {}
+Counter::~Counter() {}
+int Counter::get() const { return v; }
+int use_counter(int a, int b) { Counter c(a); Counter d(b); return c + d; }
+int box_value(Box<int>& b) { return b.get(); }
+int use_tmax(int a, int b) { return tmax(a, b); }
+int next_id() { static int v = 10; return v++; }
+"""
+
+TU_ABI_B = """int add(int a, int b);
+extern "C" int c_add(int a, int b);
+extern int g_counter;
+extern int g_inited;
+template<class T> T tmax(T a, T b);
+extern template int tmax<int>(int, int);
+template<class T> struct Box { T v; Box(T x) : v(x) {} T get() const { return v; } };
+struct Counter {
+    int v;
+    Counter(int x);
+    ~Counter();
+    int get() const;
+    int operator+(const Counter& o) const;
+};
+int box_value(Box<int>& b);
+int use_tmax(int a, int b);
+int next_id();
+int main() {
+    int ok = 0;
+    if (g_counter != 5) ok |= 1;
+    if (g_inited != 5) ok |= 2;
+    if (add(3, 4) != 7) ok |= 4;
+    if (c_add(3, 4) != 107) ok |= 8;
+    if (tmax<int>(3, 9) != 9) ok |= 16;
+    if (use_tmax(11, 2) != 11) ok |= 32;
+    Box<int> b(42);
+    if (box_value(b) != 42) ok |= 64;
+    Counter c(7);
+    Counter d(5);
+    if (c.get() != 7) ok |= 128;
+    if ((c + d) != 12) ok |= 256;
+    if (next_id() != 10) ok |= 512;
+    if (next_id() != 11) ok |= 1024;
+    return ok;
+}
+"""
+
 
 def main():
     front = BUILD / "front.cpu.exe"
@@ -110,6 +172,52 @@ def main():
             rc, out = run([exe], env, work)
             ok = rc == 0
             print(("ok    " if ok else "FAIL  ") + "multi-TU inline/template/inline-var COMDAT (%s) rc=%d" % (linker, rc))
+            if not ok:
+                return 1
+
+            # Direct IR TU A linked against MSVC TU B (mangled names, symbols, data, ctors/dtors).
+            src_a = work / "abi_a.cpp"
+            src_b = work / "abi_b.cpp"
+            src_a.write_text(TU_ABI_A, encoding="utf-8")
+            src_b.write_text(TU_ABI_B, encoding="utf-8")
+            pre = work / "abi_a.i"
+            p = subprocess.run([cl, "/nologo", "/std:c++17", "/D_HAS_EXCEPTIONS=0", "/EP", str(src_a)],
+                               cwd=str(work), env=env, capture_output=True, timeout=60)
+            if p.returncode != 0 or not p.stdout:
+                print("FAIL cl /EP abi_a: %s" % p.stderr.decode("utf-8", "replace")[:300])
+                return 1
+            pre.write_bytes(p.stdout)
+            bundle = work / "abi_a.gxir"
+            obj_a = work / "abi_a.obj"
+            obj_b = work / "abi_b.obj"
+            rc, log = run([front, "--cpu", "--export-all", "--ir-bundle", bundle, pre], env, work)
+            if rc != 0 or not bundle.exists():
+                print("FAIL front --ir-bundle abi_a (%d): %s" % (rc, log[:300]))
+                return 1
+            rc, log = run([gpu2exe, "-c", "--from-ir", bundle, "-o", obj_a], env, work)
+            if rc != 0 or not obj_a.exists():
+                print("FAIL gpu2exe --from-ir -c abi_a (%d): %s" % (rc, log[:300]))
+                return 1
+            rc, log = run([cl, "/nologo", "/std:c++17", "/D_HAS_EXCEPTIONS=0", "/c", str(src_b),
+                           "/Fo" + str(obj_b)], env, work)
+            if rc != 0 or not obj_b.exists():
+                print("FAIL cl /c abi_b (%d): %s" % (rc, log[:400]))
+                return 1
+            exe = work / "ir_msvc_tu.exe"
+            if lld:
+                libpaths = ["/LIBPATH:" + p for p in (env.get("LIB") or env.get("Lib") or "").split(";") if p]
+                rc, log = run([lld, "/nologo", "/subsystem:console", "/entry:mainCRTStartup",
+                               "/out:" + str(exe), obj_a, obj_b, "libcmt.lib", *libpaths], env, work)
+                linker = "lld-link"
+            else:
+                rc, log = run([gpu2exe, obj_a, obj_b, "-o", exe, "-llibcpmt"], env, work)
+                linker = "gpu2exe"
+            if rc != 0 or not exe.exists():
+                print("FAIL link IR+MSVC TU (%s, %d): %s" % (linker, rc, log[:500]))
+                return 1
+            rc, out = run([exe], env, work)
+            ok = rc == 0
+            print(("ok    " if ok else "FAIL  ") + "Direct IR TU + MSVC TU symbol/link parity (%s) rc=%d" % (linker, rc))
             return 0 if ok else 1
     finally:
         if guard is not None:

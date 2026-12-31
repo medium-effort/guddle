@@ -429,51 +429,40 @@ private:
             } else if (s.kind == SYM_STRING) {
                 s.flags = 1; s.size = (uint32_t)s.bytes.size(); s.align = 1;
             } else if (s.kind == SYM_DATA) {
-                if (s.bytes.empty() && s.size == 0) { s.size = 8; s.align = 8; }
-                if (!s.flags) s.flags = 1;
-                if ((s.flags & 1) && s.inst < D->cnt[C_INST] && s.name.find('@') != std::string::npos) {
+                const bool var_def = s.inst > 0 && s.inst < D->cnt[C_INST] && is_var_inst(D->inst[s.inst]);
+                if (var_def) {
                     const Inst& I = D->inst[s.inst];
-                    u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
-                    if (ent < D->cnt[C_ENT]) {
-                        const Ent& e = D->ent[ent];
-                        if (!(e.flags & (F_STATIC | F_ANON)) && I.args < Sema::SPECIAL &&
-                            ((e.flags & F_INLINE) || I.args != 0))
-                            s.flags |= 2 | 4; // inline/template variable definition (COMDAT)
+                    if (is_export_var(I)) {
+                        const Ent& e = D->ent[(uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK)];
+                        std::string nm = msvc_name(e, I, true);
+                        if (!nm.empty()) { s.name = nm; s.flags = 3 | (is_weak_def(I) ? 4 : 0); }
+                        else { s.flags = 1; }
+                    } else {
+                        s.flags = 1;
                     }
+                    if (s.bytes.empty() && s.size == 0) { s.size = 8; s.align = 8; }
+                } else {
+                    if (s.bytes.empty() && s.size == 0) { s.size = 8; s.align = 8; }
+                    if (!s.flags) s.flags = 1;
                 }
             } else if (s.kind == SYM_FUNC) {
-                bool has_body = s.inst < D->cnt[C_INST] && D->inst[s.inst].root != 0;
-                if (has_body) {
-                    bool is_main_fn = false;
+                if (s.inst < D->cnt[C_INST]) {
                     const Inst& I = D->inst[s.inst];
-                    if (I.args < Sema::SPECIAL && !((u32)I.ent & (u32)EMIT)) {
-                        u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
-                        if (ent < D->cnt[C_ENT]) {
-                            const Ent& e = D->ent[ent];
-                            if (e.h == h_main && e.scope == GLOBAL && s.name.rfind("main@", 0) == 0) is_main_fn = true;
+                    if (I.root && !skip_fn_body(I)) {
+                        if (is_main_inst(I)) { s.name = "main"; s.flags = 3; }
+                        else if (is_export_fn(I)) {
+                            const Ent& e = D->ent[(uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK)];
+                            std::string nm = msvc_name(e, I, false);
+                            if (!nm.empty()) { s.name = nm; s.flags = 3 | (is_weak_def(I) ? 4 : 0); }
+                            else { s.flags = 1; }
+                        } else {
+                            s.flags = 1;
                         }
+                    } else {
+                        s.name = external_func_name(s.inst);
+                        s.flags = 2;
                     }
-                    bool weak_def = false;
-                    if (I.args < Sema::SPECIAL && !((u32)I.ent & (u32)EMIT)) {
-                        u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
-                        if (ent < D->cnt[C_ENT]) {
-                            const Ent& e = D->ent[ent];
-                            if (!(e.flags & (F_STATIC | F_ANON))) {
-                                weak_def = (e.flags & (F_INLINE | F_CONSTEXPR)) != 0;
-                                if (I.args != 0) weak_def = true; // template specialization
-                                if (e.parent >= 0 && e.parent < (i32)D->cnt[C_ENT] && e.body) {
-                                    const Ent& pc = D->ent[e.parent];
-                                    if (pc.body && pc.body < D->ntok && e.body > pc.body && e.body < D->tok[pc.body].match)
-                                        weak_def = true; // member function defined inside its class is implicitly inline
-                                }
-                            }
-                        }
-                    }
-                    if (is_main_fn) { s.name = "main"; s.flags = 3; }
-                    else if (weak_def) { s.flags = 1 | 2 | 4; }
-                    else { s.flags = 1; }
                 } else {
-                    s.name = external_func_name(s.inst);
                     s.flags = 2;
                 }
             }
@@ -750,7 +739,7 @@ private:
     }
     void mg_m_operator(const Ent& x, std::string& o) {
         struct Op { u64 h; const char* n; };
-        const Op l[] = { { '=', "?4" }, { P2('>', '>'), "?5" }, { P2('<', '<'), "?6" }, { '!', "?7" }, { P2('=', '='), "?8" }, { P2('!', '='), "?9" }, { '[', "?A" }, { ARROW, "?C" }, { '*', "?D" }, { P2('+', '+'), "?E" }, { P2('-', '-'), "?F" }, { '-', "?G" }, { '+', "?H" }, { '&', "?I" }, { '/', "?K" }, { '%', "?L" }, { '<', "?M" }, { P2('<', '='), "?N" }, { '>', "?O" }, { P2('>', '='), "?P" }, { '(', "?R" }, { '~', "?S" }, { '^', "?T" }, { '|', "?U" }, { P2('+', '='), "?Y" }, { P2('-', '='), "?Z" }, { h_new, "?2" }, { mix(h_new, '['), "?_U" }, { h_delete, "?3" }, { mix(h_delete, '['), "?_V" } };
+        const Op l[] = { { '=', "?4" }, { P2('>', '>'), "?5" }, { P2('<', '<'), "?6" }, { '!', "?7" }, { P2('=', '='), "?8" }, { P2('!', '='), "?9" }, { '[', "?A" }, { ARROW, "?C" }, { '*', "?D" }, { P2('+', '+'), "?E" }, { P2('-', '-'), "?F" }, { '-', "?G" }, { '+', "?H" }, { '&', "?I" }, { '/', "?K" }, { '%', "?L" }, { '<', "?M" }, { P2('<', '='), "?N" }, { '>', "?O" }, { P2('>', '='), "?P" }, { '(', "?R" }, { '~', "?S" }, { '^', "?T" }, { '|', "?U" }, { P2('+', '='), "?Y" }, { P2('-', '='), "?Z" }, { h_new, "?2" }, { mix(h_new, '['), "?_U" }, { h_delete, "?3" }, { mix(h_delete, '['), "?_V" }, { P3('<', '=', '>'), "?__M" } };
         for (const Op& op : l) if (h_oper(op.h) == x.h) { o += op.n; return; }
         mg_bad = true;
     }
@@ -761,14 +750,83 @@ private:
             if (isp(q + 1, ':')) a = isk(q, h_private) ? 0 : isk(q, h_protected) ? 1 : isk(q, h_public) ? 2 : a;
         return a;
     }
+    bool m_ok_args(u32 l) const {
+        for (u32 i = 0; i < ln(l); i++) {
+            const u32 t = li(l, i); const Type x = ty(t);
+            if (x.k == K_PACK) { if (ln(x.list) && !m_ok_args(x.list)) return false; continue; }
+            if (x.k == K_VALUE) continue;
+            if (x.k == K_TMPL) { if (!m_ok_cls((i32)x.a, x.own, 0)) return false; continue; }
+            if (x.k == K_CV) { if (!m_ok_type(x.a)) return false; continue; }
+            if (x.k == K_FUNC) { if (!m_ok_func(t)) return false; continue; }
+            if (is_arr(t)) { if (!m_ok_type(t)) return false; continue; }
+            if (!m_ok_type(t)) return false;
+        }
+        return true;
+    }
+    bool m_ok_cls(i32 e, u32 own, u32 list) const {
+        if (e < 0 || e >= (i32)D->cnt[C_ENT] || (en(e).flags & F_LAMBDA)) return false;
+        if (list && !m_ok_args(list)) return false;
+        if (own) { const Type o = ty(nocv(own)); return o.k == K_CLASS && m_ok_cls((i32)o.a, o.own, o.list); }
+        if (en(e).parent >= 0) return m_ok_cls(en(e).parent, 0, 0);
+        return true;
+    }
+    bool m_ok_type(u32 t) const {
+        const Type x = ty(t);
+        switch (x.k) {
+        case K_VOID: case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: case K_CHAR8: case K_WCHAR: case K_CHAR16: case K_CHAR32:
+        case K_SHORT: case K_USHORT: case K_INT: case K_UINT: case K_LONG: case K_ULONG: case K_LLONG: case K_ULLONG:
+        case K_FLOAT: case K_DOUBLE: case K_LDOUBLE: case K_NULLPTR: return true;
+        case K_CV: if ((x.n & 1) && ty(x.a).k == K_PTR) return m_ok_ptr(x.a); return m_ok_type(x.a);
+        case K_PTR: case K_LREF: case K_RREF: return m_ok_ptr(t);
+        case K_ENUM: return m_ok_cls((i32)x.a, x.own, 0);
+        case K_CLASS: return !(en((i32)x.a).flags & F_LAMBDA) && m_ok_cls((i32)x.a, x.own, x.list);
+        case K_ARR: return m_ok_type(x.a);
+        default: return false;
+        }
+    }
+    bool m_ok_ptr(u32 t) const {
+        const u32 a = ty(t).a;
+        if (ty(nocv(a)).k == K_FUNC) return m_ok_func(nocv(a));
+        if (is_arr(a)) return m_ok_type(nocv(a));
+        return m_ok_type(a);
+    }
+    bool m_ok_func(u32 f) const {
+        const Type x = ty(f);
+        if (!m_ok_type(nocv(x.a))) return false;
+        for (u32 i = 0; i < ln(x.list); i++) if (!m_ok_type(nocv(li(x.list, i)))) return false;
+        return true;
+    }
+    bool m_ok_operator(const Ent& x) const {
+        const u64 hs[] = { '=', P2('>', '>'), P2('<', '<'), '!', P2('=', '='), P2('!', '='), '[', ARROW, '*', P2('+', '+'), P2('-', '-'), '-', '+', '&', '/', '%', '<', P2('<', '='), '>', P2('>', '='), '(', '~', '^', '|', P2('+', '='), P2('-', '='), h_new, mix(h_new, '['), h_delete, mix(h_delete, '['), P3('<', '=', '>') };
+        for (u64 h : hs) if (h_oper(h) == x.h) return true;
+        return false;
+    }
+    bool m_ok_symbol(const Ent& x, u32 cls, u32 args, u32 ret, u32 sig_, u32 type_) const {
+        if (x.flags & F_LAMBDA) return false;
+        const bool fn = x.kind == E_FUNC, ctor_ = fn && (x.flags & F_CTOR), dtor_ = fn && (x.flags & F_DTOR);
+        if (args && !ctor_ && !dtor_ && !m_ok_args(args)) return false;
+        if (fn && isk(x.name, h_operator) && !(x.flags & F_CONV) && !m_ok_operator(x)) return false;
+        if (cls) { const Type o = ty(cls); if (!m_ok_cls((i32)o.a, o.own, o.list)) return false; }
+        if (fn) {
+            if (!ctor_ && !dtor_ && !m_ok_type(nocv(ret))) return false;
+            for (u32 i = 0; i < ln(sig_); i++) if (!m_ok_type(nocv(li(sig_, i)))) return false;
+        } else if (!m_ok_type(nocv(type_))) return false;
+        return true;
+    }
     std::string mangle_symbol(const Ent& x, u32 cls, u32 args, u32 ret, u32 sig_, u32 type_, u32 at) {
         (void)at;
+        if (!m_ok_symbol(x, cls, args, ret, sig_, type_)) return "";
         mg_bad = false;
         std::string o; o.push_back('?');
         MNames m;
         const bool fn = x.kind == E_FUNC, ctor_ = fn && (x.flags & F_CTOR), dtor_ = fn && (x.flags & F_DTOR);
-        if (args) return "";
-        if (ctor_ || dtor_) o += ctor_ ? "?0" : "?1";
+        if (args && !ctor_ && !dtor_) {
+            o += "?$";
+            if (fn && isk(x.name, h_operator) && !(x.flags & F_CONV)) mg_m_operator(x, o);
+            else mg_again_first(m, x, o);
+            mg_m_args(args, m, o);
+            o.push_back('@');
+        } else if (ctor_ || dtor_) o += ctor_ ? "?0" : "?1";
         else if (fn && isk(x.name, h_operator)) { if (x.flags & F_CONV) o += "?B"; else mg_m_operator(x, o); }
         else mg_m_word(x, m, o);
         if (mg_bad) return "";
@@ -793,7 +851,8 @@ private:
             }
             o.push_back('A');
             if (ctor_ || dtor_) o.push_back('@');
-            else { mg_m_result(ret, m, o); mg_m_params(sig_, (x.flags & F_ELLIPSIS) != 0, m, o); }
+            else mg_m_result(ret, m, o);
+            mg_m_params(sig_, (x.flags & F_ELLIPSIS) != 0, m, o);
             o.push_back('Z');
         }
         return mg_bad ? std::string() : o;
@@ -813,14 +872,80 @@ private:
         }
         return false;
     }
+    bool internal_scope(const Ent& x) const {
+        if (x.flags & F_ANON) return true;
+        for (i32 ns = x.ns; ns >= 0; ns = en(ns).ns) if (en(ns).flags & F_ANON) return true;
+        for (i32 p = x.parent; p >= 0; p = en(p).parent) { if (en(p).flags & F_ANON) return true; for (i32 ns = en(p).ns; ns >= 0; ns = en(ns).ns) if (en(ns).flags & F_ANON) return true; }
+        return false;
+    }
+    bool is_export_fn(const Inst& I) {
+        if (find(GLOBAL, h_main) >= 0) return false;
+        if (I.args >= Sema::SPECIAL || ((u32)I.ent & (u32)EMIT)) return false;
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        if (ent >= D->cnt[C_ENT]) return false;
+        const Ent& x = D->ent[ent];
+        if (x.kind != E_FUNC || is_intrinsic_helper(I) || internal_scope(x)) return false;
+        if ((x.flags & F_TEMPLATE) && !I.args) return false;
+        const bool member = x.parent >= 0;
+        if (!member && (x.flags & F_STATIC)) return false;
+        if (!m_ok_symbol(x, I.cls, I.args, I.ret, I.sig, 0)) return false;
+        return true;
+    }
+    bool is_export_var(const Inst& I) {
+        if (find(GLOBAL, h_main) >= 0) return false;
+        if (I.args >= Sema::SPECIAL || I.args || !((u32)I.ent & (u32)EMIT) || I.params == 2) return false;
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        if (ent >= D->cnt[C_ENT]) return false;
+        const Ent& x = D->ent[ent];
+        if (x.kind != E_VAR || internal_scope(x) || (x.flags & F_TEMPLATE)) return false;
+        if ((x.flags & F_CONSTEXPR) && I.params == 3 && (I.root || I.fini)) return false;
+        const bool member = x.parent >= 0;
+        if (!member && (x.flags & F_STATIC)) return false;
+        if (!m_ok_symbol(x, I.cls, I.args, I.ret, I.sig, I.sig)) return false;
+        return true;
+    }
+    bool is_weak_def(const Inst& I) const {
+        if (I.args >= Sema::SPECIAL) return false;
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        if (ent >= D->cnt[C_ENT]) return false;
+        const Ent& x = D->ent[ent];
+        if (x.flags & (F_INLINE | F_CONSTEXPR | F_TEMPLATE)) return true;
+        if (x.parent >= 0 && x.kind == E_FUNC) return true;
+        if (I.cls) { const Type& ct = ty(I.cls); if (ct.list || (ct.own && ty(nocv(ct.own)).list)) return true; }
+        return I.args != 0;
+    }
+    bool is_main_inst(const Inst& I) const {
+        if (I.args >= Sema::SPECIAL || ((u32)I.ent & (u32)EMIT)) return false;
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        if (ent >= D->cnt[C_ENT]) return false;
+        const Ent& x = D->ent[ent];
+        return x.kind == E_FUNC && x.h == h_main && x.scope == GLOBAL;
+    }
+    bool skip_fn_body(const Inst& I) const {
+        if (I.args >= Sema::SPECIAL || !I.root) return false;
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        if (ent >= D->cnt[C_ENT]) return false;
+        const Ent& x = D->ent[ent];
+        if (!x.body) return false;
+        // Match print.cuh skip_tls_body: UCRT's inline wmemcmp uses unsupported AVX2 intrinsics.
+        return (x.flags & (F_EXTC | F_INLINE)) == (F_EXTC | F_INLINE) && x.h == H("wmemcmp");
+    }
+    std::string msvc_name(const Ent& x, const Inst& I, bool is_var) {
+        if (x.flags & F_EXTC) return ntext(x.name);
+        return mangle_symbol(x, I.cls, I.args, is_var ? 0 : I.ret, I.sig, is_var ? I.sig : 0, x.name);
+    }
     std::string external_func_name(uint32_t inst) {
         const Inst& I = D->inst[inst];
         uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
         if (ent < D->cnt[C_ENT]) {
             const Ent& x = D->ent[ent];
-            if (x.flags & F_EXTC) return ntext(x.name);
-            std::string m = mangle_symbol(x, I.cls, I.args, I.ret, I.sig, 0, x.name);
-            if (!m.empty()) return m;
+            std::string nm;
+            if (x.flags & F_EXTC) nm = ntext(x.name);
+            else nm = mangle_symbol(x, I.cls, I.args, I.ret, I.sig, 0, x.name);
+            if (!nm.empty()) {
+                if ((x.dll & 2) && !(x.flags & F_CTOR)) nm = "__imp_" + nm;
+                return nm;
+            }
         }
         return raw_inst_name(inst);
     }
@@ -926,20 +1051,20 @@ private:
         uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
         uint32_t sz = 8, al = 8;
         type_layout(I.sig, sz, al);
-        if (I.params == 2 && ent < D->cnt[C_ENT]) {
-            const Ent& x = D->ent[ent];
+        Symbol& s = symbols_[id];
+        if (I.params == 2) {
             std::string nm;
-            if (x.flags & F_EXTC) nm = ntext(x.name);
-            else nm = mangle_symbol(x, I.cls, I.args, I.ret, I.sig, I.sig, x.name);
-            if (nm.empty()) nm = ntext(x.name);
-            Symbol& s = symbols_[id];
+            if (ent < D->cnt[C_ENT]) {
+                const Ent& x = D->ent[ent];
+                if (x.flags & F_EXTC) nm = ntext(x.name);
+                else nm = mangle_symbol(x, I.cls, I.args, 0, 0, I.sig, x.name);
+                if (nm.empty()) nm = ntext(x.name);
+            }
             s.kind = SYM_DATA; s.name = nm; s.bytes.clear(); s.size = 0; s.align = 1;
             s.flags = 2; s.fixed = true; s.relocs.clear();
             return;
         }
-        Symbol& s = symbols_[id];
-        s.kind = SYM_DATA; s.size = sz; s.align = al; s.flags = 1; s.fixed = true;
-        s.relocs.clear();
+        s.kind = SYM_DATA; s.size = sz; s.align = al; s.flags = 0; s.fixed = false; s.relocs.clear();
         if (I.params == 1) {
             uint64_t v = 0;
             if (I.root) {
@@ -3509,6 +3634,7 @@ inline JsonReport ToIr::lower_all(Db* db) {
             if (ent < D->cnt[C_ENT] && D->ent[ent].kind == E_FUNC) is_func = true;
         }
         if (!is_func) continue;
+        if (skip_fn_body(I)) continue;
         rep.functions_total++;
         FnCtx f;
         f.inst = id;
