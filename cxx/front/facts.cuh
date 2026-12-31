@@ -51,7 +51,15 @@
         const u32 c = nocv(t);
         u32 b[8]; const u32 nb = bases(c, b);
         if (nb || poly(c) || has_vbases(c)) return true;
-        if (!(trivial(c, 0) && trivial(c, F_CTOR) && trivial(c, F_DTOR))) return true;
+        if (!(trivial(c, 0) && trivial(c, F_DTOR) && trivial(c, F_CTOR))) return true;
+        // MSVC also uses sret for a trivially copyable/default-constructible class
+        // with any user-provided constructor on the class itself (for example
+        // std::chrono::duration's value/template constructors).
+        const i32 d = def_of(c);
+        if (d >= 0) for (i32 m = en(d).child; m >= 0; m = en(m).sib) {
+            const Ent& e = en(m);
+            if (e.kind == E_FUNC && (e.flags & F_CTOR) && !(e.flags & F_DEFAULTED)) return true;
+        }
         u32 al = 1; const u32 sz = sizeof_type(c, 1, al);
         return sz != 1 && sz != 2 && sz != 4 && sz != 8;
     }

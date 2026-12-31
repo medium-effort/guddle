@@ -61,6 +61,12 @@ struct MsvcSmall8 {
     ~MsvcSmall8();
     int get() const;
 };
+struct Ctor8 {
+    long long x;
+    Ctor8() = default;
+    template <class T>
+    Ctor8(T v) : x((long long)v) {}
+};
 struct GpuMaker {
     int base;
     explicit GpuMaker(int b);
@@ -77,8 +83,11 @@ struct MsvcMaker {
 };
 S24 gpu_free24(int x);
 S24 msvc_free24(int x);
+Ctor8 gpu_make_ctor8(long long x);
+Ctor8 msvc_make_ctor8(long long x);
 extern "C" int gpu_dtor_sink();
 extern "C" long long gpu_call_msvc(int mb, int x);
+extern "C" long long gpu_read_msvc_ctor8(long long x);
 #endif
 '''
 
@@ -94,6 +103,11 @@ S24 GpuMaker::make24(int x) const { S24 r{ base + x, base * 2 + x * 3, base * 5 
 GpuSmall8 GpuMaker::make8(int x) const { return GpuSmall8(base * 10 + x); }
 S24 GpuMaker::stat24(int x) { S24 r{ x + 100, x + 200, x + 300 }; return r; }
 S24 gpu_free24(int x) { S24 r{ x - 1000, x * 2 - 2000, x * 3 - 3000 }; return r; }
+Ctor8 gpu_make_ctor8(long long x) { return Ctor8(x + 3); }
+extern "C" long long gpu_read_msvc_ctor8(long long x) {
+    Ctor8 v = msvc_make_ctor8(x);
+    return v.x;
+}
 extern "C" int gpu_dtor_sink() { return gpu_dtors; }
 extern "C" long long gpu_call_msvc(int mb, int x) {
     MsvcMaker m(mb);
@@ -125,6 +139,7 @@ S24 MsvcMaker::make24(int x) const { S24 r{ base + x, base * 2 + x * 3, base * 5
 MsvcSmall8 MsvcMaker::make8(int x) const { return MsvcSmall8(base * 10 + x); }
 S24 MsvcMaker::stat24(int x) { S24 r{ x + 50, x + 60, x + 70 }; return r; }
 S24 msvc_free24(int x) { S24 r{ x - 10, x * 2 - 20, x * 3 - 30 }; return r; }
+Ctor8 msvc_make_ctor8(long long x) { return Ctor8(x * 4 + 1); }
 int main() {
     int fails = 0, checks = 0;
     #define CHECK(e) do { checks++; if (!(e)) { printf("FAIL line %d: %s\n", __LINE__, #e); fails++; } } while (0)
@@ -142,8 +157,11 @@ int main() {
         CHECK(st.a == 104 && st.b == 204 && st.c == 304);
         S24 fr = gpu_free24(4);
         CHECK(fr.a == -996 && fr.b == -1992 && fr.c == -2988);
+        Ctor8 gc = gpu_make_ctor8(5);
+        CHECK(gc.x == 8);
     }
     CHECK(gpu_dtor_sink() == d0 + 1);
+    CHECK(gpu_read_msvc_ctor8(6) == 25);
     CHECK(gpu_call_msvc(4, 6) == 94297);
     printf(fails ? "%d of %d checks failed\n" : "all %d checks passed\n", fails ? fails : checks);
     return fails ? 1 : 0;
