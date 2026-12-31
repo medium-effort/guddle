@@ -116,6 +116,22 @@ If a program differs:
 
 `GPUCC_TRACE=1` prints how long each stage takes.
 
+If the same program does not give the same code every time, the result depends on which GPU thread comes first. That is
+rare and hard to repeat, so build the optimizer with random pauses, here of at most 20,000 ns. They make it happen often:
+
+```powershell
+$env:NVCC_APPEND_FLAGS = "-DGPU2EXE_JITTER=20000"
+powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only optimize"
+Remove-Item Env:NVCC_APPEND_FLAGS
+python tests\win64\test_optimizer.py 1000 20
+```
+
+Then use `GPU2EXE_PASSES` to find the step. The next normal build leaves the pauses out again. They are in `sync()` and
+before the atomic operations of `optimize.cu`; call `jitter()` in other places that you suspect. The idea comes from the
+schedule tester of NVIDIA's [cuda-rust](https://github.com/NVIDIA/cuda-rust/tree/main/cuda-oxide/crates/ptx-schedule).
+This way we found two mistakes: more than 440 variables in a function competed for the places in a table, and
+`remove_dead` read operations that another lane was changing.
+
 If gpu2exe hangs, or stops with "illegal instruction", and every small change of the code makes that disappear:
 
 1. Run `python tests\win64\check_kernels.py`. When a function is so large that ptxas (CUDA 12.8) runs out of the registers

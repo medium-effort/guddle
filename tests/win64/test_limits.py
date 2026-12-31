@@ -83,6 +83,28 @@ def check(name, files, expected, unwanted=(), must_fail=None):
     return ok
 
 
+def variables(n):
+    return ("int many(int x) {\n" + "".join(f"int v{i} = x + {i};\n" for i in range(n)) + "for (int k = 0; k < x; k++) {\n" +
+            "".join(f"v{i} += v{(i * 7 + 1) % n} ^ k;\n" for i in range(n)) + "}\nreturn " + " + ".join(f"v{i}" for i in range(n)) + ";\n}\n")
+
+
+def check_same(name, text, times=8):
+    """The optimizer's table has room for 440 variables. Which ones get a place may not depend on which GPU thread comes first."""
+    seen, error = set(), ""
+    with tempfile.TemporaryDirectory() as folder:
+        for _ in range(times):
+            r, out = compile_files(folder, {"a.c": text})
+            if r.returncode != 0:
+                error = f"rc={r.returncode} {r.stderr.strip()[:200]!r}"
+                break
+            data = bytearray(open(os.path.join(out, os.listdir(out)[0]), "rb").read())
+            data[4:8] = bytes(4)  # time of the compilation
+            seen.add(bytes(data))
+    ok = not error and len(seen) == 1
+    print(f"{'ok  ' if ok else 'FAIL'} {name} {error or ('' if ok else f'{len(seen)} different files in {times} compiles')}")
+    return ok
+
+
 def main():
     small = "int helper(int);\nint small(int x) { return helper(x) + helper(x + 1); }\n"
     ok = [
@@ -96,6 +118,7 @@ def main():
               {"a.c": ["small"], "b.c": ["last"], "c.c": ["small"]}),
         check("70000 macros are refused", {"a.c": macros(70000)}, {}, must_fail="too many macros"),
         check("200000 functions are refused", {"a.c": functions(200000)}, {}, must_fail="too many"),
+        check_same("700 variables in a function, the same every time", variables(700)),
     ]
     print(f"{sum(ok)} of {len(ok)} passed")
     return 0 if all(ok) else 1
