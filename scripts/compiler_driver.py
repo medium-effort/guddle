@@ -36,6 +36,13 @@ MSVC fallback (default 0 = no cap, full GPU coverage). --max-gpu-preprocessed-by
 skips frontend+GPU entirely for C++ TUs whose preprocessed .i exceeds N bytes
 (also default 0 = no cap).
 
+Optional CPU shared-header PCH snapshots (--pch, default off): for multi-source
+C++ builds the driver preprocesses candidates with /P /EP, finds their longest
+common line-complete prefix, emits (or reuses from a content/frontend-keyed
+cache) one GXPCH001 snapshot with front.cpu.exe --emit-pch, and runs each TU
+whose preprocessed file starts with that prefix using --use-pch. Any PCH emit
+or use failure falls back to the normal path; GPU frontend builds skip PCH.
+
 Optional heterogeneous CPU+GPU work-stealing (--work-steal or --cpu-steal,
 default off): when multi-source --jobs workers are idle, they can claim
 large/heavy GPU-pending TUs from the shared queue and compile them with cl.exe
