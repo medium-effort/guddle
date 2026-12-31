@@ -6,7 +6,7 @@
 .PARAMETER HostOnly
   Builds only the CPU version with cl. Takes seconds, for finding mistakes.
 #>
-param([string]$Name = "front", [string[]]$Arch = "sm_86", [switch]$HostOnly)
+param([string]$Name = "front", [string[]]$Arch = @(), [switch]$HostOnly)
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUDE) {
@@ -20,6 +20,28 @@ if (Test-Path $out) { Remove-Item $out -ErrorAction Stop } # after a failed buil
 if ($HostOnly) {
     & cl.exe /nologo /O2 /std:c++17 /EHsc /bigobj /F 67108864 /TP "$PSScriptRoot\$Name.cu" "/Fo$root\build\$Name.cpu.obj" "/Fe$root\build\$Name.cpu.exe"
 } else {
+    if (-not $Arch) {
+        $Arch = @("sm_75")
+        $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
+        if ($smi) {
+            $cap = (& $smi.Source --query-gpu=compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
+            if ($cap -match '^\s*(\d+)\.(\d+)\s*$') { $Arch = @("sm_$($Matches[1])$($Matches[2])") }
+        }
+    }
+    $nvccCompat = @()
+    $msvc_major = 0; $msvc_minor = 0
+    if ($env:VCToolsVersion -match '^(\d+)\.(\d+)') {
+        $msvc_major = [int]$Matches[1]; $msvc_minor = [int]$Matches[2]
+    } elseif (Get-Command cl.exe -ErrorAction SilentlyContinue) {
+        $cl_banner = (& cl.exe 2>&1 | Select-Object -First 1 | Out-String)
+        if ($cl_banner -match 'Version\s+(\d+)\.(\d+)') {
+            $cl_major = [int]$Matches[1]; $cl_minor = [int]$Matches[2]
+            if ($cl_major -eq 19) { $msvc_major = 14; $msvc_minor = $cl_minor }
+        }
+    }
+    if ($msvc_major -gt 14 -or ($msvc_major -eq 14 -and $msvc_minor -ge 50)) {
+        $nvccCompat += "-allow-unsupported-compiler"
+    }
     $nvcc = (Get-Command nvcc.exe -ErrorAction SilentlyContinue).Source
     if (-not $nvcc) {
         $tk = if ($env:CUDA_PATH) { $env:CUDA_PATH } else {
@@ -31,7 +53,7 @@ if ($HostOnly) {
     # sm_120 is made from the general code for sm_86. From its own, CUDA 12.8 was still busy with arch_d.cu after 25 minutes; this way takes 3.
     $target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
     Push-Location $PSScriptRoot # only the file name: the program should not contain the folders of this computer
-    try { & $nvcc -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$Name.cu"; $code = $LASTEXITCODE } finally { Pop-Location }
+    try { & $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$Name.cu"; $code = $LASTEXITCODE } finally { Pop-Location }
     exit $code
 }
 exit $LASTEXITCODE
