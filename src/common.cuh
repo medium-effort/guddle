@@ -277,6 +277,7 @@ enum TokKind : uint8_t {
     TK_STATIC_ASSERT,  // _Static_assert
     TK_NORETURN,       // _Noreturn
     TK_THREAD,         // __thread / _Thread_local
+    TK_ATOMIC,         // _Atomic
     TK_BUILTIN_VA_LIST,
     TK_BUILTIN_VA_START,
     TK_BUILTIN_VA_ARG,

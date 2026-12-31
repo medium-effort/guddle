@@ -584,7 +584,7 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
         case TK_VOID: case TK_BOOL: case TK_CHAR_KW: case TK_SHORT: case TK_INT_KW:
         case TK_LONG: case TK_FLOAT_KW: case TK_DOUBLE: case TK_SIGNED: case TK_UNSIGNED:
         case TK_STRUCT: case TK_UNION: case TK_ENUM: case TK_CONST: case TK_VOLATILE:
-        case TK_RESTRICT: case TK_STATIC: case TK_EXTERN: case TK_TYPEDEF: case TK_AUTO:
+        case TK_ATOMIC: case TK_RESTRICT: case TK_STATIC: case TK_EXTERN: case TK_TYPEDEF: case TK_AUTO:
         case TK_REGISTER: case TK_INLINE: case TK_ATTRIBUTE: case TK_EXTENSION:
         case TK_TYPEOF: case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD:
         case TK_BUILTIN_VA_LIST: case TK_INT128: case TK_FLOAT32: case TK_FLOAT64:
@@ -3390,6 +3390,7 @@ inline __device__ __noinline__ uint32_t parse_type_specifiers(
     bool has_void = false, has_bool = false, has_char = false, has_short = false;
     bool has_int = false, has_float = false, has_double = false;
     bool has_signed = false, has_unsigned = false, has_int128 = false;
+    bool is_atomic = false;
     int  long_cnt = 0;
     uint32_t custom_tid = UINT32_MAX;
 
@@ -3414,6 +3415,15 @@ inline __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_REGISTER: fl |= SF_REGISTER; pos++; continue;
             case TK_CONST:    fl |= SF_CONST;   pos++; continue;
             case TK_VOLATILE: fl |= SF_VOLATILE; pos++; continue;
+            case TK_ATOMIC:
+                fl |= SF_VOLATILE; is_atomic = true; pos++;
+                if (pos < end && __ldg(kinds + pos) == TK_LPAREN) { // _Atomic(type)
+                    cur.pos = pos + 1u;
+                    custom_tid = parse_type_name(cur, env, depth + 1, ltabs);
+                    cur.match(TK_RPAREN);
+                    pos = cur.pos;
+                }
+                continue;
             case TK_AUTO: case TK_RESTRICT: case TK_COMPLEX:
                 pos++; continue;
             case TK_VOID:     has_void = true; pos++; continue;
@@ -3495,6 +3505,7 @@ inline __device__ __noinline__ uint32_t parse_type_specifiers(
                     TokCursor tc{cur.ts, save + 1, end_p, cur.dscr};
                     uint32_t rtid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
                     custom_tid = (rtid != UINT32_MAX) ? rtid : TID_I64;
+                    if (ty_is_atomic(env.types[custom_tid])) custom_tid = tu_without_atomic(env, custom_tid); // as GCC does
                 }
                 pos = cur.pos;
                 continue;
@@ -3559,6 +3570,7 @@ done_specs:
         }
         res_tid = tu_make_addr_space(env, res_tid, (fl & SF_SEG_GS) ? 1 : 2);
     }
+    if (is_atomic) res_tid = tu_make_atomic(env, res_tid);
     return res_tid;
 }
 
@@ -3595,6 +3607,7 @@ inline __device__ __noinline__ uint32_t parse_declarator(
         while (true) {
             uint8_t pk = cur.kind();
             if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT) cur.pos++;
+            else if (pk == TK_ATOMIC) { cur_tid = tu_make_atomic(env, cur_tid); cur.pos++; }
             else if (pk == TK_ATTRIBUTE || pk == TK_EXTENSION || pk == TK_NORETURN || pk == TK_ALIGNAS) {
                 skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr);
             }

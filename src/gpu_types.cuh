@@ -79,7 +79,7 @@ struct TypeRec {
     uint8_t  is_complete;    // for TY_STRUCT / TY_UNION / TY_ARRAY
     uint8_t  is_packed;      // __attribute__((packed))
     uint8_t  is_vla : 4;     // C99 VLA
-    uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs
+    uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs, 3=_Atomic (ADDR_ATOMIC)
     uint16_t align;
     uint32_t size;
     uint32_t base;           // pointee / element / return type
@@ -354,6 +354,27 @@ __device__ __forceinline__ uint32_t tu_make_addr_space(TuEnv& env, uint32_t tid,
     return tu_alloc_type(env, tr);
 }
 
+// `_Atomic` is kept where the types keep segments: reads and writes then get the mark for volatile memory
+// (SEG_VOLATILE), and the parser for simple functions leaves them to the full one. Only for types that one locked
+// instruction can change; a struct with _Atomic is just volatile.
+constexpr uint8_t ADDR_ATOMIC = 3u;
+__device__ __forceinline__ bool ty_is_atomic(const TypeRec& t) { return t.addr_space == ADDR_ATOMIC; }
+__device__ __noinline__ inline uint32_t tu_make_atomic(TuEnv& env, uint32_t tid) {
+    if (tid >= env.max_types) return tid;
+    const uint8_t k = env.types[tid].kind;
+    if ((k >= TY_BOOL && k <= TY_F64) || k == TY_PTR || k == TY_ENUM) return tu_make_addr_space(env, tid, ADDR_ATOMIC);
+    return tid;
+}
+// The type of a value read from such an object
+__device__ __noinline__ inline uint32_t tu_without_atomic(TuEnv& env, uint32_t tid) {
+    static_assert(TY_BOOL == (int)TID_BOOL && TY_U64 == (int)TID_U64 && TY_F64 == (int)TID_F64, "the same order");
+    const TypeRec t = env.types[tid];
+    if (t.kind == TY_PTR) return tu_make_ptr(env, t.base);
+    if (t.kind == TY_ENUM) return t.size == 8 ? (t.is_unsigned ? TID_U64 : TID_I64) : t.size == 2 ? (t.is_unsigned ? TID_U16 : TID_I16) :
+                                  t.size == 1 ? (t.is_unsigned ? TID_U8 : TID_I8) : (t.is_unsigned ? TID_U32 : TID_I32);
+    return t.kind;
+}
+
 __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uint32_t len, bool complete) {
     const TypeRec& et = env.types[elem];
     TypeRec t{};
@@ -413,6 +434,7 @@ __device__ __forceinline__ uint32_t ty_decay(TuEnv& env, uint32_t tid) {
     if (k == TY_ARRAY) return tu_make_ptr(env, env.types[tid].base);
     if (k == TY_FUNC)  return tu_make_ptr(env, tid);
     if (k == TY_VA_LIST) return TID_VOIDPTR;
+    if (ty_is_atomic(env.types[tid])) return tu_without_atomic(env, tid);
     return tid;
 }
 
@@ -833,6 +855,7 @@ __device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t
     if (depth > 8 || t1 >= env.max_types || t2 >= env.max_types) return false;
     const TypeRec& a = env.types[t1];
     const TypeRec& b = env.types[t2];
+    if (depth > 0 && ty_is_atomic(a) != ty_is_atomic(b)) return false;
     if (a.kind == TY_ENUM && b.kind == (a.is_unsigned ? TY_U32 : TY_I32)) return true;
     if (b.kind == TY_ENUM && a.kind == (b.is_unsigned ? TY_U32 : TY_I32)) return true;
     if (a.kind != b.kind) return false;

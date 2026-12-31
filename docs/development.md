@@ -94,6 +94,9 @@ Rules that must hold, because every step relies on them:
   program must give the same code every time.
 - Memory that may be `volatile` has the flag `SEG_VOLATILE`: every access stays, and in the same order. `reuse_values`
   leaves out functions where `volatile_names.cu` cannot tell which statements use such memory.
+- `_Atomic` is part of the type (`ADDR_ATOMIC`). Reads count as `volatile`, `=` is followed by a fence, and `++`, `--` and
+  `op=` become one locked instruction (`gen_atomic_update`). The optimizer leaves out functions that write to such an
+  object, as with inline assembly. A struct with `_Atomic` is only `volatile`.
 - Functions with inline assembly are left alone. Functions that call `setjmp` keep their variables in memory.
 
 ## Finding a mistake

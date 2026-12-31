@@ -594,6 +594,11 @@ struct FuncCompilerT {
             k0 == TK_CASE || k0 == TK_DEFAULT || k0 == TK_RETURN || k0 == TK_GOTO || k0 == TK_BREAK ||
             k0 == TK_CONTINUE || k0 == TK_LBRACE || k0 == TK_SEMI || k0 == TK_ASM || k0 == TK_LPAREN ||
             k0 == TK_STAR || k0 == TK_INC || k0 == TK_DEC) return false;
+        if (k0 == TK_EXTENSION) { // `__extension__({ ... });` is no declaration
+            uint32_t n = 1;
+            while (cur.kind(n) == TK_EXTENSION) n++;
+            if (cur.kind(n) == TK_LPAREN) return false;
+        }
         if (k0 == TK_IDENT) {
             uint8_t k1 = cur.kind(1);
             if (k1 == TK_ARROW || k1 == TK_DOT || k1 == TK_LBRACK || k1 == TK_COLON ||
@@ -1080,7 +1085,7 @@ struct FuncCompilerT {
                 cur.kinds[p - 1] == TK_QUEST || cur.kinds[p - 1] == TK_COLON)) {
                 // Could be pointer cast `(int*)` -> check if followed by `)` or `*`
                 if (k == TK_STAR && p + 1 < e && (cur.kinds[p + 1] == TK_RPAREN || cur.kinds[p + 1] == TK_STAR ||
-                    cur.kinds[p + 1] == TK_CONST || cur.kinds[p + 1] == TK_VOLATILE || cur.kinds[p + 1] == TK_RESTRICT)) {
+                    cur.kinds[p + 1] == TK_CONST || cur.kinds[p + 1] == TK_VOLATILE || cur.kinds[p + 1] == TK_ATOMIC || cur.kinds[p + 1] == TK_RESTRICT)) {
                     continue;
                 }
                 return false;
@@ -1621,6 +1626,73 @@ struct FuncCompilerT {
         if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_mr64(base_reg, disp, RAX); return; }
         if (tk == TY_I32 || tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_mr32(base_reg, disp, RAX); return; }
         emit_store_slow(tid, base_reg, disp, seg);
+    }
+
+    // ---- _Atomic objects ----
+    __device__ __forceinline__ bool is_atomic(const ExprVal& v) const { return v.bit_width == 0 && ty_is_atomic(env->types[v.type_id]); }
+    // Nothing after a write to an _Atomic object may be read before other threads see that write.
+    __device__ __forceinline__ void emit_atomic_fence() {
+        static const uint8_t LOCK_OR_RSP[5] = {0xF0, 0x83, 0x0C, 0x24, 0x00}; // lock or dword ptr [rsp], 0
+        a.raw_bytes(LOCK_OR_RSP, 5);
+    }
+    // `object op= value` as one step that no other thread can interrupt. The address of the object is on the stack,
+    // the value (type rtid) in RAX or XMM0. Leaves the new value, or the old one for `object++`.
+    __device__ __noinline__ void gen_atomic_update(uint32_t tid, uint8_t op, uint32_t rtid, bool old_value) {
+        const TypeRec t = env->types[tid];
+        const TypeRec r = env->types[rtid];
+        const bool lfloat = ty_is_float(t), rfloat = ty_is_float(r);
+        uint8_t code[6], n = 0; // the locked instruction, on [rcx]
+        if (t.size == 2) code[n++] = 0x66;
+        code[n++] = 0xF0;
+        if (t.size == 8) code[n++] = 0x48;
+        code[n++] = 0x0F;
+        if ((op == TK_PLUS || op == TK_MINUS) && !lfloat && !rfloat && t.kind != TY_BOOL && !ty_is_agg(r)) {
+            code[n++] = t.size == 1 ? 0xC0 : 0xC1; // lock xadd [rcx], rax
+            code[n++] = 0x01;
+            const uint32_t step = t.kind == TY_PTR ? env->types[t.base].size : 1u;
+            if (step > 1u) a.imul_rri64(RAX, RAX, (int32_t)step);
+            if (op == TK_MINUS) a.neg64(RAX);
+            a.pop(RCX);
+            if (!old_value) a.mov_rr64(RDX, RAX);
+            a.raw_bytes(code, n);
+            if (!old_value) a.add_rr64(RAX, RDX);
+            emit_cast(TID_I64, tid);
+            return;
+        }
+        code[n++] = t.size == 1 ? 0xB0 : 0xB1; // lock cmpxchg [rcx], rdx
+        code[n++] = 0x11;
+        // On the stack: old value, right side, new value, address
+        a.sub_ri64(RSP, 24);
+        if (rfloat) a.movsd_mx(RSP, 8, XMM0); else a.mov_mr64(RSP, 8, RAX);
+        const uint32_t again = a.pos;
+        a.mov_rm64(RCX, RSP, 24);
+        emit_load(tid, RCX, 0, ADDR_ATOMIC);
+        if (lfloat) { a.movsd_mx(RSP, 0, XMM0); a.movsd_rr(XMM1, XMM0); }
+        else        { a.mov_mr64(RSP, 0, RAX);  a.mov_rr64(RCX, RAX); }
+        if (rfloat) a.movsd_xm(XMM0, RSP, 8); else a.mov_rm64(RAX, RSP, 8);
+        emit_cast(emit_binary_op(op, tid, rtid), tid);
+        if (lfloat) a.movsd_mx(RSP, 16, XMM0); else a.mov_mr64(RSP, 16, RAX);
+        a.mov_rm64(RDX, RSP, 16);
+        a.mov_rm64(RAX, RSP, 0);
+        a.mov_rm64(RCX, RSP, 24);
+        a.raw_bytes(code, n);
+        a.patch_branch(a.jcc_rel32(CC_NE), again); // another thread was faster
+        if (lfloat) a.movsd_xm(XMM0, RSP, old_value ? 0 : 16); else a.mov_rm64(RAX, RSP, old_value ? 0 : 16);
+        a.add_ri64(RSP, 32);
+    }
+    __device__ __forceinline__ static uint8_t op_of_assignment(uint8_t op) {
+        switch (op) {
+            case TK_MUL_ASSIGN: return TK_STAR;
+            case TK_DIV_ASSIGN: return TK_SLASH;
+            case TK_MOD_ASSIGN: return TK_PERCENT;
+            case TK_SUB_ASSIGN: return TK_MINUS;
+            case TK_SHL_ASSIGN: return TK_SHL;
+            case TK_SHR_ASSIGN: return TK_SHR;
+            case TK_AND_ASSIGN: return TK_AMP;
+            case TK_XOR_ASSIGN: return TK_CARET;
+            case TK_OR_ASSIGN:  return TK_PIPE;
+            default:            return TK_PLUS;
+        }
     }
 
     // Extract bitfield after loading storage unit into RAX
@@ -3450,7 +3522,7 @@ struct FuncCompilerT {
                 uint32_t ltid = sc->locals[li].type_id;
                 const TypeRec& lt = env->types[ltid];
                 if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
-                    lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
+                    lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt) && !ty_is_atomic(lt)) {
                     if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                     bool is_inc = (cur.kind(1) == TK_INC);
                     int32_t slot = sc->locals[li].rbp_off;
@@ -3597,7 +3669,10 @@ struct FuncCompilerT {
                 cur.pos++; // consume ++/--
                 if (env->types[lv.type_id].size == 16) syntax_error(FN_ERR_INT128, cur.pos);
                 a.push(RAX); // save lvalue address
-                if (ty_is_float(env->types[lv.type_id])) {
+                if (is_atomic(lv)) {
+                    a.mov_ri64(RAX, 1);
+                    gen_atomic_update(lv.type_id, is_inc ? TK_PLUS : TK_MINUS, TID_I32, true);
+                } else if (ty_is_float(env->types[lv.type_id])) {
                     emit_load(lv.type_id, RAX, 0);
                     a.movsd_rr(XMM2, XMM0); // old value
                     emit_float_imm(0x3FF0000000000000ULL, env->types[lv.type_id].kind == TY_F32); // 1.0 in XMM0
@@ -3801,7 +3876,7 @@ struct FuncCompilerT {
                         uint32_t ltid = sc->locals[li].type_id;
                         const TypeRec& lt = env->types[ltid];
                         if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
-                            lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
+                            lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt) && !ty_is_atomic(lt)) {
                             if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                             int32_t slot = sc->locals[li].rbp_off;
                             cur.pos += 2;
@@ -3820,7 +3895,10 @@ struct FuncCompilerT {
             ExprVal lv = gen_addr(depth + 1);
             if (env->types[lv.type_id].size == 16) syntax_error(FN_ERR_INT128, cur.pos);
             a.push(RAX);
-            if (ty_is_float(env->types[lv.type_id])) {
+            if (is_atomic(lv)) {
+                a.mov_ri64(RAX, 1);
+                gen_atomic_update(lv.type_id, is_inc ? TK_PLUS : TK_MINUS, TID_I32, false);
+            } else if (ty_is_float(env->types[lv.type_id])) {
                 emit_load(lv.type_id, RAX, 0);
                 a.movsd_rr(XMM2, XMM0);
                 emit_float_imm(0x3FF0000000000000ULL, env->types[lv.type_id].kind == TY_F32);
@@ -5303,7 +5381,7 @@ struct FuncCompilerT {
                     uint32_t ltid = sc->locals[li].type_id;
                     const TypeRec& lt = env->types[ltid];
                     if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
-                        lt.kind != TY_FUNC && lt.kind != TY_VOID) {
+                        lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_atomic(lt)) {
                         if (sc->locals[li].known_kind == 1) const_memo_epoch++;
                         if (sc->locals[li].known_kind != 3 && sc->locals[li].known_kind != 4) sc->locals[li].known_kind = 0;
                         int32_t slot = sc->locals[li].rbp_off;
@@ -5360,19 +5438,7 @@ struct FuncCompilerT {
                         // Compound assignment `x op= rhs` directly on [RBP + slot]!
                         emit_load(ltid, RBP, slot);
                         bool lfloat = ty_is_float(lt);
-                        uint8_t binop = TK_PLUS;
-                        switch (op) {
-                            case TK_MUL_ASSIGN: binop = TK_STAR; break;
-                            case TK_DIV_ASSIGN: binop = TK_SLASH; break;
-                            case TK_MOD_ASSIGN: binop = TK_PERCENT; break;
-                            case TK_ADD_ASSIGN: binop = TK_PLUS; break;
-                            case TK_SUB_ASSIGN: binop = TK_MINUS; break;
-                            case TK_SHL_ASSIGN: binop = TK_SHL; break;
-                            case TK_SHR_ASSIGN: binop = TK_SHR; break;
-                            case TK_AND_ASSIGN: binop = TK_AMP; break;
-                            case TK_XOR_ASSIGN: binop = TK_CARET; break;
-                            case TK_OR_ASSIGN:  binop = TK_PIPE; break;
-                        }
+                        const uint8_t binop = op_of_assignment(op);
                         if (!lfloat && lt.kind != TY_I128 && lt.kind != TY_U128) {
                             uint32_t imm_next = 0, rtid_f = 0, res_tid_f = 0; int64_t rval_f = 0;
                             if (try_peek_imm_leaf(imm_next, rval_f, rtid_f)) {
@@ -5473,11 +5539,18 @@ struct FuncCompilerT {
             a.pop(RCX); // lvalue addr
             if (lv.bit_width > 0) emit_bitfield_store(lv.type_id, RCX, lv.bit_off, lv.bit_width, lv.addr_space);
             else emit_store(lv.type_id, RCX, 0, lv.addr_space);
+            if (is_atomic(lv)) emit_atomic_fence();
             if (ty_is_agg(env->types[lv.type_id])) a.mov_rr64(RAX, RCX);
             return {lv.type_id, false, 0, 0};
         }
 
         // Compound assignment: += -= *= /= %= <<= >>= &= ^= |=
+        const uint8_t binop = op_of_assignment(op);
+        if (is_atomic(lv)) {
+            ExprVal rhs = gen_assign(depth + 1);
+            gen_atomic_update(lv.type_id, binop, ty_decay(*env, rhs.type_id), false);
+            return {lv.type_id, false, 0, 0};
+        }
         // Load current LHS value from [rsp] (addr)
         a.mov_rm64(RAX, RSP, 0);
         emit_load(lv.type_id, RAX, 0, lv.addr_space);
@@ -5493,19 +5566,6 @@ struct FuncCompilerT {
         if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
         else a.pop(RCX);
 
-        uint8_t binop = TK_PLUS;
-        switch (op) {
-            case TK_MUL_ASSIGN: binop = TK_STAR; break;
-            case TK_DIV_ASSIGN: binop = TK_SLASH; break;
-            case TK_MOD_ASSIGN: binop = TK_PERCENT; break;
-            case TK_ADD_ASSIGN: binop = TK_PLUS; break;
-            case TK_SUB_ASSIGN: binop = TK_MINUS; break;
-            case TK_SHL_ASSIGN: binop = TK_SHL; break;
-            case TK_SHR_ASSIGN: binop = TK_SHR; break;
-            case TK_AND_ASSIGN: binop = TK_AMP; break;
-            case TK_XOR_ASSIGN: binop = TK_CARET; break;
-            case TK_OR_ASSIGN:  binop = TK_PIPE; break;
-        }
         uint32_t res_tid = emit_binary_op(binop, lv.type_id, rtid);
         emit_cast(res_tid, lv.type_id);
         a.pop(RCX); // lvalue addr
@@ -6230,6 +6290,7 @@ struct FuncCompilerT {
                     const TypeRec& vt = env->types[decl_tid];
                     uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 8);
                     int32_t slot = alloc_stack(vt.size ? vt.size : 8, al);
+                    if (ty_is_atomic(vt)) dflags |= SF_VOLATILE;
                     if (dflags & SF_VOLATILE) {
                         // Mark volatile slot as address-taken so GPU RegAlloc NEVER promotes it!
                         a.lea(R11, RBP, slot, vt.size ? vt.size : 8);
@@ -8270,7 +8331,7 @@ struct FuncCompilerT {
             if (li >= 0 && sc->locals[li].kind == 0 && sc->locals[li].known_kind != 3 && sc->locals[li].known_kind != 4) {
                 uint32_t ltid = sc->locals[li].type_id;
                 uint8_t ltk = env->types[ltid].kind;
-                if (ltk == TY_I32 || ltk == TY_U32 || ltk == TY_I64 || ltk == TY_U64) {
+                if ((ltk == TY_I32 || ltk == TY_U32 || ltk == TY_I64 || ltk == TY_U64) && !ty_is_atomic(env->types[ltid])) {
                     if (sc->locals[li].known_kind == 1) const_memo_epoch++;
                     sc->locals[li].known_kind = 0;
                     int32_t slot = sc->locals[li].rbp_off;

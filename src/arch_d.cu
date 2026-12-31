@@ -2224,7 +2224,7 @@ __device__ __forceinline__ bool par_is_possible_decl_start(
         case TK_FLOAT_KW: case TK_INLINE: case TK_INT_KW: case TK_LONG:
         case TK_REGISTER: case TK_RESTRICT: case TK_SHORT: case TK_SIGNED:
         case TK_STATIC: case TK_STRUCT: case TK_TYPEDEF: case TK_UNION:
-        case TK_UNSIGNED: case TK_VOID: case TK_VOLATILE:
+        case TK_UNSIGNED: case TK_VOID: case TK_VOLATILE: case TK_ATOMIC:
         case TK_ATTRIBUTE: case TK_EXTENSION: case TK_TYPEOF:
         case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD:
         case TK_BUILTIN_VA_LIST: case TK_AUTO_TYPE:
@@ -2233,7 +2233,7 @@ __device__ __forceinline__ bool par_is_possible_decl_start(
             if (p + 1u < be) {
                 uint8_t k1 = __ldg(kinds + p + 1u);
                 if (k1 == TK_IDENT || k1 == TK_STAR || k1 == TK_CONST ||
-                    k1 == TK_VOLATILE || k1 == TK_RESTRICT || k1 == TK_ATTRIBUTE) {
+                    k1 == TK_VOLATILE || k1 == TK_ATOMIC || k1 == TK_RESTRICT || k1 == TK_ATTRIBUTE) {
                     return true;
                 }
             }
