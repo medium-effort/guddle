@@ -27,7 +27,7 @@ struct Machine { // memory and parallel loops on either processor
 #ifdef __CUDACC__
         if (!cpu) { CK(cudaMalloc(&p, b)); CK(cudaMemset(p, fill, b)); return (T*)p; }
 #endif
-        p = malloc(b); if (!p) { fprintf(stderr, "out of memory\n"); exit(9); } memset(p, fill, b); return (T*)p;
+        p = fill ? malloc(b) : calloc(1, b); if (!p) { fprintf(stderr, "out of memory\n"); exit(9); } if (fill) memset(p, fill, b); return (T*)p;
     }
     template <class T> void put(T* to, const T* from, size_t n) const {
 #ifdef __CUDACC__
@@ -108,7 +108,7 @@ struct Around { // the bracket around token i: the last one before it that is on
     HD void operator()(u32 i) const { Tok& t = D->tok[i]; u32 d = depth[i] - (bracket(t) < 0); if (!d) return; d--; u32 a = 0, b = n; while (a < b) { const u32 m = (a + b) / 2; if (key[m] < d || (key[m] == d && open[m] < i)) a = m + 1; else b = m; } t.encl = open[a - 1]; }
 };
 struct Range { u32 body; Where w; }; // a namespace whose declarations must be read
-struct StartTest { Db* D; const u32* range_of; HD bool operator()(u32 i) const { Index x; x.D = D; return i && range_of[x.tk(i).encl] && x.starts(i); } };
+struct StartTest { Db* D; const u32* range_of; u32 min; HD bool operator()(u32 i) const { Index x; x.D = D; return i >= min && range_of[x.tk(i).encl] && x.starts(i); } };
 struct IndexJob { // reads one declaration
     Db* D; const u32* start; const u32* range_of; const Range* range; u32 n; u32* cnt; bool dry; u32 e0, t0, p0;
     HD void operator()(u32 i) const {
@@ -123,7 +123,7 @@ struct IndexJob { // reads one declaration
     }
 };
 
-struct LambdaTest { Db* D; HD bool operator()(u32 i) const { Index x; x.D = D; return i && (x.lambda_at(i) || x.local_at(i)); } };
+struct LambdaTest { Db* D; u32 min; HD bool operator()(u32 i) const { Index x; x.D = D; return i >= min && (x.lambda_at(i) || x.local_at(i)); } };
 struct LambdaJob { Db* D; const u32* at; u32 n; u32* cnt; bool dry; u32 e0, t0, p0; HD void operator()(u32 i) const {
     Index x; x.init(D, dry); const u32 m = n + 1; if (!dry) { x.ne = e0 + cnt[i]; x.nt = t0 + cnt[m + i]; x.np = p0 + cnt[2 * m + i]; }
     if (x.isp(at[i], '[')) x.lambda(at[i]); else x.local(at[i]); if (dry) { cnt[i] = x.ne; cnt[m + i] = x.nt; cnt[2 * m + i] = x.np; } if (x.bad) a_cas(D->cnt + C_ERR, 0, x.bad);
@@ -170,28 +170,73 @@ struct HostDbCopy { // host mirror of the GPU database for the host-only Direct 
 };
 #endif
 
+struct DeclSeg { u32 start, count; u8 lambda; };
+
 struct Front {
     u32 waves = 0, show = 12, stack = 0; // show: most messages to print; stack: for tests, how much of the stack may be used
     bool export_all = false; // library/TU mode: also emit out-of-line class member definitions and static member variables
+    bool record_decl_waves = false; std::vector<DeclSeg> decl_segs;
     Machine m; Db h{}; Db* d = nullptr; std::string text, file; u32 items = 0;
-    bool open(const char* path) {
-        FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", path); return false; }
-        file = path; char b[65536]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) text.append(b, n); fclose(f);
-        text += "\ntemplate <class... T> struct __gpu2exe_caps {}; template <class H> struct __gpu2exe_caps<H> { H h; }; template <class H, class N, class... T> struct __gpu2exe_caps<H, N, T...> { H h; __gpu2exe_caps<N, T...> t; };\n"; // what lambdas capture
+    u32 pch_prefix_len = 0, pch_stop_bits = 0; LexState lex_end{};
+    static u32 stop_markers(const std::string& s) {
+        u32 bits = 0;
+        if (s.find("_Xlength_error(") != std::string::npos) bits |= 1u;
+        if (s.find("_Xout_of_range(") != std::string::npos) bits |= 2u;
+        if (s.find("_Xinvalid_argument(") != std::string::npos) bits |= 4u;
+        if (s.find("_Xruntime_error(") != std::string::npos) bits |= 8u;
+        if (s.find("_Xoverflow_error(") != std::string::npos) bits |= 16u;
+        if (s.find("_Xbad_alloc(") != std::string::npos) bits |= 32u;
+        if (s.find(" _Raise_handler;") != std::string::npos) bits |= 64u;
+        if (s.find("_Xbad_function_call(") != std::string::npos) bits |= 128u;
+        return bits;
+    }
+    static void blank_raise_handler(std::string& s) {
+        const std::string decl = "extern  _Prhand _Raise_handler;";
+        for (size_t pos = s.find(decl); pos != std::string::npos; pos = s.find(decl, pos + 1)) for (size_t k = 0; k < decl.size(); k++) s[pos + k] = ' ';
+    }
+    static void append_source_tail(std::string& s, u32 bits) {
+        s += "\ntemplate <class... T> struct __gpu2exe_caps {}; template <class H> struct __gpu2exe_caps<H> { H h; }; template <class H, class N, class... T> struct __gpu2exe_caps<H, N, T...> { H h; __gpu2exe_caps<N, T...> t; };\n"; // what lambdas capture
         // Functions of Microsoft's C++ library that would throw an exception. Exceptions are not supported yet: these print the message and stop the program.
-        std::string stops; for (const char* f : { "_Xlength_error", "_Xout_of_range", "_Xinvalid_argument", "_Xruntime_error", "_Xoverflow_error" }) if (text.find(std::string(f) + "(") != std::string::npos) stops += std::string("static void ") + f + "(const char* m) { ::__gpu2exe_stop(m); }\n";
-        if (text.find("_Xbad_alloc(") != std::string::npos) stops += "static void _Xbad_alloc() { ::__gpu2exe_stop(\"bad allocation\"); }\n";
-        if (text.find(" _Raise_handler;") != std::string::npos) stops += "static _Prhand _Raise_handler = nullptr;\n";
-        if (text.find("_Xbad_function_call(") != std::string::npos) stops += "static void _Xbad_function_call() { ::__gpu2exe_stop(\"bad function call\"); }\n";
-        if (!stops.empty()) text += "extern \"C\" int _write(int, const void*, unsigned int); extern \"C\" void abort(); static inline void __gpu2exe_stop(const char* m) { unsigned int n = 0; while (m[n]) n++; _write(2, m, n); _write(2, \"\\n\", 1); ::abort(); }\nnamespace std { " + stops + "}\n";
-        { const std::string decl = "extern  _Prhand _Raise_handler;"; for (size_t pos = text.find(decl); pos != std::string::npos; pos = text.find(decl, pos + 1)) for (size_t k = 0; k < decl.size(); k++) text[pos + k] = ' '; }
-        h.nsrc = (u32)text.size(); text.append(16, '\0'); const u32 u = h.nsrc / 16 + 4096;
+        std::string stops;
+        if (bits & 1u) stops += "static void _Xlength_error(const char* m) { ::__gpu2exe_stop(m); }\n";
+        if (bits & 2u) stops += "static void _Xout_of_range(const char* m) { ::__gpu2exe_stop(m); }\n";
+        if (bits & 4u) stops += "static void _Xinvalid_argument(const char* m) { ::__gpu2exe_stop(m); }\n";
+        if (bits & 8u) stops += "static void _Xruntime_error(const char* m) { ::__gpu2exe_stop(m); }\n";
+        if (bits & 16u) stops += "static void _Xoverflow_error(const char* m) { ::__gpu2exe_stop(m); }\n";
+        if (bits & 32u) stops += "static void _Xbad_alloc() { ::__gpu2exe_stop(\"bad allocation\"); }\n";
+        if (bits & 64u) stops += "static _Prhand _Raise_handler = nullptr;\n";
+        if (bits & 128u) stops += "static void _Xbad_function_call() { ::__gpu2exe_stop(\"bad function call\"); }\n";
+        if (!stops.empty()) s += "extern \"C\" int _write(int, const void*, unsigned int); extern \"C\" void abort(); static inline void __gpu2exe_stop(const char* m) { unsigned int n = 0; while (m[n]) n++; _write(2, m, n); _write(2, \"\\n\", 1); ::abort(); }\nnamespace std { " + stops + "}\n";
+    }
+    void allocate_db(u32 nsrc) {
+        h.nsrc = nsrc; if (text.size() == nsrc) text.append(16, '\0'); const u32 u = h.nsrc / 16 + 4096;
         h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u + 65536; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1 << 18; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1; h.stack = stack ? stack : m.cpu ? 4 * STACK : STACK; h.cap_memo = s / 2 + 100000; // room for every thread to add one more after the table is half full
         char* src = m.alloc<char>(text.size()); m.put(src, text.data(), text.size()); h.src = src;
         h.ent = m.alloc<Ent>(h.cap_ent); h.tpar = m.alloc<TPar>(h.cap_tpar); h.par = m.alloc<Par>(h.cap_par); h.names = m.alloc<u32>(s);
         h.type = m.alloc<Type>(h.cap_type); h.memo = m.alloc<Memo>(h.cap_memo); h.memos = m.alloc<u32>(s); h.sel = m.alloc<u32>(h.cap_type); h.selargs = m.alloc<u32>(h.cap_type); h.types = m.alloc<u32>(s); h.list = m.alloc<u32>(h.cap_list); h.lists = m.alloc<u32>(s); h.inst = m.alloc<Inst>(h.cap_inst); h.cap_node = m.cpu ? 1u << 24 : 1u << 23; h.node = m.alloc<Node>(h.cap_node); h.insts = m.alloc<u32>(s);
         h.rooms = m.cpu ? 1 : ROOMS; h.room_size = m.cpu ? 4 * ROOM : ROOM; h.room = m.alloc<char>((size_t)h.rooms * h.room_size);
-        h.cnt = m.alloc<u32>(C_N); d = m.alloc<Db>(1); m.put(d, &h, 1); return true;
+        h.cnt = m.alloc<u32>(C_N); d = m.alloc<Db>(1); m.put(d, &h, 1);
+    }
+    bool read_into_text(const char* path) {
+        FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", path); return false; }
+        file = path; char b[65536]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) text.append(b, n); fclose(f); return true;
+    }
+    bool open(const char* path) {
+        text.clear(); if (!read_into_text(path)) return false;
+        pch_stop_bits = stop_markers(text);
+        append_source_tail(text, pch_stop_bits);
+        blank_raise_handler(text);
+        allocate_db((u32)text.size());
+        return true;
+    }
+    bool open_prefix(const char* path) {
+        text.clear(); if (!read_into_text(path)) return false;
+        pch_stop_bits = stop_markers(text);
+        blank_raise_handler(text);
+        if (text.empty() || (text.back() != '\n' && text.back() != '\r' && text.back() != ' ' && text.back() != '\t')) { fprintf(stderr, "PCH prefix must end at a line boundary\n"); return false; }
+        pch_prefix_len = (u32)text.size();
+        allocate_db(pch_prefix_len);
+        return true;
     }
     u32 count(u32 c) const { u32 v; m.get(&v, h.cnt + c, 1); return v; }
     void set(u32 c, u32 v) const { m.put(h.cnt + c, &v, 1); }
@@ -221,6 +266,7 @@ struct Front {
             Tok z{}; z.kind = T_EOF; m.put(h.tok, &z, 1); z.off = h.nsrc; m.put(h.tok + k, &z, 1);
             st = LexState{ start[0], ~0u, 0, 0, 0, 0, 0, 0, 0 }; u32 at = 1;
             for (u32 i = 0; i < n; i++) { norm(st, i); LexState o; at += x.piece(st, start[i + 1], o, at, true); st = o; }
+            lex_end = st;
             return brackets();
         }
         std::vector<LexState> in(n), out; std::vector<u32> todo(n), cnt; for (u32 i = 0; i < n; i++) { in[i] = { start[i], ~0u, 0, 0, 0, 0, 0, 0, 0 }; todo[i] = i; }
@@ -247,25 +293,30 @@ struct Front {
     }
     u64 checksum() const { u64 c = FNV0; for (const Tok& t : m.read(h.tok, h.ntok + 1)) for (u64 v : { t.h, (u64)t.off << 32 | t.len, (u64)t.match << 32 | t.encl, (u64)t.kind << 8 | t.adj, (u64)t.pack << 16 | (u64)t.align << 24 | (u64)t.attr << 32 }) c = mix(c, v); return c; } // of all tokens, to compare the GPU with the CPU
     // One wave per nesting level of namespaces; one thread per declaration.
-    bool declarations() {
+    bool declarations(u32 min_tok = 1) {
+        if (record_decl_waves) decl_segs.clear();
         std::vector<Range> todo{ { 0, { GLOBAL, -1, -1, 0, 0, -1 } } }; u32* range_of = m.alloc<u32>(h.ntok); u32* start = m.alloc<u32>(h.ntok);
         while (!todo.empty()) {
             Range* r = m.alloc<Range>(todo.size()); m.put(r, todo.data(), todo.size()); u32* ro = range_of;
             m.each((u32)todo.size(), [=] HDL (u32 i) { ro[r[i].body] = i + 1; });
-            const u32 n = m.pick(h.ntok, start, StartTest{ d, range_of }); items += n;
+            const u32 n = m.pick(h.ntok, start, StartTest{ d, range_of, min_tok }); items += n;
             u32* cnt = m.alloc<u32>(3 * (size_t)(n + 1)); const u32 e0 = count(C_ENT); IndexJob j{ d, start, range_of, r, n, cnt, true, e0, count(C_TPAR), count(C_PAR) };
             m.each(n, j); if (!ok("this declaration is not supported")) return false;
             const u32 a = m.sum(cnt, n), b = m.sum(cnt + n + 1, n), c = m.sum(cnt + 2 * (n + 1), n);
             j.dry = false; m.each(n, j); set(C_ENT, e0 + a); set(C_TPAR, j.t0 + b); set(C_PAR, j.p0 + c); if (!ok("this declaration is not supported")) return false;
+            if (record_decl_waves) decl_segs.push_back({ e0, a, 0 });
             m.each((u32)todo.size(), [=] HDL (u32 i) { ro[r[i].body] = 0; });
             std::vector<Ent> e = m.read(h.ent + e0, a); std::vector<Range> next;
             for (u32 i = 0; i < a; i++) if (e[i].kind == E_NS && e[i].body) { const bool transparent = !e[i].name && ((e[i].flags & F_ANON) || e[i].transparent); next.push_back({ e[i].body, { e[i].sub, -1, transparent ? e[i].ns : (i32)(e0 + i), e[i].flags & (F_ANON | F_EXTC), 0, -1 } }); }
             todo.swap(next);
         }
         // Lambdas stand inside functions, which were skipped above.
-        const u32 n = m.pick(h.ntok, start, LambdaTest{ d }); if (!n) return true; u32* cnt = m.alloc<u32>(3 * (size_t)(n + 1)); LambdaJob j{ d, start, n, cnt, true, count(C_ENT), count(C_TPAR), count(C_PAR) };
+        const u32 n = m.pick(h.ntok, start, LambdaTest{ d, min_tok }); if (!n) { if (record_decl_waves) decl_segs.push_back({ count(C_ENT), 0, 1 }); return true; }
+        const u32 le0 = count(C_ENT);
+        u32* cnt = m.alloc<u32>(3 * (size_t)(n + 1)); LambdaJob j{ d, start, n, cnt, true, le0, count(C_TPAR), count(C_PAR) };
         m.each(n, j); if (!ok("this lambda is not supported")) return false; const u32 a = m.sum(cnt, n), b = m.sum(cnt + n + 1, n), c = m.sum(cnt + 2 * (n + 1), n);
         j.dry = false; m.each(n, j); set(C_ENT, j.e0 + a); set(C_TPAR, j.t0 + b); set(C_PAR, j.p0 + c); if (!ok("this lambda is not supported")) return false;
+        if (record_decl_waves) decl_segs.push_back({ j.e0, a, 1 });
         return true;
     }
     void ready() { for (u32 k = 1; k < K_BUILTINS; k++) { Type t{}; t.k = k; Type* at = h.type + k; m.put(at, &t, 1); } set(C_TYPE, K_BUILTINS); set(C_LIST, 1); set(C_MEMO, 1); set(C_INST, 1); set(C_NODE, 1); } // the number of a basic type is its kind

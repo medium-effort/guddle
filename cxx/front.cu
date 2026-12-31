@@ -1,20 +1,34 @@
 // C++ front end: turns C++ into C, on the GPU. See README.md.
 #include "front/main.cuh"
 #include "front/to_ir.cuh"
+#include "front/pch.cuh"
 #ifndef __CUDA_ARCH__
 int main(int ac, char** av) {
-    Front f{}; std::vector<const char*> a; bool tokens = false, ir = false, ir_bundle = false; const char* bundle_path = nullptr;
-    for (int i = 1; i < ac; i++) if (!strcmp(av[i], "--cpu")) f.m.cpu = true; else if (!strcmp(av[i], "--stack") && i + 1 < ac) f.stack = (u32)atoi(av[++i]); else if (!strcmp(av[i], "--order") && i + 1 < ac) f.m.order = atoi(av[++i]); else if (!strcmp(av[i], "--all")) f.show = ~0u; else if (!strcmp(av[i], "--export-all")) f.export_all = true; else if (!strcmp(av[i], "--tokens")) tokens = true; else if (!strcmp(av[i], "--ir")) ir = true; else if (!strcmp(av[i], "--ir-bundle") && i + 1 < ac) { ir_bundle = true; bundle_path = av[++i]; } else a.push_back(av[i]);
-    if (a.empty()) { fprintf(stderr, "front [--cpu] [--all] [--export-all] in.cpp out.c     translates\nfront [--cpu] [--all] in.cpp           only checks the static_asserts\nfront [--cpu] --ir in.cpp             checks direct Node[] -> IrOp lowering (CPU prototype)\nfront [--cpu] --ir-bundle out.bin in.cpp  writes a direct IrOp bundle\n"); return 2; }
+    Front f{}; std::vector<const char*> a; bool tokens = false, ir = false, ir_bundle = false; const char* bundle_path = nullptr; const char* emit_pch_path = nullptr; const char* use_pch_path = nullptr;
+    for (int i = 1; i < ac; i++) if (!strcmp(av[i], "--cpu")) f.m.cpu = true; else if (!strcmp(av[i], "--stack") && i + 1 < ac) f.stack = (u32)atoi(av[++i]); else if (!strcmp(av[i], "--order") && i + 1 < ac) f.m.order = atoi(av[++i]); else if (!strcmp(av[i], "--all")) f.show = ~0u; else if (!strcmp(av[i], "--export-all")) f.export_all = true; else if (!strcmp(av[i], "--tokens")) tokens = true; else if (!strcmp(av[i], "--ir")) ir = true; else if (!strcmp(av[i], "--ir-bundle") && i + 1 < ac) { ir_bundle = true; bundle_path = av[++i]; } else if (!strcmp(av[i], "--emit-pch") && i + 1 < ac) { emit_pch_path = av[++i]; } else if (!strcmp(av[i], "--use-pch") && i + 1 < ac) { use_pch_path = av[++i]; } else a.push_back(av[i]);
+    if (a.empty()) { fprintf(stderr, "front [--cpu] [--all] [--export-all] in.cpp out.c     translates\nfront [--cpu] [--all] in.cpp           only checks the static_asserts\nfront [--cpu] --ir in.cpp             checks direct Node[] -> IrOp lowering (CPU prototype)\nfront [--cpu] --ir-bundle out.bin in.cpp  writes a direct IrOp bundle\nfront [--cpu] --emit-pch out.pch prefix.i  writes a pre-indexed header snapshot\nfront [--cpu] --use-pch in.pch in.i out.c  translates using a pre-indexed header snapshot\n"); return 2; }
+    if (emit_pch_path && use_pch_path) { fprintf(stderr, "front: --emit-pch and --use-pch cannot be combined\n"); return 2; }
+    if (emit_pch_path && a.size() != 1) { fprintf(stderr, "front: --emit-pch expects one prefix input\n"); return 2; }
 #ifdef __CUDACC__
     if (!f.m.cpu) CK(cudaDeviceSetLimit(cudaLimitStackSize, STACK));
 #else
     f.m.cpu = true;
 #endif
-    if (!f.open(a[0])) return 2;
-    const double t0 = now(); if (!f.tokens()) return 1; if (tokens) { printf("%u tokens, checksum %016llx\n", f.h.ntok, (unsigned long long)f.checksum()); return 0; }
-    const double t1 = now(); if (!f.declarations()) return 1; f.ready(); const char* where = f.m.cpu ? "CPU" : "GPU";
-    const double t2 = now();
+    if (emit_pch_path) { if (!pch_emit(f, emit_pch_path, a[0])) return 1; return 0; }
+    double t0 = now(), t1 = t0, t2 = t0;
+    if (use_pch_path) {
+        if (!pch_use(f, use_pch_path, a[0])) return 1;
+        t1 = t2 = now();
+        if (tokens) { printf("%u tokens, checksum %016llx\n", f.h.ntok, (unsigned long long)f.checksum()); return 0; }
+    } else {
+        if (!f.open(a[0])) return 2;
+        t0 = now();
+        if (!f.tokens()) return 1;
+        if (tokens) { printf("%u tokens, checksum %016llx\n", f.h.ntok, (unsigned long long)f.checksum()); return 0; }
+        t1 = now(); if (!f.declarations()) return 1; f.ready();
+        t2 = now();
+    }
+    const char* where = f.m.cpu ? "CPU" : "GPU";
     if (ir_bundle) {
         std::string c; if (!f.compile(c)) return 1;
         HostDbCopy hc; Db* hd = f.host_copy(hc);

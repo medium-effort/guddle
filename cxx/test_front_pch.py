@@ -1,0 +1,171 @@
+"""CPU-only pre-indexed header snapshot (PCH) parity and timing test.
+
+    python cxx/test_front_pch.py
+
+Builds a large synthetic header prefix, emits a GXPCH001 snapshot with
+`front --cpu --emit-pch`, then checks that `front --cpu --use-pch` produces
+byte-identical generated C and token checksums versus the normal non-PCH path
+for two TUs (full input and suffix-only input), and that using the snapshot is
+faster than lexing and indexing the full header prefix again.
+"""
+import os
+import pathlib
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent
+BUILD = ROOT / "build"
+FRONT = BUILD / "front.cpu.exe"
+
+
+def make_header(n):
+    parts = ['#line 1 "heavy_header.hpp"\n', "// synthetic stop markers _Raise_handler; _Xlength_error(\n", "namespace hdr {\n"]
+    for i in range(n):
+        parts.append(
+            f"struct HS{i} {{ int a{i}; int b{i}; int get() const {{ return a{i} + b{i}; }} "
+            f"int calc(int x) const {{ return get() + x * {i + 1}; }} }};\n"
+        )
+        parts.append(
+            f"template<class T> struct HT{i} {{ T v; T twice() const {{ return v + v; }} "
+            f"T sub(T x) const {{ return v - x; }} }};\n"
+        )
+        parts.append(f"inline int hf{i}(int x) {{ return x * {i + 2} + {i}; }}\n")
+    parts.append("}\n")
+    return "".join(parts)
+
+
+SUFFIX_A = """#line 1 "suffix_a.cpp"
+int use_a(int x) {
+    hdr::HS0 h; h.a0 = x;
+    hdr::HT1<int> t; t.v = x;
+    return h.get() + t.twice() + hdr::hf1(x) + hdr::HS7{}.calc(x);
+}
+int main() { return use_a(3) == 3 + 6 + 9 + 7 * 3 ? 0 : 1; }
+"""
+
+SUFFIX_B = """#line 1 "suffix_b.cpp"
+int use_b(int x) {
+    hdr::HS5 h; h.a5 = x;
+    hdr::HT2<int> t; t.v = x;
+    return h.calc(x) + t.sub(x) + hdr::hf2(x);
+}
+"""
+
+
+def run(args, timeout=120):
+    t0 = time.perf_counter()
+    p = subprocess.run([str(FRONT)] + args, capture_output=True, text=True, errors="replace", timeout=timeout)
+    return p.returncode, time.perf_counter() - t0, p.stdout, p.stderr
+
+
+def main():
+    if not FRONT.exists():
+        print("missing %s; run cxx\\build.ps1 -HostOnly first" % FRONT, file=sys.stderr)
+        return 2
+    n = 20000
+    header = make_header(n)
+    with tempfile.TemporaryDirectory(prefix="g2e_pch_") as td:
+        work = pathlib.Path(td)
+        hpath = work / "heavy_header.i"
+        full_a = work / "tu_a.i"
+        full_b = work / "tu_b.i"
+        suffix_b = work / "tu_b_suffix.i"
+        pch = work / "heavy.pch"
+        hpath.write_text(header, encoding="utf-8")
+        full_a.write_text(header + SUFFIX_A, encoding="utf-8")
+        full_b.write_text(header + SUFFIX_B, encoding="utf-8")
+        suffix_b.write_text(SUFFIX_B, encoding="utf-8")
+
+        rc, _, out, err = run(["--cpu", "--emit-pch", str(pch), str(hpath)])
+        if rc != 0 or not pch.is_file() or pch.read_bytes()[:8] != b"GXPCH001":
+            print("FAIL emit-pch (%d): %s %s" % (rc, out[:200], err[:200]))
+            return 1
+
+        def compile_c(inp, out_c, use_pch=False):
+            args = ["--cpu", "--all"]
+            if use_pch:
+                args += ["--use-pch", str(pch)]
+            args += [str(inp), str(out_c)]
+            return run(args)
+
+        for name, inp in (("A", full_a), ("B", full_b)):
+            base_c = work / ("base%s.c" % name)
+            pch_c = work / ("pch%s.c" % name)
+            rc1, _, _, e1 = compile_c(inp, base_c, False)
+            rc2, _, _, e2 = compile_c(inp, pch_c, True)
+            if rc1 != 0 or rc2 != 0:
+                print("FAIL compile %s: base=%d (%s) pch=%d (%s)" % (name, rc1, e1[:160], rc2, e2[:160]))
+                return 1
+            if base_c.read_bytes() != pch_c.read_bytes():
+                print("FAIL output parity %s: base=%d pch=%d bytes" % (name, base_c.stat().st_size, pch_c.stat().st_size))
+                return 1
+            # Token checksum parity.
+            rc1, _, o1, e1 = run(["--cpu", "--tokens", str(inp)])
+            rc2, _, o2, e2 = run(["--cpu", "--use-pch", str(pch), "--tokens", str(inp)])
+            if rc1 != 0 or rc2 != 0 or o1 != o2:
+                print("FAIL token parity %s rc=%d/%d: base=%r pch=%r err=%r/%r" % (name, rc1, rc2, o1[:120], o2[:120], e1[:160], e2[:160]))
+                return 1
+            print("ok    payload parity TU %s (%d C bytes)" % (name, base_c.stat().st_size))
+
+        # Suffix-only input (the header bytes are supplied by the snapshot).
+        base_b = work / "baseB.c"
+        suf_b = work / "sufB.c"
+        rc, _, _, err = compile_c(suffix_b, suf_b, True)
+        if rc != 0 or suf_b.read_bytes() != base_b.read_bytes():
+            print("FAIL suffix-only input parity (%d): %s" % (rc, err[:200]))
+            return 1
+        print("ok    suffix-only input parity")
+
+        # Corrupt/version/truncation rejection.
+        raw = bytearray(pch.read_bytes())
+        bad = work / "bad_version.pch"
+        bad.write_bytes(b"GXPCH999" + bytes(raw[8:]))
+        rc, _, _, err = run(["--cpu", "--all", "--use-pch", str(bad), str(full_a), str(work / "bad.c")])
+        if rc == 0:
+            print("FAIL accepted bad PCH version")
+            return 1
+        bad = work / "bad_trunc.pch"
+        bad.write_bytes(bytes(raw[: len(raw) // 2]))
+        rc, _, _, err = run(["--cpu", "--all", "--use-pch", str(bad), str(full_a), str(work / "bad.c")])
+        if rc == 0:
+            print("FAIL accepted truncated PCH")
+            return 1
+        raw[len(raw) - 10] ^= 0x40
+        bad = work / "bad_sum.pch"
+        bad.write_bytes(raw)
+        rc, _, _, err = run(["--cpu", "--all", "--use-pch", str(bad), str(full_a), str(work / "bad.c")])
+        if rc == 0:
+            print("FAIL accepted corrupted PCH")
+            return 1
+        print("ok    invalid PCH rejection")
+
+        # Timing: normal full-prefix compile vs PCH-assisted compile, median of 5 warm runs.
+        base_t, pch_t = [], []
+        compile_c(full_a, work / "baseA.c", False)
+        compile_c(full_a, work / "pchA.c", True)
+        for _ in range(5):
+            rc1, dt1, _, _ = compile_c(full_a, work / "baseA.c", False)
+            rc2, dt2, _, _ = compile_c(full_a, work / "pchA.c", True)
+            if rc1 != 0 or rc2 != 0:
+                print("FAIL timing compile (%d/%d)" % (rc1, rc2))
+                return 1
+            base_t.append(dt1)
+            pch_t.append(dt2)
+        bmed, pmed = statistics.median(base_t), statistics.median(pch_t)
+        speedup = bmed / pmed if pmed > 0 else 0.0
+        print("ok    timing: non-PCH %.1f ms, PCH %.1f ms, speedup %.2fx (pch %.1f MB)" % (
+            bmed * 1000.0, pmed * 1000.0, speedup, pch.stat().st_size / 1e6))
+        if speedup < 1.1:
+            print("FAIL PCH speedup %.2fx below 1.1x" % speedup)
+            return 1
+    print("PCH parity and timing tests passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
