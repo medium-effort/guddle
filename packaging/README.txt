@@ -9,8 +9,8 @@ EXPERIMENTAL. Do not use it for anything important.
 What you need
 
   - Windows 11, 64-bit, and a processor with AVX2 (most since 2013)
-  - An NVIDIA card: RTX 20, 30, 40 or 50, or GTX 16, with a current driver.
-    Only tested on an RTX 3060 Ti with 8 GB. Please report how it goes on yours.
+  - An NVIDIA card: GTX 10 or 16, or RTX 20, 30, 40 or 50, with a current driver.
+    This download is only tested on an RTX 3060 Ti with 8 GB. Please report how it goes on yours.
   - Visual Studio 2022 or its free Build Tools, with "Desktop development with C++":
     https://visualstudio.microsoft.com/downloads/
     gpu2exe uses the linker and the C library from it.

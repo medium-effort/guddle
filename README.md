@@ -11,9 +11,9 @@
 
 **gpu2exe compiles C and a subset of C++ on an NVIDIA GPU into native Windows x64 programs.**
 
-**[Download gpu2exe 0.1.2](https://github.com/sebvannistel/gpu2exe/releases/latest)** (30 MB): unpack the zip and double-click
-`try.cmd`. You need an RTX 20, 30, 40 or 50 or GTX 16 card and Visual Studio 2022 or its free Build Tools, but not the CUDA
-Toolkit. It has only been tested on one PC, with an RTX 3060 Ti. [How is it on yours?](https://github.com/sebvannistel/gpu2exe/issues/new?template=1-computer.yml)
+**[Download gpu2exe 0.1.3](https://github.com/sebvannistel/gpu2exe/releases/latest)** (44 MB): unpack the zip and double-click
+`try.cmd`. You need a GTX 10 or 16 or an RTX 20, 30, 40 or 50 card and Visual Studio 2022 or its free Build Tools, but not the CUDA
+Toolkit. The download has only been tested on one PC, with an RTX 3060 Ti. [How is it on yours?](https://github.com/sebvannistel/gpu2exe/issues/new?template=1-computer.yml)
 
 ![Quake and Doom in two windows, both with the title "compiled on a graphics card with gpu2exe"](assets/quake-doom.png)
 
@@ -214,7 +214,8 @@ All tests: [cxx/README.md](cxx/README.md#tests).
   "Desktop development with C++". gpu2exe uses its linker and C library.
 - Python 3, only to run the tests.
 
-So far it has only been tested on one computer: Windows 11, RTX 3060 Ti (8 GB), CUDA 12.8, Visual Studio 2022.
+So far it has mostly been tested on one computer: Windows 11, RTX 3060 Ti (8 GB), CUDA 12.8, Visual Studio 2022.
+A contributor ran part of the tests on a GTX 1050 Ti (4 GB).
 Reports from others are added to the [list of tested computers](docs/computers.md).
 
 ## Build it

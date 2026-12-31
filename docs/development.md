@@ -28,7 +28,7 @@ which ones, without building, and `-Clean` builds everything. To choose the part
 powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only optimize,main"
 ```
 
-`-Arch sm_75,sm_86,sm_120` makes one program for RTX 20 to 50 cards. `scripts/package_release.ps1` does that and packs a zip
+`-Arch sm_61,sm_75,sm_86,sm_120` makes one program for GTX 10 to RTX 50 cards. `scripts/package_release.ps1` does that and packs a zip
 that works without the CUDA Toolkit.
 
 With `-Only`, the other parts stay as they are, even if they are out of date. Run a build without it before the tests.

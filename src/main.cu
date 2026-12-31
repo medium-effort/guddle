@@ -125,7 +125,7 @@ static inline void make_obj_names(
     }
 }
 
-#define GPU2EXE_VERSION "0.1.2"
+#define GPU2EXE_VERSION "0.1.3"
 
 static void print_usage(FILE* fp) {
     fprintf(fp,

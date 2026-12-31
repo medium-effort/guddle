@@ -3,16 +3,16 @@
   Packs gpu2exe into a zip that works without the CUDA Toolkit.
 .DESCRIPTION
   Builds everything for several generations of graphics cards first, which takes much longer than a normal build:
-  sm_75 is for RTX 20 and GTX 16 cards, sm_86 for RTX 30 and 40, sm_120 for RTX 50. The zip has the same folders as the
+  sm_61 is for GTX 10 cards, sm_75 for RTX 20 and GTX 16, sm_86 for RTX 30 and 40, sm_120 for RTX 50. The zip has the same folders as the
   repository, so all commands in the README work in it. Output: build\gpu2exe-<Version>-windows-x64.zip
 .PARAMETER SkipBuild
   Packs what is in build now, for example after running the tests on it.
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.2
+  powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.3
 #>
 param(
     [Parameter(Mandatory)][string]$Version,
-    [string]$Arch = "sm_75,sm_86,sm_120",
+    [string]$Arch = "sm_61,sm_75,sm_86,sm_120",
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
     [switch]$SkipBuild
 )
