@@ -45,7 +45,25 @@ struct Machine { // memory and parallel loops on either processor
     template <class F> void each(u32 n, F f, u32 most = ~31u) const {
         if (!n) return;
 #ifdef __CUDACC__
-        if (!cpu) { for (u32 at = 0; at < n; at += most) { const u32 k = n - at < most ? n - at : most; k_run<<<(k + 31) / 32, 32>>>(f, at, at + k); const cudaError_t e = cudaDeviceSynchronize(); if (e != cudaSuccess) { fprintf(stderr, "%s in %s, %u threads\n", cudaGetErrorString(e), typeid(F).name(), k); fflush(stderr); _Exit(9); } if (k < most) break; } return; }
+        if (!cpu) {
+            // sm_61 and older lack Independent Thread Scheduling: keep one thread per warp so the
+            // BUSY spin in Core::intern can never deadlock against another lane of the same warp.
+            static int block = 0;
+            if (!block) {
+                int dev = 0, major = 0;
+                cudaGetDevice(&dev);
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+                block = (major >= 7) ? 32 : 1;
+            }
+            for (u32 at = 0; at < n; at += most) {
+                const u32 k = n - at < most ? n - at : most;
+                k_run<<<(k + block - 1) / block, block>>>(f, at, at + k);
+                const cudaError_t e = cudaDeviceSynchronize();
+                if (e != cudaSuccess) { fprintf(stderr, "%s in %s, %u threads\n", cudaGetErrorString(e), typeid(F).name(), k); fflush(stderr); _Exit(9); }
+                if (k < most) break;
+            }
+            return;
+        }
 #endif
         if (order == 1) { for (u32 i = n; i-- > 0;) f(i); return; }
         if (order == 2) { u32 k = 1; while (k < n) k *= 2; for (u32 i = 0, x = 0; i < k; i++, x = (x * 5 + 7) & (k - 1)) if (x < n) f(x); return; }
