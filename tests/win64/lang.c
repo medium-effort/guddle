@@ -19,6 +19,16 @@ static void *local_type(int n, ...) {
     return r;
 }
 
+/* The value of a `case` gets the type of the `switch`, and a range has no maximum size. */
+static int case_unsigned(unsigned x) { switch (x) { case -1: return 5; case 7: return 7; } return 6; }
+static int case_ranges(unsigned x, int y, unsigned long long z) {
+    int r = 0;
+    switch (x) { case -20 ... -2: r = 1; break; case -1: r = 2; break; case 0 ... 999: r = 3; break; }
+    switch (y) { case -2000000000 ... -5: r += 10; break; case 5 ... 7: r += 20; break; case 100 ... 2000000000: r += 30; break; default: r += 40; }
+    switch (z) { case 0x7000000000000000ull ... 0x9000000000000000ull: r += 100; break; case 0 ... 1: r += 200; }
+    return r;
+}
+
 static unsigned long long bits(double d) { unsigned long long u; memcpy(&u, &d, 8); return u; }
 
 static const wchar_t g_wide[] = L"g\u00e9\x20ac";
@@ -113,6 +123,11 @@ int main(void) {
     { int r = 0; switch (3) { case 1: { r = 1; break; case 3: r = 30; } break; default: r = 9; } CHECK(r == 30); }
     { int r = 0; switch (7) { case 1: switch (r) { case 7: r = 70; } break; default: r = 9; } CHECK(r == 9); }
     { int r = 0; switch (4) { case 0: while (r < 9) { r++; case 4: r += 3; } } CHECK(r == 11); }
+
+    CHECK(case_unsigned(0xFFFFFFFFu) == 5 && case_unsigned(7) == 7 && case_unsigned(0) == 6);
+    CHECK(case_ranges(-2, -5, 0x8000000000000000ull) == 111 && case_ranges(-1, 6, 1) == 222 && case_ranges(999, 100, 2) == 33);
+    CHECK(case_ranges(1000, -4, 0x9000000000000000ull) == 140 && case_ranges(-21, 99, 0x9000000000000001ull) == 40 && case_ranges(0, 2000000001, 0x6FFFFFFFFFFFFFFFull) == 43);
+    { int r = 0; switch (0xFFFFFFFFu) { case -1: r = 5; break; default: r = 6; } CHECK(r == 5); }
 
     { int r = setjmp(jb); if (r == 0) { jump_out(5); CHECK(0); } else CHECK(r == 42); }
 

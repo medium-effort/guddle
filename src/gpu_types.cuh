@@ -208,6 +208,9 @@ struct DeclHotCache {
     uint8_t  ce_vct[64];
 };
 
+// TuEnv::bad_init_tok if a constant, an initializer or a struct is nested too deeply, or an array has too many dimensions
+static constexpr uint32_t INIT_TOO_DEEP = 0x7FFFFFFFu;
+
 struct TuEnv {
     TypeRec*      types;
     uint32_t      num_types;

@@ -907,6 +907,7 @@ struct ConstEval {
     int        depth;
     const LocalTypedefTable* ltabs = nullptr;
     bool       failed = false;
+    bool       too_deep = false; // failed because of the limit in eval_primary
     uint8_t    last_ct = 0; // 0=I32, 1=U32, 2=I64, 3=U64, 4=float, 5=double (the value is then the bits of a double)
 
     __device__ static __forceinline__ uint8_t ce_int_lit_ct(uint64_t uv, uint16_t fl) {
@@ -1272,7 +1273,7 @@ struct ConstEval {
     }
 
     __device__ int64_t eval_primary() {
-        if (depth > 32) { last_ct = 0; return 0; }
+        if (depth > 32) { failed = too_deep = true; last_ct = 0; return 0; }
         uint8_t k = cur.kind();
         if (k == TK_INT) {
             uint64_t uv = cur.tok_val();
@@ -1974,12 +1975,21 @@ struct ConstEval {
 inline __device__ __noinline__ int64_t eval_const_expr_lt(
     TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth) {
     ConstEval ev{cur, env, depth + 1, ltabs};
-    return ev.eval_int();
+    const int64_t v = ev.eval_int();
+    if (ev.too_deep) env.bad_init_tok = INIT_TOO_DEEP;
+    return v;
 }
 
 inline __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
     ConstEval ev{cur, env, depth + 1};
-    return ev.eval_int();
+    const int64_t v = ev.eval_int();
+    if (ev.too_deep) env.bad_init_tok = INIT_TOO_DEEP;
+    return v;
+}
+
+// The value of a `case`, converted to the (promoted) type of the `switch`
+__device__ __forceinline__ int64_t case_value(const TypeRec& sw, int64_t v) {
+    return (sw.size == 8) ? v : (sw.size == 4 && sw.is_unsigned) ? (int64_t)(uint32_t)v : (int64_t)(int32_t)v;
 }
 
 // Fast evaluator for one element of a floating point table: numbers, + - * /, parentheses and casts, all in one pass and
@@ -2954,8 +2964,15 @@ inline __device__ __noinline__ void parse_struct_body_fields_dev(
 inline __device__ __noinline__ void ensure_type_complete(
     TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth)
 {
-    if (depth > 16 || tid >= env.max_types) return;
+    if (tid >= env.max_types) return;
     TypeRec& t = env.types[tid];
+    if (depth > 16) {
+        uint32_t in = tid;
+        while (env.types[in].kind == TY_ARRAY && env.types[in].base < env.max_types) in = env.types[in].base;
+        const TypeRec& e = env.types[in];
+        if ((e.kind == TY_STRUCT || e.kind == TY_UNION) && !e.is_complete && e.base > 0) env.bad_init_tok = INIT_TOO_DEEP;
+        return;
+    }
     if (t.kind == TY_ARRAY) {
         ensure_type_complete(env, ts, t.base, dscr, depth + 1);
         const TypeRec& et = env.types[t.base];
@@ -3832,6 +3849,7 @@ inline __device__ __noinline__ uint32_t parse_declarator(
         }
     }
 
+    if (nsuf >= 12 && cur.kind() == TK_LBRACK) env.bad_init_tok = INIT_TOO_DEEP;
     // Apply suffixes RIGHT-TO-LEFT so `int a[4][8]` becomes array(4, array(8, int))!
     uint32_t wrapped = cur_tid;
     for (int i = nsuf - 1; i >= 0; i--) {
@@ -3897,7 +3915,7 @@ __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uin
 
 inline __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs = nullptr) {
     GlobalInitVal res{};
-    if (depth > 20) return res;
+    if (depth > 20) { env.bad_init_tok = INIT_TOO_DEEP; return res; }
 
     // Strip leading casts like (void*)0 or (const char*)"foo" or ((void *)&sysctl_vals[1]) AND grouping parens!
     uint32_t outer_save = cur.pos;
@@ -4068,6 +4086,7 @@ inline __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
     cur.pos = outer_save;
     ConstEval ev{cur, env, depth + 1, ltabs};
     const int64_t v = ev.eval_cond();
+    if (ev.too_deep) env.bad_init_tok = INIT_TOO_DEEP;
     if (ev.last_ct >= 4) {
         res.is_float = true;
         res.fval = ConstEval::bits_fp(v);
@@ -4109,7 +4128,7 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
 }
 
 inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
-    if (depth > 16) return;
+    if (depth > 16) { env.bad_init_tok = INIT_TOO_DEEP; return; }
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
     // Strip C99 compound literal prefix `(raw_spinlock_t){...}` AND parenthesized `((kernel_cap_t){...})`!
     const TypeRec& t = env.types[tid];

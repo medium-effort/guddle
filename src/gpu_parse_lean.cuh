@@ -1478,7 +1478,7 @@ struct LeanCompiler {
             a.patch_branch(j_disp, a.pos);
             a.mov_rm64(RAX, RBP, sw_slot);
             for (uint32_t c = 0u; c < nsw_cases; c++) {
-                int64_t cv = wb->sw_cases[c].val;
+                int64_t cv = case_value(env->types[sv.ty.tid], wb->sw_cases[c].val);
                 if (cv >= -2147483648LL && cv <= 2147483647LL) {
                     a.cmp_ri64(RAX, (int32_t)cv);
                 } else {
