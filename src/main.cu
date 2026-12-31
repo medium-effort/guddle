@@ -453,18 +453,6 @@ void compile_fatal_tu(uint32_t tu_in_wave, const std::string& msg) {
 // `exit_when_done`: end the process after a successful compile instead of returning.
 static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_when_done = true) {
     CliOpts opt = opt_in;
-    if (gpu_low_vram()) {
-        size_t budget = gpu_vram_budget_bytes();
-        size_t reserve = budget / 5;
-        uint32_t cap = 16u;
-        if (budget > reserve) {
-            size_t n = (budget - reserve) / (16ULL << 20);
-            if (n > 96) n = 96;
-            if (n < 16) n = 16;
-            cap = (uint32_t)n;
-        }
-        if (opt.batch_size > cap) opt.batch_size = cap;
-    }
     struct ForgetLocals { ~ForgetLocals() { g_remove_outputs = nullptr; g_tu_name = nullptr; g_find_marked_line = nullptr; } } forget_locals;
     int out_dir_fd = -1;
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
@@ -505,9 +493,13 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
     bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = 0u;
     if (enable_pch) {
-        bool low_vram = gpu_low_vram();
-        bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
         size_t n_in = opt.inputs.size();
+        bool low_vram = false;
+        if (n_in > 16) {
+            if (cuda_init_thr.joinable()) cuda_init_thr.join();
+            low_vram = gpu_low_vram();
+        }
+        bool high_vram = (daemon || n_in > 16) ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
         if (low_vram) {
             max_pchs = (n_in >= 128) ? 4u : 2u;
         } else if (n_in >= 400) max_pchs = high_vram ? 20u : 12u;
@@ -615,6 +607,19 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
     }
     auto t1 = std::chrono::high_resolution_clock::now();
     tot.host_vfs_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (all_tu_fids.size() > 16 && gpu_low_vram()) {
+        size_t budget = gpu_vram_budget_bytes();
+        size_t reserve = budget / 5;
+        uint32_t cap = 16u;
+        if (budget > reserve) {
+            size_t n = (budget - reserve) / (16ULL << 20);
+            if (n > 96) n = 96;
+            if (n < 16) n = 16;
+            cap = (uint32_t)n;
+        }
+        if (opt.batch_size > cap) opt.batch_size = cap;
+    }
 
     uint32_t total_tus = (uint32_t)all_tu_fids.size();
     uint32_t num_waves = (total_tus + opt.batch_size - 1) / opt.batch_size;
