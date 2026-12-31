@@ -11,7 +11,7 @@
 
 **gpu2exe compiles C and a subset of C++ on an NVIDIA GPU into native Windows x64 programs.**
 
-**[Download gpu2exe 0.1.1](https://github.com/sebvannistel/gpu2exe/releases/latest)** (30 MB): unpack the zip and double-click
+**[Download gpu2exe 0.1.2](https://github.com/sebvannistel/gpu2exe/releases/latest)** (30 MB): unpack the zip and double-click
 `try.cmd`. You need an RTX 20, 30, 40 or 50 or GTX 16 card and Visual Studio 2022 or its free Build Tools, but not the CUDA
 Toolkit. It has only been tested on one PC, with an RTX 3060 Ti. [How is it on yours?](https://github.com/sebvannistel/gpu2exe/issues/new?template=1-computer.yml)
 

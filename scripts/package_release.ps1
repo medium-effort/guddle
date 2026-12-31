@@ -8,7 +8,7 @@
 .PARAMETER SkipBuild
   Packs what is in build now, for example after running the tests on it.
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.1
+  powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.2
 #>
 param(
     [Parameter(Mandatory)][string]$Version,
