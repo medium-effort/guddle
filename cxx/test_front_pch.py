@@ -142,6 +142,39 @@ def main():
         if rc == 0:
             print("FAIL accepted corrupted PCH")
             return 1
+        # Trivial or incomplete prefixes are rejected by --emit-pch.
+        blank = work / "blank.i"
+        blank.write_text("\r\n" * 16, encoding="utf-8")
+        blank_pch = work / "blank.pch"
+        rc, _, _, err = run(["--cpu", "--emit-pch", str(blank_pch), str(blank)])
+        if rc == 0 or blank_pch.exists():
+            print("FAIL accepted whitespace-only PCH prefix")
+            return 1
+        comment = work / "comment.i"
+        comment.write_text("// comments only\n", encoding="utf-8")
+        comment_pch = work / "comment.pch"
+        rc, _, _, err = run(["--cpu", "--emit-pch", str(comment_pch), str(comment)])
+        if rc == 0 or comment_pch.exists():
+            print("FAIL accepted declaration-free PCH prefix")
+            return 1
+        partial = work / "partial.i"
+        partial.write_text("int partial_var;", encoding="utf-8")
+        partial_pch = work / "partial.pch"
+        rc, _, _, err = run(["--cpu", "--emit-pch", str(partial_pch), str(partial)])
+        if rc == 0 or partial_pch.exists():
+            print("FAIL accepted non-line-ended PCH prefix")
+            return 1
+        # A snapshot whose header claims no declarations must be rejected on use.
+        bad_items = work / "bad_items.pch"
+        mut = bytearray(pch.read_bytes())
+        mut[88:92] = (0).to_bytes(4, "little")  # items counter in GXPCH001 header
+        bad_items.write_bytes(mut)
+        rc, _, _, err = run(["--cpu", "--all", "--use-pch", str(bad_items), str(full_a), str(work / "bad_items.c")])
+        if rc == 0:
+            print("FAIL accepted declaration-free PCH snapshot")
+            return 1
+        print("ok    trivial/incomplete PCH prefix and snapshot rejection")
+
         print("ok    invalid PCH rejection")
 
         # Timing: normal full-prefix compile vs PCH-assisted compile, median of 5 warm runs.

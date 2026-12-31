@@ -118,6 +118,15 @@ static bool parse_header(const std::string& buf, Header& h, std::string& err) {
         !take((size_t)h.cnts[C_MEMO] * sizeof(Memo), h.off_memo) || !take((size_t)h.cnts[C_NODE] * sizeof(Node), h.off_node) ||
         !take((size_t)h.cnts[C_TYPE] * sizeof(u32), h.off_sel) || !take((size_t)h.cnts[C_TYPE] * sizeof(u32), h.off_selargs) ||
         at != h.payload_size) { err = "PCH payload table layout mismatch"; return false; }
+    if (h.saved_ntok <= 1 || h.items == 0 || h.cnts[C_ENT] == 0 || h.prefix_len == 0) { err = "PCH snapshot has no declarations"; return false; }
+    {
+        bool nonws = false;
+        for (size_t i = 0; i < h.prefix_len; i++) {
+            const u8 ch = h.payload[h.off_text + i];
+            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f' && ch != '\v') { nonws = true; break; }
+        }
+        if (!nonws || h.payload[h.off_text + h.prefix_len - 1] != '\n') { err = "PCH snapshot prefix is blank or incomplete"; return false; }
+    }
     return true;
 }
 
@@ -134,6 +143,7 @@ inline bool pch_emit(Front& f, const char* pch_path, const char* in_path) {
     f.ready();
     const u32 ntok = f.h.ntok; // token 0 plus the real prefix tokens; the EOF sentinel is regenerated on load
     std::vector<u32> cnts = f.m.read(f.h.cnt, C_N);
+    if (ntok <= 1 || f.items == 0 || cnts[C_ENT] == 0) { fprintf(stderr, "PCH: prefix has no declarations\n"); return false; }
     std::vector<Tok> toks = f.m.read(f.h.tok, ntok);
     std::vector<Ent> ents = f.m.read(f.h.ent, cnts[C_ENT]);
     std::vector<TPar> tpars = f.m.read(f.h.tpar, cnts[C_TPAR]);

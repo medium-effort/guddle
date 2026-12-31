@@ -233,7 +233,7 @@ struct Front {
         text.clear(); if (!read_into_text(path)) return false;
         pch_stop_bits = stop_markers(text);
         blank_raise_handler(text);
-        if (text.empty() || (text.back() != '\n' && text.back() != '\r' && text.back() != ' ' && text.back() != '\t')) { fprintf(stderr, "PCH prefix must end at a line boundary\n"); return false; }
+        if (text.empty() || text.back() != '\n') { fprintf(stderr, "PCH prefix must end at a complete line\n"); return false; }
         pch_prefix_len = (u32)text.size();
         allocate_db(pch_prefix_len);
         return true;

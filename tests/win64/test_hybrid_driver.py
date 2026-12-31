@@ -171,7 +171,11 @@ def main():
                 sys.stderr.write("cl fake: missing /Fi\n")
                 return 2
             pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True)
-            pathlib.Path(out).write_text("#line 1 \"fake.i\"\nint fake_preprocessed;\n", encoding="utf-8")
+            cl_cfg = cfg.get("cl") or {}
+            pre_text = cl_cfg.get("preprocess_text")
+            if pre_text is None:
+                pre_text = "#line 1 \"fake.i\"\nint fake_preprocessed;\n"
+            pathlib.Path(out).write_text(pre_text, encoding="utf-8")
             if "/showIncludes" in argv:
                 print("Note: including file: fake_preprocessed.hpp")
             return 0
@@ -1070,8 +1074,8 @@ def main():
               and all(rec["route"] == "gpu_cpp" for rec in recs)
               and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
               (r.returncode, r.stderr, front, recs))
-        check("--pch preprocessing uses /P /EP and front gets --use-pch",
-              len(cl_pre) == 2 and all("/EP" in c["argv"] for c in cl_pre)
+        check("--pch preprocessing matches normal /P path without /EP and front gets --use-pch",
+              len(cl_pre) == 2 and all("/P" in c["argv"] and "/EP" not in c["argv"] for c in cl_pre)
               and all("--use-pch" in c["argv"] for c in use)
               and all(c["argv"][c["argv"].index("--use-pch") + 1].endswith(".pch") for c in use),
               (cl_pre, use))
@@ -1175,6 +1179,57 @@ def main():
               and all("--emit-pch" not in c["argv"] and "--use-pch" not in c["argv"] for c in front_gpu)
               and all(rec["route"] == "gpu_cpp" for rec in recs),
               (r.returncode, r.stderr, front_gpu, front, recs))
+
+        # 39. Blank/trivial common prefixes are rejected; normal path handles the TUs.
+        for label, pre_text in (
+            ("pch_blank_prefix", "\r\n" * 12),
+            ("pch_directive_only_prefix", "#line 1 \"fake.i\"\r\n"),
+        ):
+            shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+            work = make_work(base, label)
+            (work / "p1.cpp").write_text("int tr1() { return 1; }\n", encoding="utf-8")
+            (work / "p2.cpp").write_text("int tr2() { return 2; }\n", encoding="utf-8")
+            outdir = work / "objs"
+            outdir.mkdir()
+            state = base / (label + ".jsonl")
+            r = h.compile(work, state,
+                          ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                          {"cl": {"preprocess_text": pre_text}},
+                          driver_opts=["--jobs", "2", "--pch"])
+            front = h.calls("front")
+            cl = h.calls("cl")
+            recs = h.read_state(state)
+            check("--pch rejects trivial prefix: " + label,
+                  r.returncode == 0 and len(recs) == 2
+                  and all("--emit-pch" not in c["argv"] and "--use-pch" not in c["argv"] for c in front)
+                  and len([c for c in front if "--all" in c["argv"]]) == 2
+                  and all(rec["route"] == "gpu_cpp" for rec in recs)
+                  and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2"))
+                  and len([c for c in cl if "/P" in c["argv"]]) == 2
+                  and all("/EP" not in c["argv"] for c in cl),
+                  (r.returncode, r.stderr, front, recs, cl))
+
+        # 40. Leading blank lines before real declarations remain a valid shared prefix.
+        shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+        work = make_work(base, "pch_leading_blanks")
+        (work / "p1.cpp").write_text("int lb1() { return 1; }\n", encoding="utf-8")
+        (work / "p2.cpp").write_text("int lb2() { return 2; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_leading_blanks.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {"cl": {"preprocess_text": "\r\n\r\n\r\nint shared_decl;\r\n"}},
+                      driver_opts=["--jobs", "2", "--pch"])
+        front = h.calls("front")
+        recs = h.read_state(state)
+        check("--pch accepts leading blank lines before real declarations",
+              r.returncode == 0 and len(recs) == 2
+              and len([c for c in front if "--emit-pch" in c["argv"]]) == 1
+              and len([c for c in front if "--use-pch" in c["argv"]]) == 2
+              and all(rec["route"] == "gpu_cpp" for rec in recs)
+              and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
+              (r.returncode, r.stderr, front, recs))
 
     failed = 0
     for name, ok, detail in results:

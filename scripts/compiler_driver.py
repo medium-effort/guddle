@@ -37,11 +37,13 @@ skips frontend+GPU entirely for C++ TUs whose preprocessed .i exceeds N bytes
 (also default 0 = no cap).
 
 Optional CPU shared-header PCH snapshots (--pch, default off): for multi-source
-C++ builds the driver preprocesses candidates with /P /EP, finds their longest
-common line-complete prefix, emits (or reuses from a content/frontend-keyed
-cache) one GXPCH001 snapshot with front.cpu.exe --emit-pch, and runs each TU
-whose preprocessed file starts with that prefix using --use-pch. Any PCH emit
-or use failure falls back to the normal path; GPU frontend builds skip PCH.
+C++ builds the driver preprocesses candidates with the same cl.exe /P command
+as the normal path, finds their longest common line-complete prefix, emits (or
+reuses from a content/frontend-keyed cache) one GXPCH001 snapshot with
+front.cpu.exe --emit-pch, and runs each TU whose preprocessed file starts with
+that prefix using --use-pch. Trivial or non-meaningful prefixes are ignored;
+any PCH emit or use failure falls back to the normal path; GPU frontend builds
+skip PCH.
 
 Optional heterogeneous CPU+GPU work-stealing (--work-steal or --cpu-steal,
 default off): when multi-source --jobs workers are idle, they can claim
@@ -724,8 +726,25 @@ def pch_front_fingerprint(front_path):
     return h.hexdigest()
 
 
+def pch_prefix_is_meaningful(prefix):
+    """Reject empty, whitespace-only, comment/directive-only, or partial-line prefixes."""
+    if not prefix or len(prefix) < 8 or not prefix.endswith(b"\n"):
+        return False
+    nonws = sum(1 for b in prefix if b not in b" \t\r\n\f\v")
+    if nonws < 8:
+        return False
+    for raw_line in prefix.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(b"#") or line.startswith(b"//") or line.startswith(b"/*") or line.startswith(b"*"):
+            continue
+        return True
+    return False
+
+
 def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=False):
     """Return a cached GXPCH001 path for prefix_bytes, or None on any PCH error."""
+    if not pch_prefix_is_meaningful(prefix_bytes):
+        return None
     key = hashlib.sha256()
     key.update(PCH_MAGIC)
     key.update(hashlib.sha256(prefix_bytes).digest())
@@ -2495,7 +2514,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     item["pre_fail_reason"] = "preprocess_cl_missing"
                     item["pre_fail_log"] = "cl.exe not found for preprocessing"
                     return
-                cmd = tool_command(cl_path) + ["/nologo", "/P", "/EP", "/Fi" + pre_path] + normalized_flags
+                cmd = tool_command(cl_path) + ["/nologo", "/P", "/Fi" + pre_path] + normalized_flags
                 if show_includes:
                     cmd.append("/showIncludes")
                 cmd.append(item["source"])
