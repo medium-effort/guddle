@@ -76,7 +76,7 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
         if (c.name == ".rodata") c.name = ".rdata";
         else if (init) c.name = ".CRT$XCU"; // run by the C runtime before main
         else if (fini) c.name = ".CRT$XTU";
-        const bool exec = (s.flags & 4) != 0, write = (s.flags & 1) != 0 && !init && !fini;
+        const bool exec = (s.flags & 4) != 0, write = ((s.flags & 1) != 0 && !init && !fini) || init || fini;
         c.flags = 0x40000000u | (write ? 0x80000000u : 0u) |
                   (exec ? 0x20000020u : nobits ? 0x00000080u : 0x00000040u);
         uint32_t lg = 0;
