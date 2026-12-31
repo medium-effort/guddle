@@ -388,12 +388,28 @@
         u32 q = p + 1; u64 op = tk(q).h; if (isp(q, '(') || isp(q, '[')) q++; if (isid(q) && isp(q + 1, '[')) { op = mix(op, '['); q += 2; } if (isp(q, '>') && isp(q + 1, '>') && (tk(q + 1).adj & 1)) { op = P2('>', '>'); q++; } p = q + 1; return h_oper(op);
     }
     NI Val new_(u32& p, const Scope& s) { // new T(...), new (place) T(...), new T[n]
-        const u32 at = p; p++; Args a(*this); int na = 0; u32 where = 0; bool given = false; throws_ = throws_ ? 2 : 0; if (isp(p, '(') ) { const u32 e = tk(p).match; u32 q = p + 1; const u32 sb = bad; const char* sm = msg; const bool em = emit; emit = false; ptype(q, s); emit = em; const bool type = !bad && q == e; bad = sb; msg = sm; if (!type) { list(p + 1, e, &s, a, na); if (bad) return none(); p = e + 1; if (na == 1) { const u32 b0 = bad; const char* m0 = msg; const Val wv = cvt(a[0], mk(K_PTR, K_VOID), at); if (!bad && ty(wv.t).k == K_PTR) { where = value(wv); given = true; } else { bad = b0; msg = m0; } } /* placement with allocator tag objects or multiple args: allocate normally */ } }
+        const u32 at = p; p++; Args a(*this); Args pa(*this); int na = 0, pna = 0; u32 where = 0; bool given = false, placed = false; throws_ = throws_ ? 2 : 0; if (isp(p, '(') ) { const u32 e = tk(p).match; u32 q = p + 1; const u32 sb = bad; const char* sm = msg; const bool em = emit; emit = false; ptype(q, s); emit = em; const bool type = !bad && q == e; bad = sb; msg = sm; if (!type) { list(p + 1, e, &s, pa, pna); if (bad) return none(); p = e + 1; if (pna == 1) { const u32 b0 = bad; const char* m0 = msg; const Val wv = cvt(pa[0], mk(K_PTR, K_VOID), at); if (!bad && ty(wv.t).k == K_PTR) { where = value(wv); given = true; } else { bad = b0; msg = m0; } } if (!given && pna > 0) placed = true; } }
         const bool par = isp(p, '('); const u32 pe = par ? tk(p).match : 0; if (par) p++; u32 t = specs(p, s); while (t && (isp(p, '*') || isk(p, h_const))) { t = isp(p, '*') ? mkptr(t, p) : mkcv(t, 1); p++; } if (!t) return none(); if (par) p = pe + 1; if (ty(t).dep) { if (isp(p, '[') || isp(p, '(') || isp(p, '{')) p = skip(p); if (isp(p, '(')) p = skip(p); return unknown(); }
         const u32 pt = mk(K_PTR, t); Val count = val(K_ULLONG, 1); const bool arr = isp(p, '['); if (arr) { const u32 e = tk(p).match; u32 q = p + 1; const u32 ps = stop; stop = 0; count = cvt(expr(q, s, 0), K_ULLONG, at); stop = ps; p = e + 1; if (bad) return none(); }
-        u32 al = 1; const u32 z = sizeof_type(t, at, al); if (bad) return none(); int how = 0; na = 0; Val l; if (isp(p, '(') && p != stop) { how = 1; list(p + 1, tk(p).match, &s, a, na); p = tk(p).match + 1; } else if (isp(p, '{')) { how = 2; l = listval(p, &s); a[0] = l; na = 1; } if (bad) return none();
+        u32 al = 1; const u32 z = sizeof_type(t, at, al); if (bad) return none(); u32 alloc = 0;
+        if (placed && !arr && !emit) { // dry pass: operator new must exist but the call itself is only built when emitting
+            const u64 hnew = h_oper(h_new); Room<Set, 1> S_(*this, true); Set& S = S_[0];
+            for (i32 ns = s.ns;; ns = en(ns).ns) { const int k = S.n; in_scope(S, ns_scope(ns), hnew, 0); if (S.n > k || ns < 0) break; }
+            for (int i = 0; i < pna; i++) if (pa[i].t) near_(S, pa[i].t, hnew);
+            Room<Val, MAXA> b(*this); b[0] = val(K_ULLONG, z); for (int i = 0; i < pna; i++) b[i + 1] = pa[i];
+            Pick f; if (!choose_fn(S, 0, b, pna + 1, nullptr, f)) { err(at, "no matching operator new"); return none(); } if (f.amb) { err(at, "ambiguous operator new"); return none(); }
+        } else if (placed && !arr && emit) {
+            const u64 hnew = h_oper(h_new); Room<Set, 1> S_(*this, true); Set& S = S_[0];
+            for (i32 ns = s.ns;; ns = en(ns).ns) { const int k = S.n; in_scope(S, ns_scope(ns), hnew, 0); if (S.n > k || ns < 0) break; }
+            for (int i = 0; i < pna; i++) if (pa[i].t) near_(S, pa[i].t, hnew);
+            Room<Val, MAXA> b(*this); b[0] = val(K_ULLONG, z); for (int i = 0; i < pna; i++) b[i + 1] = pa[i];
+            Pick f; if (!choose_fn(S, 0, b, pna + 1, nullptr, f)) { err(at, "no matching operator new"); return none(); } if (f.amb) { err(at, "ambiguous operator new"); return none(); }
+            const Val vr = call_fn(f, nullptr, b, pna + 1, at, false); if (bad) return none();
+            const Val vp = cvt(vr, mk(K_PTR, K_VOID), at); if (bad) return none(); alloc = value(vp);
+        }
+        int how = 0; na = 0; Val l; if (isp(p, '(') && p != stop) { how = 1; list(p + 1, tk(p).match, &s, a, na); p = tk(p).match + 1; } else if (isp(p, '{')) { how = 2; l = listval(p, &s); a[0] = l; na = 1; } if (bad) return none();
         if (arr) { const u32 w = emit ? hidden(pt) : 0; const u32 code = new_row(w, t, count, z, al, given, where, how, a, na, at); return bad ? none() : made(pt, 0, comma(code, use(w))); }
-        const u32 w = emit ? hidden(pt) : 0; u32 code = 0; if (emit) { const u32 size = num(K_ULLONG, z); code = assign(use(w), node(X_CAST, pt, given ? where : rt(0, mk(K_PTR, K_VOID), size))); }
+        const u32 w = emit ? hidden(pt) : 0; u32 code = 0; if (emit) { const u32 size = num(K_ULLONG, z); code = assign(use(w), node(X_CAST, pt, given ? where : placed ? alloc : rt(0, mk(K_PTR, K_VOID), size))); }
         code = comma(code, build(node(X_DEREF, t, use(w)), t, a, na, how, at)); if (bad) return none(); return made(pt, 0, comma(code, use(w)));
     }
     NI Val delete_(u32& p, const Scope& s) {

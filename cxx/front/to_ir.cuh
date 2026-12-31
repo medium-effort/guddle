@@ -748,7 +748,7 @@ private:
     }
     void mg_m_operator(const Ent& x, std::string& o) {
         struct Op { u64 h; const char* n; };
-        const Op l[] = { { '=', "?4" }, { P2('>', '>'), "?5" }, { P2('<', '<'), "?6" }, { '!', "?7" }, { P2('=', '='), "?8" }, { P2('!', '='), "?9" }, { '[', "?A" }, { ARROW, "?C" }, { '*', "?D" }, { P2('+', '+'), "?E" }, { P2('-', '-'), "?F" }, { '-', "?G" }, { '+', "?H" }, { '&', "?I" }, { '/', "?K" }, { '%', "?L" }, { '<', "?M" }, { P2('<', '='), "?N" }, { '>', "?O" }, { P2('>', '='), "?P" }, { '(', "?R" }, { '~', "?S" }, { '^', "?T" }, { '|', "?U" }, { P2('+', '='), "?Y" }, { P2('-', '='), "?Z" } };
+        const Op l[] = { { '=', "?4" }, { P2('>', '>'), "?5" }, { P2('<', '<'), "?6" }, { '!', "?7" }, { P2('=', '='), "?8" }, { P2('!', '='), "?9" }, { '[', "?A" }, { ARROW, "?C" }, { '*', "?D" }, { P2('+', '+'), "?E" }, { P2('-', '-'), "?F" }, { '-', "?G" }, { '+', "?H" }, { '&', "?I" }, { '/', "?K" }, { '%', "?L" }, { '<', "?M" }, { P2('<', '='), "?N" }, { '>', "?O" }, { P2('>', '='), "?P" }, { '(', "?R" }, { '~', "?S" }, { '^', "?T" }, { '|', "?U" }, { P2('+', '='), "?Y" }, { P2('-', '='), "?Z" }, { h_new, "?2" }, { mix(h_new, '['), "?_U" }, { h_delete, "?3" }, { mix(h_delete, '['), "?_V" } };
         for (const Op& op : l) if (h_oper(op.h) == x.h) { o += op.n; return; }
         mg_bad = true;
     }
@@ -862,8 +862,8 @@ private:
             if (ent < D->cnt[C_ENT]) {
                 const Ent& x = D->ent[ent];
                 const u64 nw = h_oper(h_new), dl = h_oper(h_delete);
-                if (x.h == nw || x.h == h_oper(mix(h_new, '['))) return sym_library(0);
-                if (x.h == dl || x.h == h_oper(mix(h_delete, '['))) return sym_library(1);
+                if (x.npar == 1 && (x.h == nw || x.h == h_oper(mix(h_new, '[')))) return sym_library(0);
+                if (x.npar == 1 && (x.h == dl || x.h == h_oper(mix(h_delete, '[')))) return sym_library(1);
             }
         }
         return intern_symbol(SYM_FUNC, "F:" + std::to_string(inst), inst_name(inst), inst);

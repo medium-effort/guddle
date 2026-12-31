@@ -295,8 +295,8 @@ struct Print : Sema {
 #include "mangle.cuh"
     NI void extern_name(const Ent& x, const Inst& I) { // what a function or variable that is defined elsewhere is called there
         const u64 nw = h_oper(h_new), dl = h_oper(h_delete);
-        if (x.h == nw || x.h == h_oper(mix(h_new, '['))) { s(" __asm__(\"malloc\")"); return; }
-        if (x.h == dl || x.h == h_oper(mix(h_delete, '['))) { s(" __asm__(\"free\")"); return; }
+        if ((x.h == nw || x.h == h_oper(mix(h_new, '['))) && x.npar == 1) { s(" __asm__(\"malloc\")"); return; }
+        if ((x.h == dl || x.h == h_oper(mix(h_delete, '['))) && x.npar == 1) { s(" __asm__(\"free\")"); return; }
         if (!(x.flags & F_EXTC) && !m_ok_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0)) return;
         s(" __asm__(\""); if (x.flags & F_EXTC) src(tk(x.name).off, tk(x.name).len); else m_symbol(x, I.cls, I.args, I.ret, I.sig, x.kind == E_VAR ? I.sig : 0, x.name); s("\")");
     }
