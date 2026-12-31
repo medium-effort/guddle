@@ -78,7 +78,7 @@ def our_names(src, env):
         return None, "front failed (%d): %s" % (code, log.strip()[:300])
     text = out.read_text(encoding="utf-8", errors="replace")
     names = set(re.findall(r'__asm__\("([^"]+)"\)', text))
-    return {n for n in names if n.startswith("?")}, ""
+    return {n for n in names if n.startswith("?") and not n.startswith(PRIVATE_NAMES)}, ""
 
 
 def main():
