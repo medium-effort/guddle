@@ -285,6 +285,7 @@ struct Print : Sema {
         if (!lib_mode() || I.args >= SPECIAL || I.args || !((u32)I.ent & (u32)EMIT) || I.params == 2) return false;
         const Ent& x = en(I.ent & ~(i32)(EMIT | RESULT | PICK));
         if (x.kind != E_VAR || internal_scope(x) || (x.flags & F_TEMPLATE)) return false;
+        if ((x.flags & F_CONSTEXPR) && I.params == 3 && (I.root || I.fini)) return false; // writable per-TU copy; never let an MSVC constexpr .rdata COMDAT win
         const bool member = x.parent >= 0;
         if (!member && (x.flags & F_STATIC)) return false;
         if (!m_ok_symbol(x, I.cls, I.args, 0, 0, I.sig)) return false;

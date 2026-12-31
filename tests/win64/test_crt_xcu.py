@@ -70,8 +70,10 @@ def main():
         obj = work / "map_global.obj"
         src.write_text(
             "#include <unordered_map>\n"
+            "struct VBase { virtual ~VBase() {} virtual int vf() { return 3; } };\n"
+            "struct VDerived : VBase { int vf() override { return 4; } };\n"
             "static std::unordered_map<int, int> g_map;\n"
-            "extern \"C\" __declspec(dllexport) int map_put(int k) { g_map[k] = k + 1; return (int)g_map.size(); }\n",
+            "extern \"C\" __declspec(dllexport) int map_put(int k) { VDerived d; g_map[k] = d.vf(); return (int)g_map.size(); }\n",
             encoding="utf-8")
         r = subprocess.run([cl, "/nologo", "/std:c++17", "/D_HAS_EXCEPTIONS=0", "/EP", str(src)],
                            cwd=str(work), env=env, capture_output=True, timeout=60)
@@ -89,6 +91,9 @@ def main():
             results.append(("front writes runtime globals to .data and preserves dllexport",
                             r.returncode == 0 and 'section(".data")' in text
                             and '__asm__("map_put")' in text and "__attribute__((dllexport))" in text,
+                            (r.returncode, r.stderr.decode("utf-8", "replace")[:300])))
+            results.append(("front emits virtual-class vtable table",
+                            r.returncode == 0 and "static void* g" in text and "d.vp" not in text,
                             (r.returncode, r.stderr.decode("utf-8", "replace")[:300])))
             if r.returncode == 0 and c_path.is_file():
                 with gpu_guard.acquire("gpu", workspace=ROOT, label="test_crt_xcu.py"):
