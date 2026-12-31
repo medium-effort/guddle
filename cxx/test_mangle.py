@@ -41,10 +41,14 @@ def run(cmd, env=None, timeout=45):
         return -1, f"no result after {timeout} s"
 
 
+def std_flag(src):
+    return "/std:c++20" if src.stem.endswith("_cxx20") else "/std:c++17"
+
+
 def cl_symbols(src, env):
     obj = WORK / f"{src.stem}.cl.obj"
     obj.unlink(missing_ok=True)
-    code, log = run(["cl", "/nologo", "/std:c++17", "/D_HAS_EXCEPTIONS=0", "/GR-", "/c", src,
+    code, log = run(["cl", "/nologo", std_flag(src), "/D_HAS_EXCEPTIONS=0", "/GR-", "/c", src,
                      f"/Fo{obj.name}"], env, 60)
     if code != 0 or not obj.exists():
         return None, "cl /c failed: " + log.strip()[:300]
@@ -68,7 +72,7 @@ def our_names(src, env):
     out = WORK / f"{src.stem}.c"
     pre.unlink(missing_ok=True)
     out.unlink(missing_ok=True)
-    p = subprocess.run(["cl", "/nologo", "/std:c++17", "/D_HAS_EXCEPTIONS=0", "/GR-", "/E", str(src)],
+    p = subprocess.run(["cl", "/nologo", std_flag(src), "/D_HAS_EXCEPTIONS=0", "/GR-", "/E", str(src)],
                        cwd=WORK, env=env, capture_output=True, timeout=60)
     if p.returncode != 0 or not p.stdout:
         return None, "cl /E failed: " + p.stderr.decode("utf-8", "replace")[:200]

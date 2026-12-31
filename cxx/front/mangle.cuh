@@ -42,7 +42,7 @@
         const Ent& o = en(x.parent); u32 a = isk(o.type, h_class) ? 0 : 2; for (u32 q = o.body + 1; q < x.name && tk(q).kind != T_EOF; q = skip(q)) if (isp(q + 1, ':')) a = isk(q, h_private) ? 0 : isk(q, h_protected) ? 1 : isk(q, h_public) ? 2 : a; return a;
     }
     NI void m_operator(const Ent& x) {
-        struct Op { u64 h; const char* n; }; const Op l[] = { { '=', "?4" }, { P2('>', '>'), "?5" }, { P2('<', '<'), "?6" }, { '!', "?7" }, { P2('=', '='), "?8" }, { P2('!', '='), "?9" }, { '[', "?A" }, { ARROW, "?C" }, { '*', "?D" }, { P2('+', '+'), "?E" }, { P2('-', '-'), "?F" }, { '-', "?G" }, { '+', "?H" }, { '&', "?I" }, { '/', "?K" }, { '%', "?L" }, { '<', "?M" }, { P2('<', '='), "?N" }, { '>', "?O" }, { P2('>', '='), "?P" }, { '(', "?R" }, { '~', "?S" }, { '^', "?T" }, { '|', "?U" }, { P2('+', '='), "?Y" }, { P2('-', '='), "?Z" }, { h_new, "?2" }, { mix(h_new, '['), "?_U" }, { h_delete, "?3" }, { mix(h_delete, '['), "?_V" } };
+        struct Op { u64 h; const char* n; }; const Op l[] = { { '=', "?4" }, { P2('>', '>'), "?5" }, { P2('<', '<'), "?6" }, { '!', "?7" }, { P2('=', '='), "?8" }, { P2('!', '='), "?9" }, { '[', "?A" }, { ARROW, "?C" }, { '*', "?D" }, { P2('+', '+'), "?E" }, { P2('-', '-'), "?F" }, { '-', "?G" }, { '+', "?H" }, { '&', "?I" }, { '/', "?K" }, { '%', "?L" }, { '<', "?M" }, { P2('<', '='), "?N" }, { '>', "?O" }, { P2('>', '='), "?P" }, { '(', "?R" }, { '~', "?S" }, { '^', "?T" }, { '|', "?U" }, { P2('+', '='), "?Y" }, { P2('-', '='), "?Z" }, { h_new, "?2" }, { mix(h_new, '['), "?_U" }, { h_delete, "?3" }, { mix(h_delete, '['), "?_V" }, { P3('<', '=', '>'), "?__M" } };
         for (const Op& o : l) if (h_oper(o.h) == x.h) { s(o.n); return; } err(x.name, "this operator has no name outside this file yet");
     }
     HD bool m_ok_args(u32 l) const {
@@ -92,7 +92,7 @@
         return true;
     }
     HD bool m_ok_operator(const Ent& x) const {
-        const u64 hs[] = { '=', P2('>', '>'), P2('<', '<'), '!', P2('=', '='), P2('!', '='), '[', ARROW, '*', P2('+', '+'), P2('-', '-'), '-', '+', '&', '/', '%', '<', P2('<', '='), '>', P2('>', '='), '(', '~', '^', '|', P2('+', '='), P2('-', '='), h_new, mix(h_new, '['), h_delete, mix(h_delete, '[') };
+        const u64 hs[] = { '=', P2('>', '>'), P2('<', '<'), '!', P2('=', '='), P2('!', '='), '[', ARROW, '*', P2('+', '+'), P2('-', '-'), '-', '+', '&', '/', '%', '<', P2('<', '='), '>', P2('>', '='), '(', '~', '^', '|', P2('+', '='), P2('-', '='), h_new, mix(h_new, '['), h_delete, mix(h_delete, '['), P3('<', '=', '>') };
         for (u64 h : hs) if (h_oper(h) == x.h) return true;
         return false;
     }
@@ -110,7 +110,7 @@
     }
     NI void m_symbol(const Ent& x, u32 cls, u32 args, u32 ret, u32 sig_, u32 type_, u32 at) { // the whole name of a function or variable
         Names m{}; c('?'); const bool fn = x.kind == E_FUNC, ctor_ = fn && (x.flags & F_CTOR), dtor_ = fn && (x.flags & F_DTOR);
-        if (args && !ctor_ && !dtor_) { s("?$"); again_first(m, x); m_args(args, m); c('@'); }
+        if (args && !ctor_ && !dtor_) { s("?$"); if (fn && isk(x.name, h_operator) && !(x.flags & F_CONV)) m_operator(x); else again_first(m, x); m_args(args, m); c('@'); }
         else if (ctor_ || dtor_) s(ctor_ ? "?0" : "?1"); else if (fn && isk(x.name, h_operator)) { if (x.flags & F_CONV) s("?B"); else m_operator(x); } else m_word(x, m);
         if (cls) { const Type o = ty(cls); m_class((i32)o.a, o.own, o.list, cls, m); } else { m_spaces(x.ns, m); c('@'); }
         if (!fn) { c(cls ? (char)('0' + access(x)) : '3'); const u32 k = ty(nocv(type_)).k; m_type(type_, m); const bool p = k == K_PTR || k == K_LREF || k == K_RREF; if (p) c('E'); c((char)('A' + cvof(p ? ty(nocv(type_)).a : type_))); return; }
