@@ -355,7 +355,7 @@ struct Index : Core {
             const u32 e = tk(p).match; for (u32 q = p + 1; q < e; q++) if (isk(q, h_auto)) { TPar t{}; t.h = mix(H("(auto)"), q); u32 r = q + 1; while (isp(r, '&') || isp(r, ANDAND) || isk(r, h_const)) r++; if (isp(r, DOTS)) t.pack = 1; if (!dry) { if (nt < D->cap_tpar) D->tpar[nt] = t; else full(C_TPAR); } nt++; f.ntp++; }
             if (f.ntp) f.flags |= F_TEMPLATE; p = params(p, f);
         }
-        for (;; p++) { if (isk(p, H("mutable"))) f.flags &= ~(u32)F_CONST; else if (isk(p, h_noexcept)) { if (isp(p + 1, '(')) { f.bits = p + 2; p = tk(p + 1).match; } else f.flags |= F_NOEXCEPT; } else if (!isk(p, h_constexpr)) break; }
+        for (;; p++) { if (isk(p, H("mutable"))) f.flags &= ~(u32)F_CONST; else if (isk(p, h_noexcept)) { if (isp(p + 1, '(')) { f.bits = p + 2; p = tk(p + 1).match; } else f.flags |= F_NOEXCEPT; } else if (isk(p, h_constexpr) || isk(p, h_static)) continue; else break; }
         if (isp(p, ARROW)) { f.flags |= F_TRAILING; f.type = ++p; while (tk(p).kind != T_EOF && !isp(p, '{')) { const u32 a = isp(p, '<') ? angles(p) : 0; p = a ? a : skip(p); } }
         if (!isp(p, '{')) { fail(i); return; } f.body = p; ent(f, in);
     }
