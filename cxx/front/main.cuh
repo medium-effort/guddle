@@ -429,6 +429,20 @@ struct Front {
             Note* err = m.alloc<Note>(w.size()); m.put(kinds, k.data(), k.size()); m.put(idx, w.data(), w.size()); m.each((u32)w.size(), PrintJob{ d, O, kinds, idx, ats, err }, h.rooms); if (!ok("internal error") || !notes(err, w.size())) return false;
             const std::vector<u32> ref = m.read(O.ref, ni); todo.clear(); for (u32 i = 1; i < ni; i++) if (ref[i] && !used[i]) todo.push_back(i);
         }
+        for (u32 i = 1; i < ni; i++) {
+            const Inst& I = in[i];
+            if (!used[i] || I.args < Sema::SPECIAL || (I.args & 15) != Sema::SP_VTABLE || !I.cls) continue;
+            u32 t = I.cls;
+            for (;;) {
+                Type tv{}; m.get(&tv, h.type + t, 1);
+                if (tv.k == K_CV) { t = tv.a; continue; }
+                if (tv.k != K_CLASS) break;
+                u32 sel = 0; m.get(&sel, h.sel + t, 1);
+                if (sel && sel - 1 < host_main_ent.size()) host_main_ent[sel - 1] = 1;
+                break;
+            }
+        }
+        if (!e.empty()) m.put(O.main_ent, host_main_ent.data(), e.size());
         const u32 nt0 = count(C_TYPE); for (;;) { const u32 n = m.pick(count(C_TYPE), idx, Equal{ O.used, 1 }); if (!n) break; m.each(n, NeedJob{ d, O, idx }, h.rooms); if (!ok("internal error")) return false; } (void)nt0;
         const u32 nt = count(C_TYPE); std::vector<u32> k, w; auto add = [&](u32 kind, const std::vector<u32>& v) { for (u32 x : v) { k.push_back(kind); w.push_back(x); } };
         { const u32 n = m.pick(nt, idx, NotZero{ O.tag }); add(P_TAG, m.read(idx, n)); } const u32 n = m.pick(nt, idx, Equal{ O.used, 2 }); u32* ch = m.alloc<u32>(1);
