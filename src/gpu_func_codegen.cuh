@@ -2734,7 +2734,8 @@ struct FuncCompilerT {
                 cur.match(TK_RPAREN);
                 if (cur.kind() == TK_LBRACE) {
                     if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
+                        LocalTypedefTable lt_n = get_ltabs();
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base, &lt_n);
                         tid = tu_make_array(*env, env->types[tid].base, cnt, true);
                     }
                     int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -3089,7 +3090,8 @@ struct FuncCompilerT {
         if (cur.kind() == TK_RPAREN && cur.kind(1) == TK_LBRACE) {
             cur.pos++; // consume ')'
             if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
+                LocalTypedefTable lt_n = get_ltabs();
+                uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base, &lt_n);
                 tid = tu_make_array(*env, env->types[tid].base, cnt, true);
             }
             int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -5624,6 +5626,34 @@ struct FuncCompilerT {
         }
     }
 
+    // Fills an array or struct without braces of its own. It takes only as many values as it needs.
+    // `have` is the type of the first value if that is already in RAX or XMM0.
+    __device__ __noinline__ void gen_inner_init(uint32_t tid, int32_t off, uint32_t have, int depth) {
+        if (depth > 128) { limit_reached(FN_ERR_TOO_DEEP); return; }
+        const TypeRec& t = env->types[tid];
+        if (have != UINT32_MAX && (!has_members(t) || same_struct(env->types[have], t))) {
+            if (!ty_is_agg(t) || t.kind == TY_I128 || t.kind == TY_U128) emit_cast(have, tid);
+            emit_store(tid, RBP, off);
+            return;
+        }
+        const uint32_t n = init_members(t);
+        for (uint32_t k = 0; k < n; k++) {
+            const bool ready = k == 0 && have != UINT32_MAX;
+            const FieldRec* f = (t.kind == TY_ARRAY) ? nullptr : &env->fields[t.members_start + k];
+            const uint32_t mt = f ? f->type_id : t.base;
+            const int32_t at = off + (int32_t)(f ? f->offset : k * env->types[t.base].size);
+            if (f && f->bit_width > 0) {
+                const uint32_t from = ready ? have : ty_decay(*env, gen_assign(depth + 1).type_id);
+                emit_cast(from, mt);
+                a.lea(RCX, RBP, at, env->types[mt].size ? env->types[mt].size : 8);
+                emit_bitfield_store(mt, RCX, f->bit_offset, f->bit_width);
+            } else if (ready) gen_inner_init(mt, at, have, depth + 1);
+            else gen_local_init(mt, at, true, depth + 1);
+            if (k + 1u == n || !more_values(cur)) break;
+            cur.pos++;
+        }
+    }
+
     __device__ __noinline__ void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
         if (depth > 128) { limit_reached(FN_ERR_TOO_DEEP); return; }
         // Strip C99 compound literal prefix `(raw_spinlock_t){...}` and parenthesized `((kernel_cap_t){...})`!
@@ -5649,7 +5679,7 @@ struct FuncCompilerT {
                         uint8_t ak = probe.kind();
                         if (ok_p && (ak == TK_COMMA || ak == TK_RBRACE || ak == TK_SEMI || ak == TK_EOF) &&
                             ctid < env->max_types && env->types[ctid].kind == t.kind &&
-                            (t.kind == TY_ARRAY || env->types[ctid].size == t.size)) {
+                            (t.kind == TY_ARRAY || (env->types[ctid].size == t.size && !starts_with(*env, tid, env->types[ctid])))) {
                             cur.pos = lb_pos;
                             clit_parens = np;
                         }
@@ -5831,34 +5861,25 @@ struct FuncCompilerT {
             return;
         }
 
-        // Scalar or struct copy initialization
+        // One value: a number or a whole struct. Without inner braces it can also be the first value of a struct or array.
+        const bool inner = zero_done && has_members(t);
+        if (inner) {
+            uint32_t p = cur.pos;
+            const uint8_t k0 = cur.kinds[p];
+            if (k0 == TK_STR) while (p + 1u < cur.end && cur.kinds[p + 1u] == TK_STR) p++;
+            const uint8_t k1 = (p + 1u < cur.end) ? cur.kinds[p + 1u] : (uint8_t)TK_EOF;
+            if ((k0 == TK_INT || k0 == TK_FLOAT || k0 == TK_CHAR || k0 == TK_STR) && (k1 == TK_COMMA || k1 == TK_RBRACE)) {
+                gen_inner_init(tid, base_rbp_off, UINT32_MAX, depth + 1);
+                return;
+            }
+        }
         ExprVal ev = gen_assign(depth + 1);
         uint32_t etid = ty_decay(*env, ev.type_id);
-        if ((t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_ARRAY) &&
-            !ty_is_agg(env->types[etid]) && env->types[etid].kind != TY_ARRAY) {
-            // C brace elision: a scalar initializer for an aggregate initializes its first scalar leaf.
-            uint32_t sub = tid;
-            int32_t off = base_rbp_off;
-            uint8_t bw = 0, bo = 0;
-            for (int guard = 0; guard < 64; guard++) {
-                const TypeRec& st = env->types[sub];
-                if (st.kind == TY_ARRAY) { sub = st.base; continue; }
-                if (st.kind != TY_STRUCT && st.kind != TY_UNION) break;
-                if (st.members_count == 0) return;
-                const FieldRec& f = env->fields[st.members_start];
-                off += (int32_t)f.offset;
-                sub = f.type_id;
-                bw = f.bit_width; bo = f.bit_offset;
-                if (bw > 0) break;
+        if (inner && !same_struct(env->types[etid], t)) {
+            if (!ty_is_agg(env->types[etid]) || starts_with(*env, tid, env->types[etid])) {
+                gen_inner_init(tid, base_rbp_off, etid, depth + 1);
+                return;
             }
-            const TypeRec& lt = env->types[sub];
-            if (lt.kind == TY_STRUCT || lt.kind == TY_UNION || lt.kind == TY_ARRAY) return;
-            emit_cast(etid, sub);
-            if (bw > 0) {
-                a.lea(RCX, RBP, off, env->types[sub].size ? env->types[sub].size : 4);
-                emit_bitfield_store(sub, RCX, bo, bw);
-            } else emit_store(sub, RBP, off);
-            return;
         }
         if (!ty_is_agg(t) || t.kind == TY_I128 || t.kind == TY_U128) emit_cast(etid, tid);
         emit_store(tid, RBP, base_rbp_off);
@@ -6219,7 +6240,8 @@ struct FuncCompilerT {
                         uint32_t cnt = 0;
                         const TypeRec& bt = env->types[env->types[decl_tid].base];
                         if ((!ty_is_int(bt) && !ty_is_float(bt)) || !try_count_static_int_array_fast(cnt)) {
-                            cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
+                            LocalTypedefTable lt_n = get_ltabs();
+                            cnt = count_init_array_len(cur, *env, env->types[decl_tid].base, &lt_n);
                         }
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
@@ -6325,7 +6347,8 @@ struct FuncCompilerT {
                     // Normal stack local variable
                     bool has_init = cur.match(TK_ASSIGN);
                     if (has_init && env->types[decl_tid].kind == TY_ARRAY && !env->types[decl_tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
+                        LocalTypedefTable lt_n = get_ltabs();
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[decl_tid].base, &lt_n);
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
                     const TypeRec& vt = env->types[decl_tid];

@@ -29,6 +29,31 @@ static int case_ranges(unsigned x, int y, unsigned long long z) {
     return r;
 }
 
+/* Values without inner braces go to the members in order. */
+struct bpoint { int x, y; };
+struct bline { struct bpoint a, b; };
+struct bmix { char s[4]; union { int i; float f; } u; struct { unsigned p : 3, q : 7; } b; int z[2][2]; struct bline l; };
+static struct bline bl1 = {1, 2, 3, 4}, bl2[] = {1, 2, 3, 4, {{5, 6}, 7, 8}, 9};
+static int bm[2][3] = {1, 2, 3, 4, 5}, bopen[][2] = {1, 2, 3, 4, 5};
+static struct bmix bx1 = {"abc", 5, 6, 70, 1, 2, 3, 4, {{8, 9}, 10, 11}};
+static struct bmix bx2 = {'a', 'b', 0, 0, 5, 6, 70, .z = {1, 2, 3, 4}, 8, 9, 10, 11};
+static struct bpoint bmake(int x) { struct bpoint p = {x, x + 1}; return p; }
+static int bsum(struct bmix m) {
+    return m.s[0] + m.s[1] + m.u.i * 2 + m.b.p * 3 + m.b.q * 5 + m.z[0][0] + m.z[0][1] * 7 + m.z[1][0] * 11 + m.z[1][1] * 13
+         + m.l.a.x * 17 + m.l.a.y * 19 + m.l.b.x * 23 + m.l.b.y * 29;
+}
+static __declspec(noinline) int no_braces(int n) {
+    struct bpoint p = {n, 2};
+    struct bline l1 = {p, 3, 4}, l2 = {n, 2, bmake(3)}, l3 = {(struct bpoint){n, 2}, 3, 4}, list[] = {p, 3, 4, l1, n, 2, 3};
+    static struct bline s1 = {{1, 2}, {3, 4}}, s2 = {1, 2, 3, 4}, s3[] = {1, 2, 3, 4, 5};
+    struct bmix m = {"abc", n + 4, 6, 70, n, 2, 3, 4, {{8, 9}, 10, n + 10}};
+    int g[2][2] = {n, 2, 3}, ok = sizeof list / sizeof list[0] == 3 && sizeof s3 / sizeof s3[0] == 2;
+    const struct bline *all[] = {&l1, &l2, &l3, &list[0], &list[1], &s1, &s2, &s3[0], &bl1, &bl2[0]};
+    for (int i = 0; i < 10; i++) ok = ok && all[i]->a.x == 1 && all[i]->a.y == 2 && all[i]->b.x == 3 && all[i]->b.y == 4;
+    ok = ok && list[2].a.x == 1 && list[2].b.x == 3 && list[2].b.y == 0 && s3[1].a.x == 5 && s3[1].a.y == 0;
+    return ok && bsum(m) == bsum(bx1) && g[0][0] == 1 && g[0][1] == 2 && g[1][0] == 3 && g[1][1] == 0;
+}
+
 /* {0} without inner braces, in local variables. The memory must become zero, also when registers hold other values. */
 struct zcopy { unsigned a, b, c; };
 struct zouter { struct zcopy in; unsigned z; };
@@ -153,6 +178,9 @@ int main(void) {
     { int r = 0; switch (4) { case 0: while (r < 9) { r++; case 4: r += 3; } } CHECK(r == 11); }
 
     { unsigned s = 0x12345600u; unsigned char p = 0x55; CHECK(zero_fill(&s, &p) == 5085); }
+    CHECK(no_braces(1) && bsum(bx1) == bsum(bx2) && bsum(bx1) == 1529);
+    CHECK(sizeof bl2 / sizeof bl2[0] == 3 && bl2[1].a.x == 5 && bl2[1].b.y == 8 && bl2[2].a.x == 9 && bl2[2].b.x == 0);
+    CHECK(sizeof bopen / sizeof bopen[0] == 3 && bopen[2][0] == 5 && bopen[2][1] == 0 && bm[0][2] == 3 && bm[1][1] == 5 && bm[1][2] == 0);
 
     CHECK(maybe1(0) == 0 && maybe1(1) == 1 && maybe2(0) == 50 && maybe2(1) == 10 && maybe3(0) == 6 && maybe3(1) == 5);
     CHECK(maybe4(0) == -1 && maybe4(1) == 12 && maybe5(0) == 2 && maybe5(1) == 1 && maybe6(0) == 0 && maybe6(1) == 1 && maybe6(9) == 0);

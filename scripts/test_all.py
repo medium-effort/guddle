@@ -29,6 +29,7 @@ def all_tests(seed):
         ("server", 1, [python, TESTS / "test_server.py"]),
         ("language", 1, ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SCRIPTS / "test_win64.ps1"]),
         ("random", 1, [python, TESTS / "test_optimizer.py", seed, 30]),
+        ("values", 1, [python, TESTS / "test_initializers.py", seed, 60]),
         ("division", 1, [python, TESTS / "test_division.py", seed % 1000]),
         ("conditions", 1, [python, TESTS / "test_conditions.py", seed % 1000]),
     ]

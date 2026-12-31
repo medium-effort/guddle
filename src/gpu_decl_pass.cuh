@@ -8,6 +8,10 @@
 // + Phase 3: Per-TU Top-Level Declaration & Function Worklist Pass
 // ============================================================
 
+// Everything here is `static` (or in a namespace without a name), so that each .cu file has its own copy. Otherwise the
+// linker keeps one copy for all of them. But nvcc fits a function to the calls it sees in one .cu file: in read_decls.cu a
+// TokCursor is always in local memory, in parse_to_ir.cuh in shared memory. The copy of one then crashed in the other.
+
 // Per-worker VRAM scratchpad for struct fields & function params (eliminates ~9.7KB/call CUDA stack frames!)
 struct DeferredFuncDecl {
     uint32_t tu_id;
@@ -205,7 +209,7 @@ enum SpecFlags : uint16_t {
     SF_EXPORT   = 1 << 12, // __declspec(dllexport)
     SF_NOINLINE = 1 << 13,
 };
-__device__ __forceinline__ uint8_t weak_export_bits(uint32_t flags) {
+static __device__ __forceinline__ uint8_t weak_export_bits(uint32_t flags) {
     return (uint8_t)(((flags & SF_WEAK) ? 1u : 0u) | ((flags & SF_EXPORT) ? 2u : 0u) | ((flags & SF_NOINLINE) ? 4u : 0u));
 }
 
@@ -287,23 +291,23 @@ struct LocalTypedefTable {
 };
 
 // Forward declarations for mutual recursion (bounded depth)
-inline __device__ __noinline__ uint32_t parse_type_specifiers(
+static inline __device__ __noinline__ uint32_t parse_type_specifiers(
     TokCursor& cur, TuEnv& env, uint16_t& out_flags, uint16_t& out_align, int depth,
     const LocalTypedefTable* ltabs = nullptr, DeclAttrInfo* attr = nullptr);
-inline __device__ __noinline__ uint32_t parse_declarator(
+static inline __device__ __noinline__ uint32_t parse_declarator(
     TokCursor& cur, TuEnv& env, uint32_t base_tid, uint32_t& out_name_tok, bool allow_abstract, int depth,
     const LocalTypedefTable* ltabs = nullptr,
     uint16_t* io_flags = nullptr, uint16_t* io_align = nullptr, DeclAttrInfo* io_attr = nullptr);
-inline __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
+static inline __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
     const LocalTypedefTable* ltabs = nullptr);
-inline __device__ __noinline__ int64_t  parse_const_expr(TokCursor& cur, TuEnv& env, int depth);
-inline __device__ __noinline__ void     ensure_type_complete(TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth = 0);
-inline __device__ __noinline__ void emit_global_init(
+static inline __device__ __noinline__ int64_t  parse_const_expr(TokCursor& cur, TuEnv& env, int depth);
+static inline __device__ __noinline__ void     ensure_type_complete(TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth = 0);
+static inline __device__ __noinline__ void emit_global_init(
     TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth,
     uint8_t target_sec = SEC_DATA, const LocalTypedefTable* ltabs = nullptr);
-__device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint32_t elem_tid = UINT32_MAX);
+static __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint32_t elem_tid, const LocalTypedefTable* ltabs = nullptr);
 
-__device__ __forceinline__ void tu_upsert_cdata_item(
+static __device__ __forceinline__ void tu_upsert_cdata_item(
     TuEnv& env, uint32_t sid, uint32_t doff, uint32_t sz, uint32_t al, uint8_t vsec, bool is_new = false)
 {
     if (vsec < SEC_FIRST_CUSTOM || !env.cdata_items) return;
@@ -327,7 +331,7 @@ __host__ __device__ constexpr uint64_t decl_fnv1a_cstr(const char* s) {
 }
 
 // `__attribute__((mode(DI)))` after the declared name: gives an integer type another size.
-__device__ inline uint32_t apply_mode(const TuEnv& env, uint32_t tid, uint8_t mode_bytes) {
+static __device__ inline uint32_t apply_mode(const TuEnv& env, uint32_t tid, uint8_t mode_bytes) {
     if (mode_bytes == 0 || tid >= env.max_types) return tid;
     const TypeRec& t = env.types[tid];
     if (!((t.kind >= TY_BOOL && t.kind <= TY_U64) || t.kind == TY_ENUM || t.kind == TY_I128 || t.kind == TY_U128)) return tid;
@@ -337,7 +341,7 @@ __device__ inline uint32_t apply_mode(const TuEnv& env, uint32_t tid, uint8_t mo
 }
 
 // Skip GNU __attribute__((...)), __extension__, __asm__(...), _Alignas(...)
-__device__ inline void skip_gnu_attrs(
+static __device__ inline void skip_gnu_attrs(
     TokCursor& cur, TuEnv& env, uint16_t& flags, uint16_t& align_ov,
     uint32_t* asm_off = nullptr, uint32_t* asm_len = nullptr, DeclAttrInfo* attr = nullptr)
 {
@@ -531,14 +535,14 @@ __device__ inline void skip_gnu_attrs(
 
 // Check if current token starts a type specifier / qualifier / storage class
 // Element type of the string literal(s) at `cur`: one L"..." makes the whole sequence wide.
-__device__ inline uint32_t string_elem_tid(TokCursor cur) {
+static __device__ inline uint32_t string_elem_tid(TokCursor cur) {
     for (; cur.pos < cur.end && cur.kind() == TK_STR; cur.pos++) if (cur.tok_flags() & TF_WIDE) return TID_U16;
     return TID_I8;
 }
 
 // Decodes the adjacent string literals at `cur` and moves past them. Writes at most `cap` bytes
 // to `dst` (without a terminating 0) and returns the full length in characters.
-__device__ inline uint32_t decode_strings(TokCursor& cur, bool wide, uint8_t* dst, uint32_t cap) {
+static __device__ inline uint32_t decode_strings(TokCursor& cur, bool wide, uint8_t* dst, uint32_t cap) {
     uint32_t n = 0;
     for (; cur.pos < cur.end && cur.kind() == TK_STR; cur.pos++) {
         const char* s = cur.tok_str();
@@ -563,13 +567,13 @@ __device__ inline uint32_t decode_strings(TokCursor& cur, bool wide, uint8_t* ds
 }
 
 // True if the string literal at `cur` can initialize an array with elements of this kind.
-__device__ inline bool string_fits_elem(const TokCursor& cur, uint8_t elem_kind) {
+static __device__ inline bool string_fits_elem(const TokCursor& cur, uint8_t elem_kind) {
     if (string_elem_tid(cur) == TID_I8) return elem_kind == TY_I8 || elem_kind == TY_U8;
     return elem_kind == TY_U16 || elem_kind == TY_I16;
 }
 
 // `{"text"}` initializing a character array: the same as without braces.
-__device__ inline bool is_braced_string(TokCursor cur, uint8_t elem_kind) {
+static __device__ inline bool is_braced_string(TokCursor cur, uint8_t elem_kind) {
     if (cur.kind() != TK_LBRACE || cur.kind(1) != TK_STR) return false;
     cur.pos++;
     if (!string_fits_elem(cur, elem_kind)) return false;
@@ -578,7 +582,7 @@ __device__ inline bool is_braced_string(TokCursor cur, uint8_t elem_kind) {
     return cur.kind() == TK_RBRACE;
 }
 
-__device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, const LocalTypedefTable* ltabs = nullptr) {
+static __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, const LocalTypedefTable* ltabs = nullptr) {
     uint8_t k = cur.kind();
     switch (k) {
         case TK_VOID: case TK_BOOL: case TK_CHAR_KW: case TK_SHORT: case TK_INT_KW:
@@ -602,11 +606,11 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
     }
 }
 
-inline __device__ __noinline__ int64_t eval_const_expr_lt(
+static inline __device__ __noinline__ int64_t eval_const_expr_lt(
     TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth);
 
 // Resolve the type of a C expression inside typeof(expr) or sizeof(expr) / alignof(expr)
-inline __device__ __noinline__ uint32_t resolve_expr_type_id(
+static inline __device__ __noinline__ uint32_t resolve_expr_type_id(
     TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth)
 {
     if (depth > 24) return UINT32_MAX;
@@ -901,6 +905,7 @@ inline __device__ __noinline__ uint32_t resolve_expr_type_id(
 // ============================================================
 // Constant Integer Expression Evaluator (for enums, array sizes, bitfields, case labels)
 // ============================================================
+namespace {
 struct ConstEval {
     TokCursor& cur;
     TuEnv&     env;
@@ -1971,8 +1976,9 @@ struct ConstEval {
         return 0;
     }
 };
+} // namespace
 
-inline __device__ __noinline__ int64_t eval_const_expr_lt(
+static inline __device__ __noinline__ int64_t eval_const_expr_lt(
     TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth) {
     ConstEval ev{cur, env, depth + 1, ltabs};
     const int64_t v = ev.eval_int();
@@ -1980,7 +1986,7 @@ inline __device__ __noinline__ int64_t eval_const_expr_lt(
     return v;
 }
 
-inline __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
+static inline __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
     ConstEval ev{cur, env, depth + 1};
     const int64_t v = ev.eval_int();
     if (ev.too_deep) env.bad_init_tok = INIT_TOO_DEEP;
@@ -1988,14 +1994,14 @@ inline __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& e
 }
 
 // The value of a `case`, converted to the (promoted) type of the `switch`
-__device__ __forceinline__ int64_t case_value(const TypeRec& sw, int64_t v) {
+static __device__ __forceinline__ int64_t case_value(const TypeRec& sw, int64_t v) {
     return (sw.size == 8) ? v : (sw.size == 4 && sw.is_unsigned) ? (int64_t)(uint32_t)v : (int64_t)(int32_t)v;
 }
 
 // Fast evaluator for one element of a floating point table: numbers, + - * /, parentheses and casts, all in one pass and
 // without recursion. It only answers when the result is certain, so whoever calls it must have another way: ConstEval.
 // Arithmetic between two integers has rules of its own (7/2*1.5 is 4.5) and is left to that.
-inline __device__ __noinline__ bool eval_fp_range(const TokenStreamSoA& ts, uint32_t s, uint32_t e, double& out_d) {
+static inline __device__ __noinline__ bool eval_fp_range(const TokenStreamSoA& ts, uint32_t s, uint32_t e, double& out_d) {
     constexpr int CAP = 16;
     constexpr uint8_t OPEN = 1, TO_INT = 2, TO_FLOAT = 3, TO_DOUBLE = 4, NEG = 5, POS = 6; // others: the token of the operator
     double  vst[CAP];
@@ -2072,7 +2078,7 @@ inline __device__ __noinline__ bool eval_fp_range(const TokenStreamSoA& ts, uint
 // ============================================================
 // Struct / Union / Enum Parser + Bitfield Layout (SysV AMD64)
 // ============================================================
-inline __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& env, int depth) {
+static inline __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& env, int depth) {
     const uint8_t*  kinds = cur.kinds;
     const uint64_t* tvals = cur.vals;
     uint32_t pos = cur.pos + 1; // consume 'enum'
@@ -2210,7 +2216,7 @@ inline __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
 }
 
 // Consume preserved `#pragma pack(...)` directive (returns true if consumed)
-__device__ inline bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
+static __device__ inline bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
     if (cur.kind() != TK_HASH || cur.kind(1) != TK_IDENT || cur.tok_len(1) != 6 ||
         cur.tok_val(1) != decl_fnv1a_cstr("pragma")) return false;
     cur.pos += 2;
@@ -2247,7 +2253,7 @@ __device__ inline bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
 }
 
 // Shared SysV AMD64 struct/union byte & bitfield layout helper (used by Phase 3A, on-demand, AND Phase 3B-Layout!)
-__device__ inline bool layout_struct_fields_dev(
+static __device__ inline bool layout_struct_fields_dev(
     TuEnv& env, uint32_t tid, bool is_union, bool packed, uint16_t salign, bool force_complete,
     uint8_t pack_align = 0, const DeferredStructDef* d_def_structs = nullptr, uint8_t pass_tag = 0)
 {
@@ -2382,7 +2388,7 @@ __device__ inline bool layout_struct_fields_dev(
 // Exact C99-promotion zero-recursion integer constant expression evaluator for `[s, e)`:
 // Uses ConstEval::ce_int_lit_ct / ce_enum_ct / ce_apply_unary / ce_apply_binary for 100% bit-exact parity!
 // Handles INT, CHAR, SYM_ENUMVAL, (), unary + - ~ !, binary * / % + - << >> & ^ | (returns false on anything else).
-__device__ inline bool try_eval_simple_int_expr_dev(
+static __device__ inline bool try_eval_simple_int_expr_dev(
     const TokenStreamSoA& ts, const TuEnv& env, uint32_t s, uint32_t e, int64_t& out_val)
 {
     if (s >= e || e - s > 64u) return false;
@@ -2523,7 +2529,7 @@ __device__ inline bool try_eval_simple_int_expr_dev(
 // Out-of-line zero-recursion function-pointer struct field / typedef parser:
 // Matches `(* [const|volatile|restrict] IDENT [ '[' expr ']' ]) ( [void | simple_params [, ...]] )`
 // starting at `p` (`kinds[p] == TK_LPAREN`). Kept __noinline__ so `FuncParamRec fp[8]` NEVER inflates caller stack!
-inline __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
+static inline __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t ret_tid,
     uint32_t& io_p, uint32_t end_p, bool ro_tags,
     uint32_t& out_ftid, uint32_t& out_nt)
@@ -2731,7 +2737,7 @@ inline __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
 
 // Room for the fields of a struct that is defined where a thread has no scratch memory, such as
 // `sizeof(struct { ... })` in a long table: part of the TU's own field table. `cur` is behind the opening brace.
-inline __device__ __noinline__ FieldRec* reserve_struct_fields(const TokCursor& cur, TuEnv& env, uint32_t& count) {
+static inline __device__ __noinline__ FieldRec* reserve_struct_fields(const TokCursor& cur, TuEnv& env, uint32_t& count) {
     uint32_t n = 0;
     int depth = 1;
     for (uint32_t p = cur.pos; p < cur.end; p++) {
@@ -2746,7 +2752,7 @@ inline __device__ __noinline__ FieldRec* reserve_struct_fields(const TokCursor& 
     return env.fields + at;
 }
 
-inline __device__ __noinline__ void parse_struct_body_fields_dev(
+static inline __device__ __noinline__ void parse_struct_body_fields_dev(
     const TokenStreamSoA& ts, const DeferredStructDef& def, TuEnv& env, DeclScratchHdr* ds)
 {
     TokCursor cur{&ts, def.lbrace + 1u, def.rbrace + 1u, ds};
@@ -2961,7 +2967,7 @@ inline __device__ __noinline__ void parse_struct_body_fields_dev(
     if (ds) ds->field_sp = fmark;
 }
 
-inline __device__ __noinline__ void ensure_type_complete(
+static inline __device__ __noinline__ void ensure_type_complete(
     TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth)
 {
     if (tid >= env.max_types) return;
@@ -3002,7 +3008,7 @@ inline __device__ __noinline__ void ensure_type_complete(
     }
 }
 
-__device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint32_t p, uint32_t lim) {
+static __device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint32_t p, uint32_t lim) {
     if (p + 3u >= lim || __ldg(kinds + p + 1u) != TK_LPAREN) return false;
     bool has_b = false;
     uint32_t qlim = (p + 12u < lim) ? (p + 12u) : lim;
@@ -3019,7 +3025,7 @@ __device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint3
     return false;
 }
 
-inline __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env, bool is_union, uint16_t outer_flags, int depth) {
+static inline __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env, bool is_union, uint16_t outer_flags, int depth) {
     cur.pos++; // consume 'struct' or 'union'
     uint16_t sflags = outer_flags, salign = 0;
     {
@@ -3399,7 +3405,7 @@ inline __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
 // ============================================================
 // Declaration Specifiers Parser
 // ============================================================
-inline __device__ __noinline__ uint32_t parse_type_specifiers(
+static inline __device__ __noinline__ uint32_t parse_type_specifiers(
     TokCursor& cur, TuEnv& env, uint16_t& out_flags, uint16_t& out_align, int depth,
     const LocalTypedefTable* ltabs, DeclAttrInfo* attr)
 {
@@ -3603,7 +3609,7 @@ struct DeclSuffix {
     uint32_t data;   // for array: array_len; for func: pstart
 };
 
-inline __device__ __noinline__ uint32_t parse_declarator(
+static inline __device__ __noinline__ uint32_t parse_declarator(
     TokCursor& cur, TuEnv& env, uint32_t base_tid, uint32_t& out_name_tok, bool allow_abstract, int depth,
     const LocalTypedefTable* ltabs,
     uint16_t* io_flags, uint16_t* io_align, DeclAttrInfo* io_attr)
@@ -3879,7 +3885,7 @@ inline __device__ __noinline__ uint32_t parse_declarator(
     return wrapped;
 }
 
-inline __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
+static inline __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
     const LocalTypedefTable* ltabs) {
     uint16_t fl = 0, al = 0;
     uint32_t base = parse_type_specifiers(cur, env, fl, al, depth + 1, ltabs);
@@ -3901,7 +3907,7 @@ struct GlobalInitVal {
 
 // Copies adjacent string literals ("hello " "world") to .rodata. `out_str_len` counts
 // characters of string_elem_tid(cur), including the terminating 0.
-__device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uint32_t& out_str_len) {
+static __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uint32_t& out_str_len) {
     const bool wide = string_elem_tid(cur) != TID_I8;
     const uint32_t esz = wide ? 2u : 1u;
     TokCursor sizing = cur;
@@ -3913,7 +3919,7 @@ __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uin
     return off;
 }
 
-inline __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs = nullptr) {
+static inline __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs = nullptr) {
     GlobalInitVal res{};
     if (depth > 20) { env.bad_init_tok = INIT_TOO_DEEP; return res; }
 
@@ -4098,7 +4104,7 @@ inline __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
     return res;
 }
 
-__device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t tid, const GlobalInitVal& v, uint8_t target_sec = SEC_DATA) {
+static __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t tid, const GlobalInitVal& v, uint8_t target_sec = SEC_DATA) {
     const TypeRec& t = env.types[tid];
     uint8_t* dst = env.data + data_off;
     if (data_off + t.size > env.data_cap) return;
@@ -4127,7 +4133,78 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
     }
 }
 
-inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
+// ---- Values without inner braces: `struct { struct { int x, y; } a, b; } v = {1, 2, 3, 4};` ----
+// How many members get a value that way. Of a union, only the first one does.
+static __device__ __forceinline__ uint32_t init_members(const TypeRec& t) {
+    return (t.kind == TY_ARRAY) ? t.array_len : (t.kind == TY_UNION && t.members_count > 1u) ? 1u : t.members_count;
+}
+// Is there another value for the same object? A designator always belongs to the enclosing braces.
+static __device__ __forceinline__ bool more_values(const TokCursor& cur) {
+    if (cur.kind() != TK_COMMA) return false;
+    const uint8_t k = cur.kind(1);
+    return k != TK_RBRACE && k != TK_DOT && k != TK_LBRACK && k != TK_EOF;
+}
+static __device__ __forceinline__ bool has_members(const TypeRec& t) { return t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_ARRAY; }
+static __device__ __forceinline__ bool same_struct(const TypeRec& a, const TypeRec& b) {
+    return a.kind == b.kind && a.kind != TY_ARRAY && a.size == b.size && a.members_start == b.members_start && a.members_count == b.members_count;
+}
+// Does an object of type tid start with a member that has the struct type v?
+static __device__ inline bool starts_with(const TuEnv& env, uint32_t tid, const TypeRec& v) {
+    for (int k = 0; k < 64 && has_members(env.types[tid]); k++) {
+        const TypeRec& t = env.types[tid];
+        if (init_members(t) == 0) return false;
+        tid = (t.kind == TY_ARRAY) ? t.base : env.fields[t.members_start].type_id;
+        if (same_struct(env.types[tid], v)) return true;
+    }
+    return false;
+}
+
+// Moves past one value, up to the `,` or the closing brace.
+static __device__ inline void skip_value(TokCursor& cur, uint32_t end) {
+    while (cur.pos < end) {
+        const uint8_t k = cur.kind();
+        if (k == TK_COMMA || k == TK_RBRACE) return;
+        const uint32_t m = (k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK) ? cur.ts->d_match[cur.pos] : UINT32_MAX;
+        cur.pos = (m != UINT32_MAX && m > cur.pos && m < end) ? m + 1u : cur.pos + 1u;
+    }
+}
+
+// Moves past all values of one object of type tid.
+static inline __device__ __noinline__ void skip_init(TokCursor& cur, TuEnv& env, uint32_t tid, uint32_t end, const LocalTypedefTable* ltabs, int depth) {
+    const TypeRec& t = env.types[tid];
+    const uint8_t k0 = cur.kind();
+    if (!has_members(t) || k0 == TK_LBRACE || (t.kind == TY_ARRAY && k0 == TK_STR && string_fits_elem(cur, env.types[t.base].kind))) {
+        skip_value(cur, end);
+        return;
+    }
+    if (depth > 16) { env.bad_init_tok = INIT_TOO_DEEP; skip_value(cur, end); return; }
+    if (k0 == TK_LPAREN) { // a compound literal: `(struct S){...}`
+        uint32_t p = cur.pos;
+        while (p + 1u < end && cur.kinds[p] == TK_LPAREN && cur.kinds[p + 1u] == TK_LPAREN) p++;
+        const uint32_t m = cur.ts->d_match[p];
+        if (m != UINT32_MAX && m + 1u < end && cur.kinds[m + 1u] == TK_LBRACE) {
+            TokCursor tc{cur.ts, p + 1u, m, cur.dscr};
+            const uint32_t ct = parse_type_name(tc, env, 1, ltabs);
+            if (ct >= env.max_types || (has_members(env.types[ct]) && !starts_with(env, tid, env.types[ct]))) { skip_value(cur, end); return; }
+        }
+    }
+    if (ltabs && k0 != TK_INT && k0 != TK_FLOAT && k0 != TK_CHAR && k0 != TK_STR) { // a variable or call of the same type
+        TokCursor item = cur;
+        skip_value(item, end);
+        TokCursor tc = cur;
+        tc.end = item.pos;
+        const uint32_t vt = resolve_expr_type_id(tc, env, ltabs, 1);
+        if (vt < env.max_types && same_struct(env.types[vt], t)) { cur.pos = item.pos; return; }
+    }
+    const uint32_t n = init_members(t);
+    for (uint32_t k = 0; k < n && cur.pos < end; k++) {
+        skip_init(cur, env, (t.kind == TY_ARRAY) ? t.base : env.fields[t.members_start + k].type_id, end, ltabs, depth + 1);
+        if (k + 1u == n || !more_values(cur)) break;
+        cur.pos++;
+    }
+}
+
+static inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > 16) { env.bad_init_tok = INIT_TOO_DEEP; return; }
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
     // Strip C99 compound literal prefix `(raw_spinlock_t){...}` AND parenthesized `((kernel_cap_t){...})`!
@@ -4138,10 +4215,10 @@ inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
         int np = 0;
         while (probe.kind() == TK_LPAREN) {
             TokCursor tp{probe.ts, probe.pos + 1, probe.end, probe.dscr};
-            if (is_type_start(tp, env)) {
+            if (is_type_start(tp, env, ltabs)) {
                 probe.pos++;
-                parse_type_name(probe, env, depth + 1);
-                if (probe.match(TK_RPAREN) && probe.kind() == TK_LBRACE) {
+                const uint32_t ctid = parse_type_name(probe, env, depth + 1, ltabs);
+                if (probe.match(TK_RPAREN) && probe.kind() == TK_LBRACE && !(ctid < env.max_types && starts_with(env, tid, env.types[ctid]))) {
                     uint32_t lb_pos = probe.pos;
                     probe.skip_balanced(TK_LBRACE, TK_RBRACE);
                     bool ok_p = true;
@@ -4495,11 +4572,33 @@ inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
     if (ty_is_scalar(t)) {
         GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
         write_data_scalar(env, data_off, tid, v, target_sec);
+        return;
+    }
+
+    // An array or struct without braces of its own takes only as many values as it needs
+    const uint32_t n = init_members(t);
+    for (uint32_t k = 0; k < n; k++) {
+        if (t.kind == TY_ARRAY) {
+            if (!try_fast_int(data_off + k * env.types[t.base].size, t.base))
+                emit_global_init(cur, env, data_off + k * env.types[t.base].size, t.base, depth + 1, target_sec, ltabs);
+        } else {
+            const FieldRec& f = env.fields[t.members_start + k];
+            if (f.bit_width > 0) {
+                const GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
+                const uint64_t bits = ((uint64_t)v.ival & ((f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL))) << f.bit_offset;
+                for (uint32_t b = 0; b < env.types[f.type_id].size && data_off + f.offset + b < env.data_cap; b++)
+                    env.data[data_off + f.offset + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
+            } else if (!try_fast_int(data_off + f.offset, f.type_id)) {
+                emit_global_init(cur, env, data_off + f.offset, f.type_id, depth + 1, target_sec, ltabs);
+            }
+        }
+        if (k + 1u == n || !more_values(cur)) break;
+        cur.pos++;
     }
 }
 
 // Compute length of incomplete global array `int a[] = {1, 2, 3};` or `char s[] = "abc";`
-__device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint32_t elem_tid) {
+static __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint32_t elem_tid, const LocalTypedefTable* ltabs) {
     if (elem_tid != UINT32_MAX && is_braced_string(cur, env.types[elem_tid].kind)) cur.pos++;
     if (cur.kind() == TK_STR) {
         return decode_strings(cur, string_elem_tid(cur) != TID_I8, nullptr, 0) + 1;
@@ -4522,6 +4621,14 @@ __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint3
             }
             cur.match(TK_ASSIGN);
         }
+        if (elem_tid != UINT32_MAX && has_members(env.types[elem_tid]) && cur.kind() != TK_LBRACE) {
+            const uint32_t from = cur.pos;
+            skip_init(cur, env, elem_tid, end_brace, ltabs, 0);
+            if (cur.pos == from) cur.pos++;
+            if (cur.pos < end_brace) cur.match(TK_COMMA);
+            if (++idx > max_idx) max_idx = idx;
+            continue;
+        }
         // Skip one element at brace/paren depth 0 relative to this brace
         int pdepth = 0;
         while (cur.pos < end_brace) {
@@ -4540,7 +4647,7 @@ __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint3
 
 // Compute extra trailing bytes needed for GNU C flexible array member initialization in a struct
 // (e.g. `struct pid init_struct_pid = { ..., .numbers = { { .nr = 0, .ns = &init_pid_ns } } };`)!
-inline __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, TuEnv& env, uint32_t struct_tid) {
+static inline __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, TuEnv& env, uint32_t struct_tid) {
     const TypeRec& vt = env.types[struct_tid];
     if (vt.kind != TY_STRUCT || vt.members_count == 0 || ic.kind() != TK_LBRACE) return 0;
     const FieldRec& last_f = env.fields[vt.members_start + vt.members_count - 1];
@@ -4558,7 +4665,7 @@ inline __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, Tu
                 ic.pos += 2;
                 ic.match(TK_ASSIGN);
                 if (ic.kind() == TK_LBRACE) {
-                    uint32_t cnt = count_init_array_len(ic, env);
+                    uint32_t cnt = count_init_array_len(ic, env, ft.base);
                     return cnt * esz;
                 }
                 return 0;
@@ -4569,8 +4676,16 @@ inline __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, Tu
             }
             ic.match(TK_ASSIGN);
         } else if (fidx == vt.members_count - 1 && ic.kind() == TK_LBRACE) {
-            uint32_t cnt = count_init_array_len(ic, env);
+            uint32_t cnt = count_init_array_len(ic, env, ft.base);
             return cnt * esz;
+        }
+        if (fidx < vt.members_count && ic.kind() != TK_LBRACE && has_members(env.types[env.fields[vt.members_start + fidx].type_id])) {
+            const uint32_t from = ic.pos;
+            skip_init(ic, env, env.fields[vt.members_start + fidx].type_id, end_b, nullptr, 0);
+            if (ic.pos == from) ic.pos++;
+            ic.match(TK_COMMA);
+            fidx++;
+            continue;
         }
         int pd = 0;
         while (ic.pos < end_b && ic.kind() != TK_RBRACE) {
@@ -4591,7 +4706,7 @@ inline __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, Tu
 // Fast native GPU handler for Linux 6.12 EXPORT_SYMBOL* file-scope asm(...)!
 // Matches: `.section ".export_symbol","a" ; __export_symbol_<sym>: ; .asciz "<lic>" ; .asciz "<ns>" ; .balign 8 ; .quad <sym> ; .previous`
 // Emits the byte-exact `.export_symbol` custom section + R_X86_64_64 relocation directly on GPU with ZERO GAS!
-inline __device__ __noinline__ bool try_emit_export_symbol_dev(
+static inline __device__ __noinline__ bool try_emit_export_symbol_dev(
     TuEnv& env, const char* d_src, const char* txt, uint32_t len)
 {
     uint32_t p = 0;
@@ -4721,7 +4836,7 @@ inline __device__ __noinline__ bool try_emit_export_symbol_dev(
 // Fast native GPU handler for Linux 6.12 initcall file-scope asm(...)!
 // Matches: `.section ".initcall<lvl>.init", "a" ; <lbl>: ; .long <sym> - . ; .previous`
 // Emits exact 4-byte R_X86_64_PC32 entry directly on GPU with ZERO GAS!
-inline __device__ __noinline__ bool try_emit_initcall_dev(
+static inline __device__ __noinline__ bool try_emit_initcall_dev(
     TuEnv& env, const char* d_src, const char* txt, uint32_t len)
 {
     uint32_t p = 0;
@@ -4836,7 +4951,7 @@ inline __device__ __noinline__ bool try_emit_initcall_dev(
 }
 
 // ============================================================
-__device__ inline void run_tu_decl_pass_dev(
+static __device__ inline void run_tu_decl_pass_dev(
     const TokenStreamSoA& ts,
     TuDesc& td,
     TuEnv& env,
@@ -5228,7 +5343,7 @@ struct WarpDeclSmem {
     DeclAttrInfo st_base_attr;
 };
 
-__device__ __forceinline__ void warp_store_numeric_val(
+static __device__ __forceinline__ void warp_store_numeric_val(
     uint8_t* dbase, uint32_t dcap, uint32_t eoff, uint8_t kind, uint32_t esz,
     bool is_float_tok, uint64_t raw_val, bool neg)
 {
@@ -5270,7 +5385,7 @@ __device__ __forceinline__ void warp_store_numeric_val(
     }
 }
 
-inline __device__ __noinline__ void warp_exec_flat_numeric(
+static inline __device__ __noinline__ void warp_exec_flat_numeric(
     const TokenStreamSoA& ts, TuEnv& env, WarpDeclSmem& ws, uint32_t lane)
 {
     uint32_t lbrace = ws.p0;
@@ -5324,7 +5439,7 @@ inline __device__ __noinline__ void warp_exec_flat_numeric(
     if (lane == 0) { ws.out_ok = ok; ws.out_count = idx; }
 }
 
-inline __device__ __noinline__ void warp_exec_flat_struct_or_2d(
+static inline __device__ __noinline__ void warp_exec_flat_struct_or_2d(
     const TokenStreamSoA& ts, TuEnv& env, WarpDeclSmem& ws, uint32_t lane)
 {
     uint32_t lbrace  = ws.p0;
@@ -5448,7 +5563,7 @@ inline __device__ __noinline__ void warp_exec_flat_struct_or_2d(
     if (lane == 0) { ws.out_ok = ok; ws.out_count = cur_i0; }
 }
 
-inline __device__ __noinline__ void warp_exec_int_expr_array(
+static inline __device__ __noinline__ void warp_exec_int_expr_array(
     const TokenStreamSoA& ts, TuEnv& env, WarpDeclSmem& ws, DeclScratch* dscr, uint32_t lane,
     bool keep_mt = false, DeferredFuncDecl* all_deferred = nullptr)
 {
@@ -5604,7 +5719,7 @@ inline __device__ __noinline__ void warp_exec_int_expr_array(
     }
 }
 
-inline __device__ __noinline__ void warp_exec_ref_scan(
+static inline __device__ __noinline__ void warp_exec_ref_scan(
     const TokenStreamSoA& ts, TuEnv& env, WarpDeclSmem& ws, uint32_t lane)
 {
     uint32_t gi_start = ws.p0;
@@ -5659,7 +5774,7 @@ inline __device__ __noinline__ void warp_exec_ref_scan(
 
 // General 32-Lane Warp-Parallel Braced-Array Initializer (`CMD = 6`)!
 // Crushes ANY giant `T arr[N] = { { ... }, { ... }, ... }` (codec_descriptors, avcodec_options, tiff, plane8_lut, core.c, static_ltree!)
-inline __device__ __noinline__ void warp_exec_general_braced_array(
+static inline __device__ __noinline__ void warp_exec_general_braced_array(
     const TokenStreamSoA& ts,
     TuEnv& env,
     WarpDeclSmem& ws,
@@ -5856,7 +5971,7 @@ inline __device__ __noinline__ void warp_exec_general_braced_array(
 
 // 32-Lane Warp-Parallel String-Pointer Array Initializer (`CMD = 7`)!
 // Crushes `const char *const arr[] = { "s1", "s2", ..., 0 };` (e.g., FFmpeg tiff.c 1,500 strings -> 1 atomic, 32x decode!)
-inline __device__ __noinline__ void warp_exec_str_ptr_array(
+static inline __device__ __noinline__ void warp_exec_str_ptr_array(
     const TokenStreamSoA& ts, TuEnv& env, WarpDeclSmem& ws, uint32_t lane)
 {
     uint32_t lbrace = ws.p0;
@@ -5996,7 +6111,7 @@ inline __device__ __noinline__ void warp_exec_str_ptr_array(
 
 // 32-Lane Warp-Parallel Incomplete-Array Element Counter (`CMD = 8`)!
 // Counts exact element count of BOTH flat arrays `T arr[] = { e0, e1, ... };` AND positional braced arrays `{ { ... }, { ... } };` (hqxvlc.c!) in <1 cycle/tok!
-inline __device__ __noinline__ void warp_exec_count_flat_array(
+static inline __device__ __noinline__ void warp_exec_count_flat_array(
     const TokenStreamSoA& ts, WarpDeclSmem& ws, uint32_t lane)
 {
     uint32_t lbrace = ws.p0;
@@ -6058,7 +6173,7 @@ inline __device__ __noinline__ void warp_exec_count_flat_array(
 // 32-Lane Warp-Parallel Designated Flat Array Initializer (`{ [idx_expr] = val_expr, ... }`)!
 // Crushes Linux `inat_escape_table_2_1`, `x86_cap_flags`, `sdev_bflags_name`, `sof_timestamping_names` (~32x faster!)
 // submode: 0 = int/enum scalar (`ws.p4=esz, ws.p5=ekind`), 1 = `char*` string ptr, 2 = `char[N]` string array (`ws.p4=esz`)
-inline __device__ __noinline__ void warp_exec_designated_flat_array(
+static inline __device__ __noinline__ void warp_exec_designated_flat_array(
     const TokenStreamSoA& ts, TuEnv& env, WarpDeclSmem& ws, uint32_t lane,
     uint32_t submode, DeferredFuncDecl* all_deferred = nullptr)
 {
@@ -6249,7 +6364,7 @@ inline __device__ __noinline__ void warp_exec_designated_flat_array(
 
 // 32-Lane Warp-Parallel Cast/Paren-Wrapped Float Array Initializer (`mode = 14`)!
 // Crushes FFmpeg `aacsbr.c` `sbr_qmf_window_us[] = { ((float)(-0.00055f)), ... }` (6.2 ms -> 0.1 ms)!
-inline __device__ __noinline__ void warp_exec_float_expr_array(
+static inline __device__ __noinline__ void warp_exec_float_expr_array(
     const TokenStreamSoA& ts, TuEnv& env, WarpDeclSmem& ws, uint32_t lane)
 {
     uint32_t lbrace = ws.p0;
@@ -6345,7 +6460,7 @@ inline __device__ __noinline__ void warp_exec_float_expr_array(
 // 32-Lane Warp-Parallel Symbol/Function-Pointer Array Initializer (`mode = 13`)!
 // Crushes Linux `sys_call_table[]`, `struct attribute *attrs[] = { &dev_attr_..., NULL }`, and designated `[__NR_...] = __x64_sys_...`!
 // 2-pass zero-write validation + single atomicAdd for relocs -> 100% exact on fallback, 32x MLP on tu_find_sym_ro!
-inline __device__ __noinline__ void warp_exec_sym_ptr_array(
+static inline __device__ __noinline__ void warp_exec_sym_ptr_array(
     const TokenStreamSoA& ts, TuEnv& env, WarpDeclSmem& ws, uint32_t lane)
 {
     uint32_t lbrace = ws.p0;
@@ -6560,7 +6675,7 @@ inline __device__ __noinline__ void warp_exec_sym_ptr_array(
 
 // Phase 3B-Init Warp Executor: executes ONE DeferredGlobalInit using all 32 lanes (called across ALL 82 SMs in parallel!)
 // Requires: env.single_threaded == 0, env.sym_hash_ro == 1, env.hot_cache == nullptr, Phase 3B-Struct & 3B-Func COMPLETE!
-inline __device__ __noinline__ void run_deferred_global_init_warp(
+static inline __device__ __noinline__ void run_deferred_global_init_warp(
     const TokenStreamSoA& ts,
     const DeferredGlobalInit& di,
     TuEnv& env,
@@ -6859,7 +6974,7 @@ inline __device__ __noinline__ void run_deferred_global_init_warp(
 
 // 32-Lane Batched Warp-Parallel Function Registration (32x MLP on tu_find_sym + SymRec + FuncJob + DeferredFuncDecl!)
 // Called INLINE from warp_exec_scan_batch (zero return to caller, zero register spills!)
-__device__ inline void warp_flush_func_batch_inline(
+static __device__ inline void warp_flush_func_batch_inline(
     const TokenStreamSoA& ts,
     uint32_t tu_id,
     TuEnv& env,
@@ -7160,7 +7275,7 @@ __device__ inline void warp_flush_func_batch_inline(
 // Read-only matcher for Linux 6.12 `__ADDRESSABLE(sym)`:
 // `static void * [const|volatile] __attribute__((...))... NAME = (void *)(uintptr_t)&TARGET;`
 // Matches ONLY when all attributes are `used`/`__used__` and `section(".discard.addressable")`.
-__device__ inline bool try_match_addressable_ro(
+static __device__ inline bool try_match_addressable_ro(
     const TokenStreamSoA& ts, uint32_t cur_pos, uint32_t lim,
     uint32_t& out_name_tok, uint32_t& out_target_tok,
     uint32_t& out_sec_str_tok, uint32_t& out_after_semi)
@@ -7237,7 +7352,7 @@ __device__ inline bool try_match_addressable_ro(
 }
 
 // ~300-cycle exact TuEnv emitter for Linux `__ADDRESSABLE(sym)` (ZERO O(N^2) cdata scan, cached vsec!)
-__device__ inline bool try_exec_addressable_dev(
+static __device__ inline bool try_exec_addressable_dev(
     const TokenStreamSoA& ts, TuEnv& env,
     uint32_t name_tok, uint32_t target_tok, uint32_t sec_str_tok,
     uint8_t& cached_vsec)
@@ -7280,7 +7395,7 @@ __device__ inline bool try_exec_addressable_dev(
 }
 
 // Fast single-pass top-level `asm [qualifiers] ( TK_STR+ ) ;` handler (O(1) skip when num_top_asms >= 64 & not export/initcall!)
-__device__ inline void exec_top_asm_fast_dev(
+static __device__ inline void exec_top_asm_fast_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t first_str, uint32_t after_last_str)
 {
     if (!env.asm_text || first_str >= after_last_str) return;
@@ -7342,7 +7457,7 @@ __device__ inline void exec_top_asm_fast_dev(
 }
 
 // Inline fast `[__extension__] typedef <simple_type> [*] IDENT;` executor (lane 0)!
-__device__ inline bool try_exec_fast_typedef_dev(
+static __device__ inline bool try_exec_fast_typedef_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t start_p, uint32_t semi_p)
 {
     const uint8_t*  kinds = ts.d_kind;
@@ -7453,7 +7568,7 @@ __device__ inline bool try_exec_fast_typedef_dev(
 }
 
 // Inline fast `extern [attrs] <simple_type> [*] [attrs] IDENT [ '[' [expr] ']' ]* [attrs];` executor (lane 0)!
-__device__ inline bool try_exec_fast_extern_var_dev(
+static __device__ inline bool try_exec_fast_extern_var_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t start_p, uint32_t semi_p)
 {
     static constexpr uint64_t H_WEAK     = decl_fnv1a_cstr("weak");
@@ -7622,7 +7737,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
 }
 
 // 32-lane hash-prefetching enum emitter (handles BOTH simple literal enums AND expression enums like `1U<<N`, `A|B`, `A+1`!)
-__device__ inline void exec_fast_enum_warp_dev(
+static __device__ inline void exec_fast_enum_warp_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t lb, uint32_t rb, uint32_t tag_tok, bool is_expr, uint32_t lane)
 {
     const uint8_t*  kinds = ts.d_kind;
@@ -7801,7 +7916,7 @@ __device__ inline void exec_fast_enum_warp_dev(
 // 32-Lane Multi-Decl Warp Scanner + Inline Batch Flusher (`CMD = 5`)!
 // Processes 90% of all Linux/SQLite header declarations (empty `;`, `_Static_assert`, `struct/union/enum TAG;`,
 // deferrable `struct/union TAG { ... };`, AND 32-batched `FUNC_PROTO`/`FUNC_DEF`) in ONE low-register call with ZERO ABI spills!
-inline __device__ __noinline__ void warp_exec_scan_batch(
+static inline __device__ __noinline__ void warp_exec_scan_batch(
     const TokenStreamSoA& ts,
     uint32_t tu_id,
     TuEnv& env,
@@ -8380,7 +8495,7 @@ inline __device__ __noinline__ void warp_exec_scan_batch(
 // Phase 3B-Struct Tier 1 FAST PATH (Ultra-Lean, Zero-Divergence, REG<=51, STACK=0, 8 blocks/SM = 256 thr/SM!)
 // Captures ~70% of all C structs (<=8 simple fields, comma multi-decls, literal bitfields, 1D/2D tiny-expr arrays)
 // in ~1.2ms/wave with ZERO warp divergence; misses compact to Tier 2 (`run_deferred_struct_parse_fast2_dev`)!
-__device__ inline bool run_deferred_struct_parse_fast_dev(
+static __device__ inline bool run_deferred_struct_parse_fast_dev(
     const TokenStreamSoA& ts,
     DeferredStructDef& def,
     TuEnv& env,
@@ -8592,7 +8707,7 @@ __device__ inline bool run_deferred_struct_parse_fast_dev(
 }
 
 // Phase 3B-Struct Part 1: Parallel field-list parser (slow path for complex/>12-field structs!)
-__device__ inline void run_deferred_struct_parse_dev(
+static __device__ inline void run_deferred_struct_parse_dev(
     const TokenStreamSoA& ts,
     DeferredStructDef& def,
     TuEnv& env,
@@ -8608,7 +8723,7 @@ __device__ inline void run_deferred_struct_parse_dev(
 }
 
 // Phase 3B-Struct Part 2: Parallel iterative SysV AMD64 byte/bitfield layout for deferred structs/unions!
-__device__ inline bool run_deferred_struct_layout_dev(
+static __device__ inline bool run_deferred_struct_layout_dev(
     DeferredStructDef& def,
     TuEnv& env,
     bool force_complete,
@@ -8625,7 +8740,7 @@ __device__ inline bool run_deferred_struct_layout_dev(
 }
 
 // Phase 3B Slow Fallback: handles complex signatures (>8 params, fn-ptr params, array params, typeof!) with 24-param stack buffer
-inline __device__ __noinline__ void run_deferred_func_decl_slow(
+static inline __device__ __noinline__ void run_deferred_func_decl_slow(
     const TokenStreamSoA& ts,
     const DeferredFuncDecl& df,
     TuEnv& env,
@@ -8654,7 +8769,7 @@ inline __device__ __noinline__ void run_deferred_func_decl_slow(
 }
 
 // Phase 3B Fast Path: Zero-stack inline 90% simple function signature parser (10 blocks/SM = 320 threads/SM!)
-__device__ inline void run_deferred_func_decl_dev(
+static __device__ inline void run_deferred_func_decl_dev(
     const TokenStreamSoA& ts,
     const DeferredFuncDecl& df,
     TuEnv& env,
@@ -8869,7 +8984,7 @@ __device__ inline void run_deferred_func_decl_dev(
 // Splits giant TUs (>=180K toks or <=8 TUs >=32K toks) across GIANT_W=8 warps in parallel!
 // ============================================================
 // 32-Lane Warp-Parallel Safe Cut Finder (32x faster even when target lands inside a 200K-token array!)
-__device__ inline uint32_t find_safe_tu_cut_warp(
+static __device__ inline uint32_t find_safe_tu_cut_warp(
     const TokenStreamSoA& ts, uint32_t target, uint32_t tok_start, uint32_t tok_end, uint32_t lane)
 {
     if (target <= tok_start) return tok_start;
@@ -8893,7 +9008,7 @@ __device__ inline uint32_t find_safe_tu_cut_warp(
     return tok_end;
 }
 
-inline __device__ __noinline__ void run_giant_tu_prescan_warp(
+static inline __device__ __noinline__ void run_giant_tu_prescan_warp(
     const TokenStreamSoA& ts,
     uint32_t chunk_s,
     uint32_t chunk_e,
@@ -9496,7 +9611,7 @@ inline __device__ __noinline__ void run_giant_tu_prescan_warp(
 // Processes ALL non-serial PreDeclItems (PRE_FUNC, PRE_FWD_TAG, PRE_STRUCT, PRE_TYPEDEF, PRE_EXTERN_VAR,
 // PRE_ENUM, PRE_ADDRESSABLE, PRE_TOP_ASM) in ONE tight 32-lane warp loop! Coalesces PRE_FUNC batches across
 // PRE_FWD_TAG & non-typedef PRE_STRUCT (disjoint tag_hash!), returning ONLY on PRE_SERIAL or TU end!
-inline __device__ __noinline__ void warp_exec_pre_stream(
+static inline __device__ __noinline__ void warp_exec_pre_stream(
     const TokenStreamSoA& ts,
     uint32_t tu_id,
     TuEnv& env,
@@ -9800,7 +9915,7 @@ inline __device__ __noinline__ void warp_exec_pre_stream(
 
 // 32-thread Warp-Cooperative Phase 3A Decl Pass (called from k_arch_d_decl_pass<<<workers, 32>>>)
 // Supports both normal 1-warp TUs AND Multi-Warp Pre-Scanned Giant TUs (32-at-a-time coalesced PRE_FUNC replay!)
-__device__ inline void run_tu_decl_pass_dev_warp(
+static __device__ inline void run_tu_decl_pass_dev_warp(
     const TokenStreamSoA& ts,
     TuDesc& td,
     TuEnv& env,
@@ -9886,7 +10001,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                     cnt = ws.out_count ? ws.out_count : 1u;
                 } else {
                     cur.pos = ws.st_lbrace;
-                    cnt = count_init_array_len(cur, env);
+                    cnt = count_init_array_len(cur, env, env.types[ws.st_decl_tid].base);
                 }
                 uint32_t etid = env.types[ws.st_decl_tid].base;
                 ws.st_decl_tid = tu_make_array(env, etid, cnt, true);
@@ -10421,7 +10536,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     } else if (vt.kind == TY_ARRAY) {
                                         if (is_incomp_arr) {
                                             uint8_t fk1 = __ldg(ts.d_kind + lb + 1u);
-                                            if (fk1 != TK_LBRACK) {
+                                            if (fk1 != TK_LBRACK && (fk1 == TK_LBRACE || !has_members(env.types[vt.base]))) {
                                                 // 32-lane warp flat OR positional braced-array element count (`CMD = 8`, crushes hqxvlc.c!) -> State 5 enqueues DeferredGlobalInit!
                                                 ws.st_sid = sid; ws.st_decl_tid = decl_tid; ws.st_al = al;
                                                 ws.st_dflags = dflags; ws.st_vsec = vsec; ws.st_lbrace = lb; ws.st_rbrace = rb;
@@ -10465,7 +10580,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                     if (cidx > max_i) max_i = cidx;
                                                     if (p < rb && __ldg(ts.d_kind + p) == TK_COMMA) p++;
                                                 }
-                                                cnt = fok ? (max_i ? max_i : 1u) : count_init_array_len(cur, env);
+                                                cnt = fok ? (max_i ? max_i : 1u) : count_init_array_len(cur, env, vt.base);
                                             }
                                             decl_tid = tu_make_array(env, vt.base, cnt, true);
                                             env.syms[sid].type_id = decl_tid;

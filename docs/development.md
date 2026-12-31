@@ -141,6 +141,10 @@ If gpu2exe hangs, or stops with "illegal instruction", and every small change of
 2. Set `CUDA_ENABLE_COREDUMP_ON_EXCEPTION=1`, `CUDA_ENABLE_LIGHTWEIGHT_COREDUMP=1` and `CUDA_COREDUMP_FILE` to get a file that
    shows where every warp was. `cuobjdump -sass` shows the code at these addresses.
 
+If a function crashes only when it is called from another `.cu` file: functions in the `.cuh` files must be `static`. nvcc fits
+a function to the calls it sees in one `.cu` file, for example to a pointer that always points to local memory there. Without
+`static`, the linker keeps one copy for all files, and that copy goes wrong when another file passes shared memory.
+
 ## Tests
 
 `python scripts\test_all.py` runs everything below in about 2 minutes, several tests at the same time, and shows the output of
@@ -154,6 +158,7 @@ python tests\win64\test_server.py                                  # background 
 python tests\win64\test_conditions.py                              # random #if conditions
 python tests\win64\test_limits.py                                  # very large input
 python tests\win64\test_optimizer.py                               # random programs, and the same output every time
+python tests\win64\test_initializers.py                            # random initial values, with and without inner braces
 python tests\win64\test_division.py                                # division by constants
 python tests\win64\check_kernels.py                                # a mistake of ptxas, see above
 ```
