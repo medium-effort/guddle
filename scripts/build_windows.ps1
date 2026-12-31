@@ -199,6 +199,24 @@ function Get-MadeFrom([string]$file, [string[]]$options) {
 }
 
 $procs = @()
+# When building only a subset, every non-selected unit must already be up to date:
+# its made_from stamp must exist and match the current inputs. Otherwise linking
+# would silently mix stale objects with freshly built ones.
+if ($Only -and -not $List) {
+    $stale = @()
+    foreach ($u in $units) {
+        if ($Only -contains $u.name) { continue }
+        $cu = Join-Path $src "$($u.name)$(if ($u.ext) { $u.ext } else { ".cu" })"
+        $stamp = Join-Path $build "$($u.name).made_from"
+        $madeFrom = Get-MadeFrom (Split-Path -Leaf $cu) ($common + $u.flags)
+        if (-not (Test-Path $stamp) -or [IO.File]::ReadAllText($stamp) -cne $madeFrom) {
+            $stale += $u.name
+        }
+    }
+    if ($stale.Count -gt 0) {
+        throw "Stale or missing build stamps for non-selected units: $($stale -join ', '). Run a full build without -Only first."
+    }
+}
 foreach ($u in $units) {
     $cu = Join-Path $src "$($u.name)$(if ($u.ext) { $u.ext } else { ".cu" })"
     $obj = Join-Path $build "$($u.name).obj"
