@@ -1,0 +1,78 @@
+# Builds everything for a graphics card, for every pull request that changes the code. GitHub's computers have no NVIDIA
+# card, so this shows that it compiles, not that it works: the tests on a card still have to be run by hand.
+name: Build
+
+on:
+  pull_request:
+    paths: &code
+      - "src/**"
+      - "cxx/**"
+      - "scripts/build_windows.ps1"
+      - "tests/win64/check_kernels.py"
+      - ".github/workflows/build.yml"
+  push:
+    branches: [main]
+    paths: *code
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.part }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [gpu2exe, C++ front end]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Only the parts of the CUDA Toolkit that the build uses, 137 MB instead of a few GB. Names and checksums are from
+      # https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.0.json
+      - name: Get the CUDA compiler
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $cuda = "$env:RUNNER_TEMP\cuda"
+          New-Item -ItemType Directory $cuda | Out-Null
+          $parts = @(
+            @("cuda_nvcc", "12.8.61", "d0158c4dd6565c0c9bca50d2e0bd5fd944d40333725a1c6875ef1840b719abfc"),
+            @("cuda_cudart", "12.8.57", "2c7aa62a195d79229d4381c8bd0174a30502cf3d8124c6e94ee50a7fc8a1e9f4"),
+            @("cuda_cccl", "12.8.55", "e218372c742d1ff2df9fbef82803e36c4fb05cffb51e9f123b380ad9c51e6965"),
+            @("cuda_cuobjdump", "12.8.55", "66f91cfc3ff1042b3e7dfc2525c6f0074452f6a4da03f70bd291ed6f2292e0f3"),
+            @("cuda_nvdisasm", "12.8.55", "3262f23123490e66a6648e78c859665d3176fd64d341531224c7a3656ccd1056") # cuobjdump uses it
+          )
+          foreach ($p in $parts) {
+            $name, $version, $sha = $p
+            $zip = "$env:RUNNER_TEMP\$name.zip"
+            Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/redist/$name/windows-x86_64/$name-windows-x86_64-$version-archive.zip" -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 5
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha) { throw "$name is not the expected file" }
+            & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $cuda --strip-components=1
+            if ($LASTEXITCODE -ne 0) { throw "$name could not be unpacked" }
+          }
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+
+      - name: Build gpu2exe
+        if: matrix.part == 'gpu2exe'
+        run: powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Arch sm_86 -Jobs 4 -NoCard
+
+      - name: It starts
+        if: matrix.part == 'gpu2exe'
+        run: build\gpu2exe.exe --help
+
+      - name: Look for mistakes of NVIDIA's compiler
+        if: matrix.part == 'gpu2exe'
+        run: python tests\win64\check_kernels.py
+
+      - name: Build the C++ front end
+        if: matrix.part == 'C++ front end'
+        run: powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Arch sm_86
