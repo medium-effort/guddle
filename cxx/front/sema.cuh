@@ -507,15 +507,19 @@ struct Sema : Index {
         if (ty(nocv(t)).k != K_UARR) return t; const u32 el = ty(nocv(t)).a; u32 q = init; const bool br = isp(q, '{'); if (br && !(tk(q + 1).kind == T_STR && ty(nocv(el)).k <= K_CHAR32 && !is_ptr(el))) return mk(K_ARR, el, count_items(q, el, s)); q += br;
         const Val v = expr(q, s, 1); return !bad && v.t && is_arr(v.t) ? mk(K_ARR, el, ty(nocv(v.t)).n) : t;
     }
+    HD bool arg_dep(u32 l) const { for (u32 i = 0; i < ln(l); i++) { const u32 t = li(l, i); if (t && ty(t).dep) return true; } return false; }
     NI u32 var_type(const Name& n) {
         const Ent& x = en(n.e); if (x.kind == E_ENUMR) return mk(K_ENUM, x.aux, 0, 0, n.cls); if (x.flags & F_LAMBDA) return (u32)la(n.cls, LA_CAPS);
+        if ((x.flags & F_TEMPLATE) && n.args && arg_dep(n.args)) return mk(K_DEP);
         u32 a = n.args; i32 e = n.e; if (n.args && (x.flags & F_TEMPLATE)) e = specialize(n.e, n.args, n.cls, a);
         Scope s = scope_of(e, n.cls, a); u32 p = en(e).type, nm = 0; const Keep k = outside(true); u32 t = specs(p, s); if (t) { if (en(e).decl) p = en(e).decl; t = in_parens(en(e).init) ? declarator_result(p, t, s) : declarator(p, t, s, nm); } if (has_auto(t) && en(e).init) { u32 q = en(e).init; const bool br = isp(q, '{'); const Val v = expr(br ? ++q : q, s, 1); t = auto_type(t, v, en(e).name); } if (t && en(e).init) t = counted(t, en(e).init, s); if (t && ty(nocv(t)).k == K_TMPL) { Args a(*this); int m = 0; const u32 in = en(e).init; if (in && isp(in, '(') && !isp(in - 1, '=')) list(in + 1, tk(in).match, &s, a, m); else if (in) { u32 q = in; a[0] = isp(q, '{') ? listval(q, &s) : expr(q, s, 1); m = 1; } t = bad ? 0 : class_from(t, a, m, en(e).name); } back(k);
         if (t && (en(e).flags & F_CONSTEXPR)) t = mkcv(t, 1); return t;
     }
     NI Val var_value(const Name& n, u32 at) {
+        const Ent& x = en(n.e);
+        if ((x.flags & F_TEMPLATE) && n.args && arg_dep(n.args)) return { mk(K_DEP), 0, false, 0 };
         if (const Memo* m = recall(n.e, n.cls, n.args)) return { m->t, (u8)m->cat, m->known != 0, m->v }; if (later(n.e, n.cls, n.args, at)) return { 0, 0, false, 0 };
-        const Ent& x = en(n.e); Val v{ var_type(n), 1, false, 0 }; if (!v.t) return v; if (ty(v.t).dep) return v;
+        Val v{ var_type(n), 1, false, 0 }; if (!v.t) return v; if (ty(v.t).dep) return v;
         if (low()) { err(at, "nested too deeply"); return v; }
         const Keep k = outside(true); const u32 ie = in_enum; in_enum = x.kind == E_ENUMR ? x.aux + 1 : 0;
         if (x.kind == E_ENUMR) { v.cat = 0; v.known = true; v.v = x.npar; if (x.init) { Scope s{ -1, 0, n.cls, (i32)x.aux }; u32 p = x.init; Val i = expr(p, s, 1); v.known = i.known; v.v += i.v; } }
