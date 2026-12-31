@@ -45,6 +45,18 @@ static __declspec(noinline) unsigned zero_fill(const unsigned *s, const unsigned
     return sum + (q[0] & 0xFFu) + p[0] + b.f.x * 1000 + b.f.y + b.n;
 }
 
+/* An assignment that may not happen says nothing about the value afterwards. */
+#define MAYBE(name, first, change, result) static __declspec(noinline) int name(int c) { int x = first, y = 0; change; (void)y; result }
+MAYBE(maybe1, 1, c && (x = 5), if (x == 5) return 1; return 0;)
+MAYBE(maybe2, 0, c || (x = 5), switch (x) { case 0: return 10; case 5: return 50; } return 7;)
+MAYBE(maybe3, 0, c ? (x = 5) : (x = 6), if (x == 6) return 6; return 5;)
+MAYBE(maybe4, 0, c && (x = 3, y = 4), if (x && y) return x * y; return -1;)
+MAYBE(maybe5, 0, while (c-- && (x = 5)), return x ? 1 : 2;)
+MAYBE(maybe6, 0, c && (c > 5 || (x = y = 5)), if (x) return 1; return y ? 2 : 0;)
+MAYBE(maybe7, 5, c && (x &= 0), if (x) return 1; return 0;)
+static __declspec(noinline) int maybe8(int c) { int x = 0, a[2] = {c && (x = 5), 7}; if (x) return a[1]; return a[0]; }
+MAYBE(maybe9, 0, y = c ? (x = 5, 1) : 0, if (x) return y + 10; return y;)
+
 static unsigned long long bits(double d) { unsigned long long u; memcpy(&u, &d, 8); return u; }
 
 static const wchar_t g_wide[] = L"g\u00e9\x20ac";
@@ -142,6 +154,9 @@ int main(void) {
 
     { unsigned s = 0x12345600u; unsigned char p = 0x55; CHECK(zero_fill(&s, &p) == 5085); }
 
+    CHECK(maybe1(0) == 0 && maybe1(1) == 1 && maybe2(0) == 50 && maybe2(1) == 10 && maybe3(0) == 6 && maybe3(1) == 5);
+    CHECK(maybe4(0) == -1 && maybe4(1) == 12 && maybe5(0) == 2 && maybe5(1) == 1 && maybe6(0) == 0 && maybe6(1) == 1 && maybe6(9) == 0);
+    CHECK(maybe7(0) == 1 && maybe7(1) == 0 && maybe8(0) == 0 && maybe8(1) == 7 && maybe9(0) == 0 && maybe9(1) == 11);
 
     CHECK(case_unsigned(0xFFFFFFFFu) == 5 && case_unsigned(7) == 7 && case_unsigned(0) == 6);
     CHECK(case_ranges(-2, -5, 0x8000000000000000ull) == 111 && case_ranges(-1, 6, 1) == 222 && case_ranges(999, 100, 2) == 33);
