@@ -31,6 +31,9 @@
 .PARAMETER NoGlobalGuard
   Skip the machine-wide nvcc guard mutex (the workspace guard is still held).
 
+.PARAMETER List
+  Only shows which units would be built.
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 #>
@@ -41,7 +44,8 @@ param(
     [string]$BuildDir = "build",
     [string[]]$Only,
     [string]$ExeName = "gpu2exe",
-    [switch]$NoGlobalGuard
+    [switch]$NoGlobalGuard,
+    [switch]$List
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -60,6 +64,7 @@ if (-not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
     if ($PSBoundParameters.ContainsKey("BuildDir")) { $guardArgs += @("-BuildDir", $BuildDir) }
     if ($Only) { $guardArgs += @("-Only", ($Only -join ",")) }
     if ($PSBoundParameters.ContainsKey("ExeName")) { $guardArgs += @("-ExeName", $ExeName) }
+    if ($List) { $guardArgs += "-List" }
     & python @guardArgs
     exit $LASTEXITCODE
 }
@@ -160,37 +165,31 @@ $units = @(
     @{ name = "host_info"; ext = ".cpp"; flags = @("-O2", "-DGPU2EXE_BUILT_FOR=$($Arch -join '/')") }
 )
 
-# Per-unit recursive local #include "..." dependency graph (only affected units rebuild).
-function Get-LocalIncludeSet {
-    param([string]$SourcePath, [string]$SrcDir)
-    $seen = @{}
-    $deps = New-Object System.Collections.Generic.List[string]
-    $sourceFull = (Resolve-Path -LiteralPath $SourcePath).Path
-    $seen[$sourceFull] = $true
-    $stack = New-Object System.Collections.Generic.Stack[string]
-    $stack.Push($sourceFull)
-    while ($stack.Count -gt 0) {
-        $file = $stack.Pop()
-        if (-not (Test-Path -LiteralPath $file)) { continue }
-        $lines = [System.IO.File]::ReadAllLines($file, [System.Text.UTF8Encoding]::new($false))
-        foreach ($line in $lines) {
-            if ($line -match '^\s*#\s*include\s*"([^"]+)"') {
-                $inc = $Matches[1]
-                $dir = Split-Path -Parent $file
-                $cand = Join-Path $dir $inc
-                if (-not (Test-Path -LiteralPath $cand)) { $cand = Join-Path $SrcDir $inc }
-                if (Test-Path -LiteralPath $cand) {
-                    $full = (Resolve-Path -LiteralPath $cand).Path
-                    if (-not $seen.ContainsKey($full)) {
-                        $seen[$full] = $true
-                        $deps.Add($full)
-                        $stack.Push($full)
-                    }
-                }
-            }
+# Next to each object file, <name>.made_from says what it was made from: the contents of its source file and of every header
+# that one includes, also through other headers, the compilers and the options. If that is still the same, it is not built again.
+# Contents, not times: this also notices a file that was saved during a build, and other graphics cards than last time.
+$headers = @(Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", ".hpp" } | ForEach-Object { $_.Name })
+$sources = @{}
+function Read-SourceFile([string]$name) {
+    if (-not $sources.ContainsKey($name)) {
+        $path = Join-Path $src $name
+        $includes = @()
+        foreach ($m in [regex]::Matches([IO.File]::ReadAllText($path), '(?m)^[ \t]*#[ \t]*include[ \t]*(["<])([^">\r\n]+)[">]')) {
+            $file = $m.Groups[2].Value
+            if ($headers -contains $file) { $includes += $file }
+            elseif ($m.Groups[1].Value -eq '"') { $includes += $headers } # not found: rather too many than too few
         }
+        $sources[$name] = @{ hash = (Get-FileHash $path -Algorithm SHA256).Hash; includes = $includes }
     }
-    return $deps
+    $sources[$name]
+}
+function Get-MadeFrom([string]$file, [string[]]$options) {
+    $found = @($file)
+    for ($i = 0; $i -lt $found.Count; $i++) {
+        foreach ($h in (Read-SourceFile $found[$i]).includes) { if ($found -notcontains $h) { $found += $h } }
+    }
+    $lines = @("$nvcc, $((Get-Command cl.exe).Source)", "$options $env:NVCC_PREPEND_FLAGS $env:NVCC_APPEND_FLAGS")
+    ($lines + @($found | Sort-Object | ForEach-Object { "$((Read-SourceFile $_).hash) $_" })) -join "`n"
 }
 
 $procs = @()
@@ -198,31 +197,30 @@ foreach ($u in $units) {
     $cu = Join-Path $src "$($u.name)$(if ($u.ext) { $u.ext } else { ".cu" })"
     $obj = Join-Path $build "$($u.name).obj"
     $log = Join-Path $build "$($u.name).log"
+    $stamp = Join-Path $build "$($u.name).made_from"
+    $madeFrom = Get-MadeFrom (Split-Path -Leaf $cu) ($common + $u.flags)
     if ($Only) { if ($Only -notcontains $u.name) { continue } }
-    elseif (-not $Clean -and (Test-Path $obj)) {
-        $ot = (Get-Item $obj).LastWriteTime
-        $newestDep = (Get-Item -LiteralPath $cu).LastWriteTime
-        foreach ($dep in @(Get-LocalIncludeSet -SourcePath $cu -SrcDir $src)) {
-            $dt = (Get-Item -LiteralPath $dep).LastWriteTime
-            if ($dt -gt $newestDep) { $newestDep = $dt }
-        }
-        if ($ot -gt $newestDep) { Write-Host "  up to date: $($u.name)"; continue }
+    elseif (-not $Clean -and (Test-Path $obj) -and (Test-Path $stamp) -and [IO.File]::ReadAllText($stamp) -ceq $madeFrom) {
+        Write-Host "  up to date: $($u.name)"; continue
     }
+    if ($List) { Write-Host "  to build:   $($u.name)"; continue }
+    if (Test-Path $stamp) { Remove-Item $stamp } # comes back when this unit is done
     # Only the file name, not its path: it ends up in error messages, and nobody else needs the folders of this computer.
     $nvArgs = @($common + $u.flags + @("-c", (Split-Path -Leaf $cu), "-o", "`"$obj`""))
     Write-Host "  compiling:  $($u.name)"
     $p = Start-Process -FilePath $nvcc -ArgumentList $nvArgs -WorkingDirectory $src -NoNewWindow -PassThru `
                        -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $null = $p.Handle  # Windows PowerShell 5.1 only reports ExitCode if the handle was opened early
-    $procs += @{ name = $u.name; log = $log; p = $p }
+    $procs += @{ name = $u.name; log = $log; p = $p; stamp = $stamp; madeFrom = $madeFrom }
 }
+if ($List) { return }
 
 $failed = @()
 foreach ($e in $procs) {
     $e.p.WaitForExit()
     $out = @(Get-Content $e.log -ErrorAction SilentlyContinue) + @(Get-Content "$($e.log).err" -ErrorAction SilentlyContinue)
     $out | Where-Object { $_ -match "error|warning" } | Select-Object -First 40 | ForEach-Object { Write-Host "    [$($e.name)] $_" }
-    if ($e.p.ExitCode -ne 0) { $failed += $e.name }
+    if ($e.p.ExitCode -ne 0) { $failed += $e.name } else { [IO.File]::WriteAllText($e.stamp, $e.madeFrom) }
 }
 if ($failed.Count -gt 0) { throw "Compilation failed: $($failed -join ', ') (full logs in build\*.log)" }
 
