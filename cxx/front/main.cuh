@@ -201,7 +201,18 @@ struct Front {
     // such as a long string, the pieces after it are read again from the right place.
     bool tokens() {
         const u32 PIECE = 256; std::vector<u32> start{ 0 }; for (u32 p = PIECE; p < h.nsrc; p += PIECE) { if (start.back() >= p) continue; const size_t e = text.find('\n', p - 1); if (e == std::string::npos || e + 1 >= h.nsrc) break; start.push_back((u32)e + 1); }
-        const u32 n = (u32)start.size(); start.push_back(h.nsrc); std::vector<LexState> in(n), out; std::vector<u32> todo(n), cnt; for (u32 i = 0; i < n; i++) { in[i] = { start[i], ~0u, 0, 0, 0, 0, 0, 0, 0 }; todo[i] = i; }
+        const u32 n = (u32)start.size(); start.push_back(h.nsrc);
+        if (m.cpu) { // Carry the lexer state from piece to piece in one pass; a parallel pass would advance a persistent #pragma pack state one piece per wave.
+            Lexer x; x.D = d; auto norm = [&](LexState& s, u32 i) { if (s.pos < start[i]) s.pos = start[i]; if (s.end != s.pos) s.end = ~0u; };
+            LexState st{ start[0], ~0u, 0, 0, 0, 0, 0, 0, 0 }; u32 total = 0;
+            for (u32 i = 0; i < n; i++) { norm(st, i); LexState o; total += x.piece(st, start[i + 1], o, 0, false); st = o; }
+            const u32 k = total + 1; h.ntok = k; h.cap_tok = k + 1; h.tok = m.alloc<Tok>(h.cap_tok); m.put(d, &h, 1);
+            Tok z{}; z.kind = T_EOF; m.put(h.tok, &z, 1); z.off = h.nsrc; m.put(h.tok + k, &z, 1);
+            st = LexState{ start[0], ~0u, 0, 0, 0, 0, 0, 0, 0 }; u32 at = 1;
+            for (u32 i = 0; i < n; i++) { norm(st, i); LexState o; at += x.piece(st, start[i + 1], o, at, true); st = o; }
+            return brackets();
+        }
+        std::vector<LexState> in(n), out; std::vector<u32> todo(n), cnt; for (u32 i = 0; i < n; i++) { in[i] = { start[i], ~0u, 0, 0, 0, 0, 0, 0, 0 }; todo[i] = i; }
         u32 *ds = m.alloc<u32>(n + 1), *dw = m.alloc<u32>(n), *dc = m.alloc<u32>(n); LexState *di = m.alloc<LexState>(n), *dout = m.alloc<LexState>(n); m.put(ds, start.data(), n + 1);
         while (!todo.empty()) {
             m.put(di, in.data(), n); m.put(dw, todo.data(), todo.size()); m.each((u32)todo.size(), LexJob{ d, dw, ds, di, dout, dc, false }); out = m.read(dout, n); cnt = m.read(dc, n); todo.clear();
