@@ -145,7 +145,7 @@
         for (i32 i = find(en(d).sub, h_conv); i >= 0; i = en(i).next) {
             const Ent& x = en(i); if (x.kind != E_FUNC || ((x.flags & F_EXPLICIT) && !expl) || (cvof(v.t) & ~((x.flags & F_CONST ? 1u : 0u) | (x.flags & F_VOLATILE ? 2u : 0u)))) continue;
             const u32 sb = bad; const char* sm = msg; bad = 0; u32 a = 0; bool ok = true;
-            if (x.flags & F_TEMPLATE) { List32 b(*this, true); const u32 P = result(i, c, holes(i)); ok = P && unify(noref(P), uncv(noref(to)), b); for (u32 j = 0; ok && j < x.ntp; j++) { if (!b[j] && tp(i, j).def) { b[j] = one_arg(tp(i, j).def, def_end(tp(i, j).def), Scope{ i, mklist(b, x.ntp), c, x.ns }); } ok = b[j] && !bad; } if (ok) a = mklist(b, x.ntp); }
+            if (x.flags & F_TEMPLATE) { List32 b(*this, true); const u32 P = result(i, c, holes(i)); ok = P && unify(noref(P), uncv(noref(to)), b); for (u32 j = 0; ok && j < x.ntp; j++) { if (!b[j] && tp(i, j).def) { b[j] = one_arg(tp(i, j).def, def_end(tp(i, j).def), Scope{ i, mklist(b, x.ntp), c, x.ns }); } ok = b[j] && !bad; } if (ok) for (u32 j = 0; j < x.ntp; j++) if (T_is_value(i, j) && ty(b[j]).k == K_VALUE && !to_param(i, j, b, c)) { ok = false; break; } if (ok) a = mklist(b, x.ntp); }
             if (ok) { const u32 r = result(i, c, a); if (r && !bad) { const Val z{ noref(r), (u8)(ty(r).k == K_LREF ? 1 : ty(r).k == K_RREF ? 2 : 0), false, 0 }; int k = rank(z, to, false); if (k >= 0) { k += USER + (cvof(v.t) != (x.flags & F_CONST ? 1u : 0u)); if (best < 0 || k < best) { best = k; if (out) { out->e = i; out->cls = c; out->args = a; out->pt = 0; out->n = 0; } } } } }
             bad = sb; msg = sm; if (stopped()) return;
         }
