@@ -266,16 +266,18 @@ struct PersistentVfsSlab {
     char* ensure(size_t bytes) {
         size_t need = bytes + 1024;
         if (need > cap) {
-            if (d_base) CUDA_CHECK(cudaFree(d_base));
             size_t alloc_sz = (need < 64ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : (need + (need >> 2));
+            gpu_vram_grow_check(alloc_sz > cap ? alloc_sz - cap : alloc_sz, "VFS slab");
+            if (d_base) { CUDA_CHECK(cudaFree(d_base)); gpu_vram_track_release(cap); }
             CUDA_CHECK(cudaMalloc(&d_base, alloc_sz));
+            gpu_vram_track_alloc(alloc_sz);
             cap = alloc_sz;
         }
         gen++;
         return d_base + ((size_t)(gen & 15u) * 64u);
     }
     void release() {
-        if (d_base) { cudaFree(d_base); d_base = nullptr; cap = 0; }
+        if (d_base) { cudaFree(d_base); gpu_vram_track_release(cap); d_base = nullptr; cap = 0; }
     }
 };
 
@@ -2089,7 +2091,9 @@ struct HostVfsBuilder {
         if (slab) {
             d_slab = slab->ensure(upload_total_bytes);
         } else {
+            gpu_vram_grow_check(upload_total_bytes, "VFS upload slab");
             CUDA_CHECK(cudaMalloc(&d_slab, upload_total_bytes));
+            gpu_vram_track_alloc(upload_total_bytes);
         }
         CUDA_CHECK(cudaMemcpy(d_slab, upload_ptr, upload_total_bytes, cudaMemcpyHostToDevice));
 

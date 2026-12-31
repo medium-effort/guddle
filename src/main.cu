@@ -273,25 +273,21 @@ struct DaemonState {
     }
 
     void release_big_gpu_pools_if_low_vram(size_t num_tus) {
-        if (num_tus < 256 && last_big_tus < 256) return;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
-        // Keep VRAM pools 100% hot across repeated runs of the same project!
-        // Only release pools if switching between different giant projects (or critically low VRAM < 512 MiB).
-        bool same_giant = (num_tus >= 256 && num_tus == last_big_tus);
-        bool switching_giant = (num_tus >= 256 && last_big_tus >= 256 && num_tus != last_big_tus && free_b < (12ULL << 30));
-        bool critical_low = (!same_giant && num_tus >= 256 && free_b < (4ULL << 30)) ||
-                            (!same_giant && free_b < (512ULL << 20)) ||
-                            (free_b < (64ULL << 20));
-        if (switching_giant || critical_low) {
-            if (ts.d_src) cudaFree(ts.d_src);
+        bool pressure = gpu_vram_under_pressure();
+        bool switching_giant = (num_tus >= 256 && last_big_tus >= 256 && num_tus != last_big_tus && pressure);
+        if (pressure || switching_giant) {
+            if (ts.d_src) { cudaFree(ts.d_src); gpu_vram_track_release(ts.src_cap); }
             if (ts.d_kind) {
                 cudaFree(ts.d_kind); cudaFree(ts.d_off); cudaFree(ts.d_len); cudaFree(ts.d_val);
                 cudaFree(ts.d_flags); cudaFree(ts.d_match); cudaFree(ts.d_depth);
                 if (ts.d_line) cudaFree(ts.d_line);
+                gpu_vram_track_release((size_t)ts.cap_tokens * 27ULL);
             }
             ts = {}; // zero ALL pointers cleanly (never double-cudaFree!)
             invalidate_vram_caches();
+            vfs_slab.release();
             gpu_arch_d_release_pool();
             gpu_frontend_release_cache();
         }
@@ -455,7 +451,20 @@ void compile_fatal_tu(uint32_t tu_in_wave, const std::string& msg) {
 }
 
 // `exit_when_done`: end the process after a successful compile instead of returning.
-static int run_compile(const CliOpts& opt, DaemonState* daemon, bool exit_when_done = true) {
+static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_when_done = true) {
+    CliOpts opt = opt_in;
+    if (gpu_low_vram()) {
+        size_t budget = gpu_vram_budget_bytes();
+        size_t reserve = budget / 5;
+        uint32_t cap = 16u;
+        if (budget > reserve) {
+            size_t n = (budget - reserve) / (16ULL << 20);
+            if (n > 96) n = 96;
+            if (n < 16) n = 16;
+            cap = (uint32_t)n;
+        }
+        if (opt.batch_size > cap) opt.batch_size = cap;
+    }
     struct ForgetLocals { ~ForgetLocals() { g_remove_outputs = nullptr; g_tu_name = nullptr; g_find_marked_line = nullptr; } } forget_locals;
     int out_dir_fd = -1;
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
@@ -496,11 +505,14 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon, bool exit_when_d
     bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = 0u;
     if (enable_pch) {
+        bool low_vram = gpu_low_vram();
         bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
         size_t n_in = opt.inputs.size();
-        if (n_in >= 400)      max_pchs = high_vram ? 20u : 12u;
-        else if (n_in >= 128) max_pchs = 8u;
-        else                  max_pchs = 4u;
+        if (low_vram) {
+            max_pchs = (n_in >= 128) ? 4u : 2u;
+        } else if (n_in >= 400) max_pchs = high_vram ? 20u : 12u;
+        else if (n_in >= 128)  max_pchs = 8u;
+        else                   max_pchs = 4u;
         if (const char* env_pchs = getenv("GPUCC_MAX_PCHS")) {
             int v = atoi(env_pchs);
             if (v >= 0 && v <= 32) max_pchs = (uint32_t)v;
@@ -850,6 +862,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon, bool exit_when_d
 
     bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
     for (uint32_t w = 0; w < num_waves; w++) {
+        if (gpu_low_vram() && w > 0 && gpu_vram_under_pressure()) gpu_arch_d_release_pool();
         auto tw_s0 = std::chrono::high_resolution_clock::now();
         uint32_t w_start = w * opt.batch_size;
         uint32_t w_count = (w_start + opt.batch_size <= total_tus) ? opt.batch_size : (total_tus - w_start);
@@ -1057,6 +1070,14 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon, bool exit_when_d
         printf("  GPU_Total=%.2fms | Wall_Total=%.2fms\n", gpu_total, tot.total_wall_ms);
     }
 
+    if (do_trace) {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        fprintf(stderr, "[TRACE-VRAM] tracked_peak=%.1fMB tracked_now=%.1fMB budget=%.1fMB free=%.1fMB total=%.1fMB\n",
+                gpu_vram_peak_bytes() / 1048576.0, gpu_vram_tracked_bytes() / 1048576.0,
+                gpu_vram_budget_bytes() / 1048576.0, free_b / 1048576.0, total_b / 1048576.0);
+        fflush(stderr);
+    }
     fflush(stdout);
     fflush(stderr);
 
