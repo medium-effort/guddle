@@ -328,11 +328,19 @@ struct Print : Sema {
     NI void info(u32 t) { // what std::type_info looks like: a table of virtual functions (never used), the name, and a text to compare
         u32 a = pos; s("static char n"); num_(t); s("[] = \""); a = pos; type_name(t); const u32 n = pos - a; s("\"; static struct { void* v; char* n; char d["); num_(n + 2); s("]; } r"); num_(t); s(" = { 0, n"); num_(t); s(", \"."); type_name(t); s("\" };\n");
     }
+    HD void attrs(bool weak, bool dll, bool data_sec) {
+        if (!weak && !dll && !data_sec) return;
+        s(" __attribute__(("); bool any = false;
+        if (weak) { s("weak"); any = true; }
+        if (dll) { if (any) s(", "); s("dllexport"); any = true; }
+        if (data_sec) { if (any) s(", "); s("section(\".data\")"); }
+        s("))");
+    }
     NI void proto(u32 i) {
         const Inst& I = D->inst[i]; cur = i; statics(I.vars); if (is_main(I) || helper(I)) return;
         if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k); s("];\n"); return; }
-        if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); if (I.params == 2) s("extern "); else if (!export_var(I)) s("static "); type(I.sig); s(" "); id('g', i); if (I.params == 2 || export_var(I)) extern_name(x, I); if (export_var(I) && weak_def(I)) s(" __attribute__((weak))"); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
-        const Ent& x = en(I.ent); const bool ext = !I.root; const bool exp = export_fn(I); s(ext || exp ? "extern " : "static "); rtype_(I.ret); c(' '); id('f', i); signature(I.ret, self_of(I), I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext || exp) extern_name(x, I); if (exp && weak_def(I)) s(" __attribute__((weak))"); s(";\n");
+        if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); if (I.params == 2) s("extern "); else if (!export_var(I)) s("static "); type(I.sig); s(" "); id('g', i); if (I.params == 2 || export_var(I)) extern_name(x, I); attrs(export_var(I) && weak_def(I), x.dll != 0, I.params == 3 && (I.root || I.fini)); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
+        const Ent& x = en(I.ent); const bool ext = !I.root; const bool exp = export_fn(I); s(ext || exp ? "extern " : "static "); rtype_(I.ret); c(' '); id('f', i); signature(I.ret, self_of(I), I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext || exp) extern_name(x, I); attrs(exp && weak_def(I), x.dll != 0, false); s(";\n");
     }
     NI void body(u32 i) {
         const Inst& I = D->inst[i]; cur = i; static_ends(I.vars);

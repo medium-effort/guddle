@@ -71,7 +71,7 @@ def main():
         src.write_text(
             "#include <unordered_map>\n"
             "static std::unordered_map<int, int> g_map;\n"
-            "extern \"C\" int map_put(int k) { g_map[k] = k + 1; return (int)g_map.size(); }\n",
+            "extern \"C\" __declspec(dllexport) int map_put(int k) { g_map[k] = k + 1; return (int)g_map.size(); }\n",
             encoding="utf-8")
         r = subprocess.run([cl, "/nologo", "/std:c++17", "/D_HAS_EXCEPTIONS=0", "/EP", str(src)],
                            cwd=str(work), env=env, capture_output=True, timeout=60)
@@ -86,6 +86,10 @@ def main():
                             r.returncode == 0 and ".CRT$XCU" in text and "start_;" in text
                             and "atexit(" in text,
                             (r.returncode, r.stderr.decode("utf-8", "replace")[:300])))
+            results.append(("front writes runtime globals to .data and preserves dllexport",
+                            r.returncode == 0 and 'section(".data")' in text
+                            and '__asm__("map_put")' in text and "__attribute__((dllexport))" in text,
+                            (r.returncode, r.stderr.decode("utf-8", "replace")[:300])))
             if r.returncode == 0 and c_path.is_file():
                 with gpu_guard.acquire("gpu", workspace=ROOT, label="test_crt_xcu.py"):
                     r = subprocess.run([str(GPU2EXE), "-c", str(c_path), "-o", str(obj)],
@@ -95,6 +99,11 @@ def main():
                 results.append(("COFF object keeps .CRT$XCU pointer section",
                                 r.returncode == 0 and sec is not None and sec[0] >= 8,
                                 (r.returncode, sec, r.stderr.decode("utf-8", "replace")[:300])))
+                drect = find_section(data, b".drectve")
+                directives = data[drect[1]:drect[1] + drect[0]].decode("latin1", "replace") if drect else ""
+                results.append(("COFF .drectve exports map_put",
+                                r.returncode == 0 and "/EXPORT:map_put" in directives,
+                                (r.returncode, directives, r.stderr.decode("utf-8", "replace")[:300])))
 
     failed = 0
     for name, ok, detail in results:

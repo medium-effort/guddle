@@ -74,6 +74,8 @@ struct Ent {
     u32 aux;            // enumerator: its enum, and npar counts from `init`; variable or function specialization: its '<'
     u32 win;            // first alignas(...) token of this declaration, 0 = none
     u8 align;           // __declspec(align(N)) on this declaration, 0 = none
+    u8 dll;             // __declspec(dllexport) on this declaration
+    u8 transparent;     // extern "C"/"C++" linkage block: transparent lookup scope, not anonymous namespace
 };
 struct TPar { u64 h; u32 kind, pack, type, def; };   // kind: 0 type, 1 value, 2 template
 struct Par { u32 ts, te, def; };

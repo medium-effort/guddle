@@ -207,7 +207,7 @@ struct Front {
             m.put(di, in.data(), n); m.put(dw, todo.data(), todo.size()); m.each((u32)todo.size(), LexJob{ d, dw, ds, di, dout, dc, false }); out = m.read(dout, n); cnt = m.read(dc, n); todo.clear();
             for (u32 i = 1; i < n; i++) {
                 LexState w = out[i - 1]; if (w.pos < start[i]) w.pos = start[i]; if (w.end != w.pos) w.end = ~0u;
-                if (w.pos == in[i].pos && w.end == in[i].end && w.al == in[i].al && w.attr == in[i].attr && w.alv == in[i].alv && w.pack == in[i].pack && w.pd == in[i].pd && w.pst == in[i].pst) continue;
+                if (w.pos == in[i].pos && w.end == in[i].end && w.al == in[i].al && w.attr == in[i].attr && w.alv == in[i].alv && w.pack == in[i].pack && w.pd == in[i].pd && w.dl == in[i].dl && w.pst == in[i].pst) continue;
                 in[i] = w; if (w.pos >= start[i + 1]) { out[i] = w; cnt[i] = 0; } else todo.push_back(i);
             }
             m.put(dout, out.data(), n); m.put(dc, cnt.data(), n);
@@ -237,7 +237,7 @@ struct Front {
             j.dry = false; m.each(n, j); set(C_ENT, e0 + a); set(C_TPAR, j.t0 + b); set(C_PAR, j.p0 + c); if (!ok("this declaration is not supported")) return false;
             m.each((u32)todo.size(), [=] HDL (u32 i) { ro[r[i].body] = 0; });
             std::vector<Ent> e = m.read(h.ent + e0, a); std::vector<Range> next;
-            for (u32 i = 0; i < a; i++) if (e[i].kind == E_NS && e[i].body) next.push_back({ e[i].body, { e[i].sub, -1, (e[i].flags & F_ANON) && !e[i].name ? e[i].ns : (i32)(e0 + i), e[i].flags & (F_EXTC | F_ANON), 0, -1 } });
+            for (u32 i = 0; i < a; i++) if (e[i].kind == E_NS && e[i].body) { const bool transparent = !e[i].name && ((e[i].flags & F_ANON) || e[i].transparent); next.push_back({ e[i].body, { e[i].sub, -1, transparent ? e[i].ns : (i32)(e0 + i), e[i].flags & (F_ANON | F_EXTC), 0, -1 } }); }
             todo.swap(next);
         }
         // Lambdas stand inside functions, which were skipped above.
