@@ -29,6 +29,22 @@ static int case_ranges(unsigned x, int y, unsigned long long z) {
     return r;
 }
 
+/* {0} without inner braces, in local variables. The memory must become zero, also when registers hold other values. */
+struct zcopy { unsigned a, b, c; };
+struct zouter { struct zcopy in; unsigned z; };
+struct zbits { struct { unsigned x : 3, y : 5; } f; int n; };
+static __declspec(noinline) unsigned zero_fill(const unsigned *s, const unsigned char *p) {
+    const unsigned *q = s;
+    struct zcopy one = {0}, many[32] = {0};
+    struct zouter o1[4] = {0}, o2[3] = {{0}};
+    struct zbits b = {5};
+    unsigned sum = one.a + one.b + one.c;
+    for (int i = 0; i < 32; i++) sum += many[i].a + many[i].b + many[i].c;
+    for (int i = 0; i < 4; i++) sum += o1[i].in.a + o1[i].in.b + o1[i].in.c + o1[i].z;
+    for (int i = 0; i < 3; i++) sum += o2[i].in.a + o2[i].in.b + o2[i].in.c + o2[i].z;
+    return sum + (q[0] & 0xFFu) + p[0] + b.f.x * 1000 + b.f.y + b.n;
+}
+
 static unsigned long long bits(double d) { unsigned long long u; memcpy(&u, &d, 8); return u; }
 
 static const wchar_t g_wide[] = L"g\u00e9\x20ac";
@@ -123,6 +139,9 @@ int main(void) {
     { int r = 0; switch (3) { case 1: { r = 1; break; case 3: r = 30; } break; default: r = 9; } CHECK(r == 30); }
     { int r = 0; switch (7) { case 1: switch (r) { case 7: r = 70; } break; default: r = 9; } CHECK(r == 9); }
     { int r = 0; switch (4) { case 0: while (r < 9) { r++; case 4: r += 3; } } CHECK(r == 11); }
+
+    { unsigned s = 0x12345600u; unsigned char p = 0x55; CHECK(zero_fill(&s, &p) == 5085); }
+
 
     CHECK(case_unsigned(0xFFFFFFFFu) == 5 && case_unsigned(7) == 7 && case_unsigned(0) == 6);
     CHECK(case_ranges(-2, -5, 0x8000000000000000ull) == 111 && case_ranges(-1, 6, 1) == 222 && case_ranges(999, 100, 2) == 33);
