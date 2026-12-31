@@ -783,7 +783,8 @@ private:
         } else {
             if (!cls) o.push_back('Y');
             else {
-                const u32 a = mg_access(x), k = x.flags & F_STATIC ? 1 : x.flags & F_VIRTUAL ? 2 : 0;
+                const bool virt = (x.flags & F_VIRTUAL) || ((x.flags & F_DTOR) && cls && dtor_slot(cls) >= 0);
+                const u32 a = mg_access(x), k = x.flags & F_STATIC ? 1 : virt ? 2 : 0;
                 const char* t = "ACEIKMQSU";
                 o.push_back(t[a * 3 + k]);
                 if (k != 1) { o.push_back('E'); o.push_back(x.flags & F_CONST ? 'B' : 'A'); }

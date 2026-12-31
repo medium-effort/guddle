@@ -71,7 +71,8 @@ def main():
         src.write_text(
             "#include <unordered_map>\n"
             "struct VBase { virtual ~VBase() {} virtual int vf() { return 3; } };\n"
-            "struct VDerived : VBase { int vf() override { return 4; } };\n"
+            "struct VDerived : VBase { ~VDerived(); int vf() override { return 4; } };\n"
+            "VDerived::~VDerived() {}\n"
             "static std::unordered_map<int, int> g_map;\n"
             "extern \"C\" __declspec(dllexport) int map_put(int k) { VDerived d; g_map[k] = d.vf(); return (int)g_map.size(); }\n",
             encoding="utf-8")
@@ -94,6 +95,10 @@ def main():
                             (r.returncode, r.stderr.decode("utf-8", "replace")[:300])))
             results.append(("front emits virtual-class vtable table",
                             r.returncode == 0 and "static void* g" in text and "d.vp" not in text,
+                            (r.returncode, r.stderr.decode("utf-8", "replace")[:300])))
+            results.append(("front mangles implicit virtual destructor as UEAA",
+                            r.returncode == 0 and "??1VDerived@@UEAA@XZ" in text
+                            and "??1VDerived@@QEAA@XZ" not in text,
                             (r.returncode, r.stderr.decode("utf-8", "replace")[:300])))
             if r.returncode == 0 and c_path.is_file():
                 with gpu_guard.acquire("gpu", workspace=ROOT, label="test_crt_xcu.py"):

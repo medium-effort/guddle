@@ -114,6 +114,7 @@
         else if (ctor_ || dtor_) s(ctor_ ? "?0" : "?1"); else if (fn && isk(x.name, h_operator)) { if (x.flags & F_CONV) s("?B"); else m_operator(x); } else m_word(x, m);
         if (cls) { const Type o = ty(cls); m_class((i32)o.a, o.own, o.list, cls, m); } else { m_spaces(x.ns, m); c('@'); }
         if (!fn) { c(cls ? (char)('0' + access(x)) : '3'); const u32 k = ty(nocv(type_)).k; m_type(type_, m); const bool p = k == K_PTR || k == K_LREF || k == K_RREF; if (p) c('E'); c((char)('A' + cvof(p ? ty(nocv(type_)).a : type_))); return; }
-        if (!cls) c('Y'); else { const u32 a = access(x), k = x.flags & F_STATIC ? 1 : x.flags & F_VIRTUAL ? 2 : 0; const char* t = "ACEIKMQSU"; c(t[a * 3 + k]); if (k != 1) { c('E'); c(x.flags & F_CONST ? 'B' : 'A'); } } c('A');
+        const bool virt = (x.flags & F_VIRTUAL) || ((x.flags & F_DTOR) && cls && dtor_slot(cls) >= 0);
+        if (!cls) c('Y'); else { const u32 a = access(x), k = x.flags & F_STATIC ? 1 : virt ? 2 : 0; const char* t = "ACEIKMQSU"; c(t[a * 3 + k]); if (k != 1) { c('E'); c(x.flags & F_CONST ? 'B' : 'A'); } } c('A');
         if (ctor_ || dtor_) c('@'); else m_result(ret, m); m_params(sig_, x.flags & F_ELLIPSIS, m); c('Z');
     }
