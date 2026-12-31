@@ -170,18 +170,28 @@ struct Core {
     HD void full(u32 what) const { a_cas(D->cnt + C_FULL, 0, what + 1); }
 
     // Each table: 0 is empty, BUSY means another thread is adding this entry right now.
+    // On Pascal and older (no independent thread scheduling) a lane must not spin in a
+    // separate BUSY loop while the lane that owns the slot is still inside make(): the
+    // warp-cooperative retry loop below lets every lane advance to the next iteration so
+    // the owner can store its id and waiting lanes can observe it.
     static constexpr u32 BUSY = 0xFFFFFFFFu;
     template <class Same, class Make> HD u32 intern(u32* table, u64 h, Same same, Make make) const {
-        for (u32 s = slot(h) & D->mask;; s = (s + 1) & D->mask) {
+        u32 s = slot(h) & D->mask;
+        u32 id = 0;
+        bool done = false;
+        while (!done) {
             u32 v = a_load(table + s);
             if (!v) {
                 v = a_cas(table + s, 0, BUSY);
-                if (!v) { u32 id = make(); a_store(table + s, id); return id; }
+                if (!v) { id = make(); a_store(table + s, id); done = true; }
             }
-            while (v == BUSY) v = a_load(table + s);
-            a_fence();
-            if (same(v)) return v;
+            if (!done && v != BUSY) {
+                a_fence();
+                if (same(v)) { id = v; done = true; }
+                else s = (s + 1) & D->mask;
+            }
         }
+        return id;
     }
     NI u32 mk(const Type& n) const {
         u64 h = mix(mix(mix(mix(mix(n.k, n.a), n.n), n.own), n.list), (u64)n.val);

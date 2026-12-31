@@ -42,13 +42,14 @@ struct Machine { // memory and parallel loops on either processor
         memcpy(to, from, n * sizeof(T));
     }
     template <class T> std::vector<T> read(const T* from, size_t n) const { std::vector<T> v(n); if (n) get(v.data(), from, n); return v; }
-    // most: how many threads may run at the same time
-    template <class F> void each(u32 n, F f, u32 most = ~31u) const {
+    // most: how many threads may run at the same time.
+    // lockfree: the pass uses no Core::intern BUSY waits, so any number of lanes may share a warp.
+    template <class F> void each(u32 n, F f, u32 most = ~31u, bool lockfree = false) const {
         if (!n) return;
 #ifdef __CUDACC__
         if (!cpu) {
-            // sm_61 and older lack Independent Thread Scheduling: keep one thread per warp so the
-            // BUSY spin in Core::intern can never deadlock against another lane of the same warp.
+            // sm_61 and older lack Independent Thread Scheduling: passes that may wait on a
+            // BUSY slot in Core::intern keep one thread per warp; lock-free passes can fill blocks.
             static int block = 0;
             if (!block) {
                 int dev = 0, major = 0;
@@ -56,9 +57,10 @@ struct Machine { // memory and parallel loops on either processor
                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
                 block = (major >= 7) ? 32 : 1;
             }
+            const int use_block = lockfree ? 128 : block;
             for (u32 at = 0; at < n; at += most) {
                 const u32 k = n - at < most ? n - at : most;
-                k_run<<<(k + block - 1) / block, block>>>(f, at, at + k);
+                k_run<<<(k + use_block - 1) / use_block, use_block>>>(f, at, at + k);
                 const cudaError_t e = cudaDeviceSynchronize();
                 if (e != cudaSuccess) { fprintf(stderr, "%s in %s, %u threads\n", cudaGetErrorString(e), typeid(F).name(), k); fflush(stderr); _Exit(9); }
                 if (k < most) break;
@@ -160,6 +162,14 @@ struct DepthJob { Db* D; Out O; const u32* which; u32* changed; HD void operator
 struct Equal { const u32* p; u32 v; HD bool operator()(u32 i) const { return p[i] == v; } };
 struct NotZero { const u32* p; HD bool operator()(u32 i) const { return p[i] != 0; } };
 
+#ifndef __CUDA_ARCH__
+struct HostDbCopy { // host mirror of the GPU database for the host-only Direct IR lowering pass
+    Db db{};
+    std::vector<void*> blocks;
+    ~HostDbCopy() { for (void* p : blocks) free(p); }
+};
+#endif
+
 struct Front {
     u32 waves = 0, show = 12, stack = 0; // show: most messages to print; stack: for tests, how much of the stack may be used
     bool export_all = false; // library/TU mode: also emit out-of-line class member definitions and static member variables
@@ -216,7 +226,7 @@ struct Front {
         std::vector<LexState> in(n), out; std::vector<u32> todo(n), cnt; for (u32 i = 0; i < n; i++) { in[i] = { start[i], ~0u, 0, 0, 0, 0, 0, 0, 0 }; todo[i] = i; }
         u32 *ds = m.alloc<u32>(n + 1), *dw = m.alloc<u32>(n), *dc = m.alloc<u32>(n); LexState *di = m.alloc<LexState>(n), *dout = m.alloc<LexState>(n); m.put(ds, start.data(), n + 1);
         while (!todo.empty()) {
-            m.put(di, in.data(), n); m.put(dw, todo.data(), todo.size()); m.each((u32)todo.size(), LexJob{ d, dw, ds, di, dout, dc, false }); out = m.read(dout, n); cnt = m.read(dc, n); todo.clear();
+            m.put(di, in.data(), n); m.put(dw, todo.data(), todo.size()); m.each((u32)todo.size(), LexJob{ d, dw, ds, di, dout, dc, false }, ~31u, true); out = m.read(dout, n); cnt = m.read(dc, n); todo.clear();
             for (u32 i = 1; i < n; i++) {
                 LexState w = out[i - 1]; if (w.pos < start[i]) w.pos = start[i]; if (w.end != w.pos) w.end = ~0u;
                 if (w.pos == in[i].pos && w.end == in[i].end && w.al == in[i].al && w.attr == in[i].attr && w.alv == in[i].alv && w.pack == in[i].pack && w.pd == in[i].pd && w.dl == in[i].dl && w.pst == in[i].pst) continue;
@@ -225,15 +235,15 @@ struct Front {
             m.put(dout, out.data(), n); m.put(dc, cnt.data(), n);
         }
         u32 k = 1; for (u32 i = 0; i < n; i++) { const u32 c = cnt[i]; cnt[i] = k; k += c; } m.put(dc, cnt.data(), n); m.put(di, in.data(), n); // token 0 is unused, so 0 can mean "none"
-        h.ntok = k; h.cap_tok = k + 1; h.tok = m.alloc<Tok>(h.cap_tok); m.put(d, &h, 1); Tok z{}; z.kind = T_EOF; m.put(h.tok, &z, 1); z.off = h.nsrc; m.put(h.tok + k, &z, 1); m.each(n, LexJob{ d, dw, ds, di, dout, dc, true });
+        h.ntok = k; h.cap_tok = k + 1; h.tok = m.alloc<Tok>(h.cap_tok); m.put(d, &h, 1); Tok z{}; z.kind = T_EOF; m.put(h.tok, &z, 1); z.off = h.nsrc; m.put(h.tok + k, &z, 1); m.each(n, LexJob{ d, dw, ds, di, dout, dc, true }, ~31u, true);
         return brackets();
     }
     bool brackets() {
-        const u32 n = h.ntok; u32 *depth = m.alloc<u32>(n + 1), *open = m.alloc<u32>(n), *shut = m.alloc<u32>(n); m.each(n, DepthOf{ d, depth }); const u32 left = m.sum(depth, n), no = m.pick(n, open, IsBracket{ d, 1 }), ns = m.pick(n, shut, IsBracket{ d, -1 });
-        u32 *ko = m.alloc<u32>(no), *ks = m.alloc<u32>(ns); m.each(no, KeyOf{ depth, open, ko, 0 }); m.each(ns, KeyOf{ depth, shut, ks, 1 }); m.sort(ko, open, no); m.sort(ks, shut, ns);
+        const u32 n = h.ntok; u32 *depth = m.alloc<u32>(n + 1), *open = m.alloc<u32>(n), *shut = m.alloc<u32>(n); m.each(n, DepthOf{ d, depth }, ~31u, true); const u32 left = m.sum(depth, n), no = m.pick(n, open, IsBracket{ d, 1 }), ns = m.pick(n, shut, IsBracket{ d, -1 });
+        u32 *ko = m.alloc<u32>(no), *ks = m.alloc<u32>(ns); m.each(no, KeyOf{ depth, open, ko, 0 }, ~31u, true); m.each(ns, KeyOf{ depth, shut, ks, 1 }, ~31u, true); m.sort(ko, open, no); m.sort(ks, shut, ns);
         const u32 most = ns ? m.read(ks + ns - 1, 1)[0] : 0; // more than 2^31: a ')' without a '('
         if (left || most >> 31) { std::vector<u32> st; const std::vector<Tok> t = m.read(h.tok, n); for (u32 i = 0; i < n; i++) { const int b = bracket(t[i]); if (b > 0) st.push_back(i); else if (b < 0) { if (st.empty()) { set(C_ERR, i); break; } st.pop_back(); } } if (!count(C_ERR)) set(C_ERR, st.back()); return ok("this bracket has no partner"); }
-        m.each(no, PairUp{ d, open, shut }); m.each(n, Around{ d, depth, ko, open, no }); return true;
+        m.each(no, PairUp{ d, open, shut }, ~31u, true); m.each(n, Around{ d, depth, ko, open, no }, ~31u, true); return true;
     }
     u64 checksum() const { u64 c = FNV0; for (const Tok& t : m.read(h.tok, h.ntok + 1)) for (u64 v : { t.h, (u64)t.off << 32 | t.len, (u64)t.match << 32 | t.encl, (u64)t.kind << 8 | t.adj, (u64)t.pack << 16 | (u64)t.align << 24 | (u64)t.attr << 32 }) c = mix(c, v); return c; } // of all tokens, to compare the GPU with the CPU
     // One wave per nesting level of namespaces; one thread per declaration.
@@ -314,10 +324,12 @@ struct Front {
             i = z + 1;
         }
         const std::string main_file = marks.empty() ? std::string() : (marks[0].pos == 0 ? marks[0].name : file);
+        std::vector<Tok> host_tok;
+        if (!m.cpu && !marks.empty()) host_tok = m.read(h.tok, (size_t)h.ntok + 1);
         auto in_main_file = [&](u32 tok) -> bool {
             if (marks.empty()) return true;
-            Tok t; m.get(&t, h.tok + tok, 1);
-            auto it = std::upper_bound(marks.begin(), marks.end(), (size_t)t.off, [](size_t off, const FileMark& a) { return off < a.pos; });
+            const size_t off = m.cpu ? h.tok[tok].off : host_tok[tok].off;
+            auto it = std::upper_bound(marks.begin(), marks.end(), off, [](size_t off, const FileMark& a) { return off < a.pos; });
             if (it == marks.begin()) return true;
             --it; return it->name == main_file;
         };
@@ -327,7 +339,14 @@ struct Front {
         }
         const bool lib = !mn; // library/TU mode: emit all externally visible definitions without main
         if (lib && export_all) { // also emit out-of-line member definitions and static member variables defined in this TU
-            Core cx; cx.D = d;
+#ifndef __CUDA_ARCH__
+            HostDbCopy hc;
+            Db* hd = host_copy(hc);
+            const u32 old_type = hd->cnt[C_TYPE];
+#else
+            Db* hd = d;
+#endif
+            Core cx; cx.D = hd;
             auto outer_is_name = [&](u32 name, u64 h) -> bool {
                 u32 q = name; if (cx.isp(q - 1, '~')) q--; if (!cx.isp(q - 1, COLONS)) return false; q -= 2;
                 if (cx.isp(q, '>')) { int k = 0; for (;; q--) { if (cx.isp(q, '>')) k++; else if (cx.isp(q, '<') && !--k) { q--; break; } } }
@@ -362,6 +381,13 @@ struct Front {
                     seeded[(u32)mi] = 1; seed.push_back(n);
                 }
             }
+#ifndef __CUDA_ARCH__
+            if (!m.cpu && hd->cnt[C_TYPE] != old_type) { // classes interned on the host copy must exist in the GPU tables too
+                m.put(h.type, hd->type, hd->cnt[C_TYPE]);
+                m.put(h.types, hd->types, h.mask + 1);
+                m.put(h.cnt, hd->cnt, C_N);
+            }
+#endif
         }
         const u32 ns = (u32)seed.size();
         { Inst* p = m.alloc<Inst>(ns); m.put(p, seed.data(), ns); Db* D = d; m.each(ns - 1, [=] HDL (u32 i) { Core x; x.D = D; const Inst& n = p[i + 1]; x.mkinst(n.ent, n.cls, n.args); }); }
@@ -393,4 +419,58 @@ struct Front {
         u32* w = m.alloc<u32>(broken.size()); Note* o = m.alloc<Note>(broken.size()); m.put(w, broken.data(), broken.size()); m.each((u32)broken.size(), ErrJob{ d, w, o }); std::vector<Note> r = m.read(o, broken.size());
         for (u32 i = 0; i < r.size() && i < show; i++) { if (in[broken[i]].status == I_NEW) { r[i].tok = r[i].of; strcpy(r[i].msg, "this depends on itself, or templates nested too deeply"); } tell(r[i], r[i].msg); } return false;
     }
+#ifndef __CUDA_ARCH__
+    Db* host_copy(HostDbCopy& out) const {
+        if (m.cpu) return d;
+        out.db = h;
+        const u32 s = h.mask + 1;
+        const std::vector<u32> cnts = m.read(h.cnt, C_N);
+        auto reserve = [&](size_t bytes) -> void* {
+            void* p = malloc(bytes ? bytes : 1);
+            if (!p) { fprintf(stderr, "out of memory copying the front end database\n"); exit(9); }
+            out.blocks.push_back(p);
+            return p;
+        };
+        auto copy_buf = [&](const auto* src, size_t n) {
+            using T = typename std::remove_cv<typename std::remove_pointer<decltype(src)>::type>::type;
+            T* dst = (T*)reserve(n * sizeof(T));
+            if (n) m.get(dst, src, n);
+            return dst;
+        };
+        out.db.src = copy_buf(h.src, text.size());
+        out.db.tok = copy_buf(h.tok, (size_t)h.ntok + 1);
+        out.db.ent = (Ent*)reserve((size_t)h.cap_ent * sizeof(Ent));
+        if (cnts[C_ENT]) m.get(out.db.ent, h.ent, cnts[C_ENT]);
+        out.db.tpar = (TPar*)reserve((size_t)h.cap_tpar * sizeof(TPar));
+        if (cnts[C_TPAR]) m.get(out.db.tpar, h.tpar, cnts[C_TPAR]);
+        out.db.par = (Par*)reserve((size_t)h.cap_par * sizeof(Par));
+        if (cnts[C_PAR]) m.get(out.db.par, h.par, cnts[C_PAR]);
+        out.db.names = copy_buf(h.names, s);
+        out.db.type = (Type*)reserve((size_t)h.cap_type * sizeof(Type));
+        if (cnts[C_TYPE]) m.get(out.db.type, h.type, cnts[C_TYPE]);
+        out.db.types = copy_buf(h.types, s);
+        out.db.list = (u32*)reserve((size_t)h.cap_list * sizeof(u32));
+        if (cnts[C_LIST]) m.get(out.db.list, h.list, cnts[C_LIST]);
+        out.db.lists = copy_buf(h.lists, s);
+        out.db.inst = (Inst*)reserve((size_t)h.cap_inst * sizeof(Inst));
+        if (cnts[C_INST]) m.get(out.db.inst, h.inst, cnts[C_INST]);
+        out.db.insts = copy_buf(h.insts, s);
+        out.db.sel = (u32*)reserve((size_t)h.cap_type * sizeof(u32));
+        if (cnts[C_TYPE]) m.get(out.db.sel, h.sel, cnts[C_TYPE]);
+        out.db.selargs = (u32*)reserve((size_t)h.cap_type * sizeof(u32));
+        if (cnts[C_TYPE]) m.get(out.db.selargs, h.selargs, cnts[C_TYPE]);
+        out.db.memo = (Memo*)reserve((size_t)h.cap_memo * sizeof(Memo));
+        if (cnts[C_MEMO]) m.get(out.db.memo, h.memo, cnts[C_MEMO]);
+        out.db.memos = copy_buf(h.memos, s);
+        out.db.node = (Node*)reserve((size_t)h.cap_node * sizeof(Node));
+        if (cnts[C_NODE]) m.get(out.db.node, h.node, cnts[C_NODE]);
+        out.db.cnt = (u32*)reserve((size_t)C_N * sizeof(u32));
+        memcpy(out.db.cnt, cnts.data(), (size_t)C_N * sizeof(u32));
+        out.db.rooms = 1;
+        out.db.room_size = 4 * ROOM;
+        out.db.room = (char*)reserve(out.db.room_size);
+        memset(out.db.room, 0, out.db.room_size);
+        return &out.db;
+    }
+#endif
 };

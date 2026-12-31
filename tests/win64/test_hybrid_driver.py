@@ -68,6 +68,9 @@ def main():
         if mode == "fail_generic":
             sys.stderr.write("error: internal gpu2exe failure\n")
             return 1
+        if gcfg.get("fail_from_ir") and "--from-ir" in argv:
+            sys.stderr.write("gpu2exe: fake from-ir failure\n")
+            return 1
         fail_names = [str(x).lower() for x in gcfg.get("fail_names", [])]
         if fail_names:
             bad = None
@@ -104,7 +107,7 @@ def main():
             write_coff(out)
         return 0
 
-    if name == "front":
+    if name in ("front", "front_gpu"):
         if mode == "fail_parse":
             sys.stderr.write("fake.cpp:1: error: expected `;`\n")
             return 1
@@ -163,7 +166,7 @@ class Harness:
         self.base = base
         self.tools = base / "tools"
         self.tools.mkdir()
-        for name in ("gpu2exe", "front", "cl"):
+        for name in ("gpu2exe", "front", "front_gpu", "cl"):
             (self.tools / (name + ".py")).write_text(FAKE_TOOL, encoding="utf-8")
         self.log = base / "fake_log.jsonl"
         self.config = base / "fake_config.json"
@@ -226,6 +229,7 @@ class Harness:
             cmd += [
                 "--gpu2exe", str(self.tools / "gpu2exe.py"),
                 "--front", str(self.tools / "front.py"),
+                "--front-gpu", str(self.tools / "front_gpu.py"),
                 "--cl", str(self.tools / "cl.py"),
             ]
         if state is not None:
@@ -690,6 +694,125 @@ def main():
               and len(cl) == 2 and all("/P" in c["argv"] or "/c" in c["argv"] for c in cl)
               and len(recs) == 1 and recs[0]["route"] == "msvc_fallback"
               and recs[0]["reason"] == "front_c_too_large", (r.returncode, r.stderr, recs, cl))
+
+        # 20. GPU front with Direct IR uses --ir-bundle without --cpu and gpu2exe --from-ir.
+        work = make_work(base, "gpu_front_ir")
+        (work / "gf.cpp").write_text("int gf() { return 21; }\n", encoding="utf-8")
+        obj = work / "gf.obj"
+        state = base / "gpu_front_ir.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(obj), "/std:c++20", "gf.cpp"],
+                      {}, driver_opts=["--gpu-front", "--direct-ir"])
+        fg = h.calls("front_gpu")
+        fc = h.calls("front")
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        fga = fg[0]["argv"] if fg else []
+        gga = gpu[0]["argv"] if gpu else []
+        check("GPU front Direct IR succeeds on GPU",
+              r.returncode == 0 and obj.is_file() and len(fg) == 1 and len(fc) == 0
+              and len(gpu) == 1 and recs and recs[0]["route"] == "gpu_direct_ir",
+              (r.returncode, r.stderr, recs, fg, gpu))
+        check("GPU front Direct IR uses non-CPU front and --from-ir",
+              "--cpu" not in fga and "--export-all" in fga and "--ir-bundle" in fga
+              and fga[-1].endswith(".i")
+              and "-c" in gga and "--from-ir" in gga and "-o" in gga,
+              (fga, gga))
+
+        # 21. GPU front IR gaps fall back to CPU front C emission, not MSVC.
+        work = make_work(base, "gpu_front_ir_gap")
+        (work / "gap.cpp").write_text("int gap() { return 22; }\n", encoding="utf-8")
+        obj = work / "gap.obj"
+        state = base / "gpu_front_ir_gap.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(obj), "/std:c++20", "gap.cpp"],
+                      {"front_gpu": {"mode": "ir_gap"}},
+                      driver_opts=["--gpu-front", "--direct-ir"])
+        fg = h.calls("front_gpu")
+        fc = h.calls("front")
+        gpu = h.calls("gpu2exe")
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        fca = fc[0]["argv"] if fc else []
+        gga = gpu[0]["argv"] if gpu else []
+        check("GPU front IR gap falls back to CPU front C output",
+              r.returncode == 0 and obj.is_file() and len(fg) == 1 and len(fc) == 1
+              and len(gpu) == 1 and len(cl) == 1
+              and recs and recs[0]["route"] == "gpu_cpp"
+              and recs[0].get("front_fallback") == "front_ir_gap",
+              (r.returncode, r.stderr, recs, fg, fc, gpu, cl))
+        check("GPU front fallback invokes CPU front C path and gpu2exe -c",
+              "--cpu" in fca and "--all" in fca and "--export-all" in fca
+              and fca[-1].endswith(".c")
+              and "-c" in gga and "--from-ir" not in gga
+              and any(a.endswith(".c") for a in gga), (fca, gga))
+
+        # 22. gpu2exe --from-ir failure also falls back to CPU front C emission.
+        work = make_work(base, "gpu_front_ir_gpu_fb")
+        (work / "gfb.cpp").write_text("int gfb() { return 23; }\n", encoding="utf-8")
+        obj = work / "gfb.obj"
+        state = base / "gpu_front_ir_gpu_fb.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(obj), "/std:c++20", "gfb.cpp"],
+                      {"gpu2exe": {"fail_from_ir": True}},
+                      driver_opts=["--gpu-front", "--direct-ir"])
+        fg = h.calls("front_gpu")
+        fc = h.calls("front")
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        check("gpu2exe --from-ir failure falls back to CPU front C + gpu2exe -c",
+              r.returncode == 0 and obj.is_file() and len(fg) == 1 and len(fc) == 1
+              and len(gpu) == 2 and any("--from-ir" in g["argv"] for g in gpu)
+              and any("--from-ir" not in g["argv"] and any(a.endswith(".c") for a in g["argv"])
+                      for g in gpu)
+              and recs and recs[0]["route"] == "gpu_cpp"
+              and recs[0].get("front_fallback") == "gpu2exe_failed",
+              (r.returncode, r.stderr, recs, fg, fc, gpu))
+
+        # 23. Parallel multi-source GPU front Direct IR path.
+        work = make_work(base, "batch_gpu_front_ir")
+        for name in ("gf1.cpp", "gf2.cpp"):
+            (work / name).write_text("int %s() { return 24; }\n" % name[:-4], encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "batch_gpu_front_ir.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       "gf1.cpp", "gf2.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--gpu-front", "--direct-ir"])
+        fg = h.calls("front_gpu")
+        fc = h.calls("front")
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        check("Parallel GPU front Direct IR succeeds for all TUs",
+              r.returncode == 0 and len(recs) == 2 and len(fg) == 2 and len(fc) == 0
+              and len(gpu) == 2 and all(rec["route"] == "gpu_direct_ir" for rec in recs)
+              and all((outdir / (n + ".obj")).is_file() for n in ("gf1", "gf2")),
+              (r.returncode, r.stderr, recs, fg, gpu))
+
+        # 24. Parallel GPU front IR gap fallback to CPU front C batch.
+        work = make_work(base, "batch_gpu_front_gap")
+        for name in ("gp1.cpp", "gp2.cpp"):
+            (work / name).write_text("int %s() { return 25; }\n" % name[:-4], encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "batch_gpu_front_gap.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       "gp1.cpp", "gp2.cpp"],
+                      {"front_gpu": {"mode": "ir_gap"}},
+                      driver_opts=["--jobs", "2", "--gpu-front", "--direct-ir"])
+        fg = h.calls("front_gpu")
+        fc = h.calls("front")
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        check("Parallel GPU front IR gap falls back to CPU front C batch",
+              r.returncode == 0 and len(recs) == 2 and len(fg) == 2 and len(fc) == 2
+              and len(gpu) >= 1 and all("--outdir" in g["argv"] for g in gpu)
+              and all(rec["route"] == "gpu_cpp" and rec.get("front_fallback") == "front_ir_gap"
+                      for rec in recs)
+              and all((outdir / (n + ".obj")).is_file() for n in ("gp1", "gp2")),
+              (r.returncode, r.stderr, recs, fg, fc, gpu))
 
     failed = 0
     for name, ok, detail in results:

@@ -1,6 +1,7 @@
 // C++ front end: turns C++ into C, on the GPU. See README.md.
 #include "front/main.cuh"
 #include "front/to_ir.cuh"
+#ifndef __CUDA_ARCH__
 int main(int ac, char** av) {
     Front f{}; std::vector<const char*> a; bool tokens = false, ir = false, ir_bundle = false; const char* bundle_path = nullptr;
     for (int i = 1; i < ac; i++) if (!strcmp(av[i], "--cpu")) f.m.cpu = true; else if (!strcmp(av[i], "--stack") && i + 1 < ac) f.stack = (u32)atoi(av[++i]); else if (!strcmp(av[i], "--order") && i + 1 < ac) f.m.order = atoi(av[++i]); else if (!strcmp(av[i], "--all")) f.show = ~0u; else if (!strcmp(av[i], "--export-all")) f.export_all = true; else if (!strcmp(av[i], "--tokens")) tokens = true; else if (!strcmp(av[i], "--ir")) ir = true; else if (!strcmp(av[i], "--ir-bundle") && i + 1 < ac) { ir_bundle = true; bundle_path = av[++i]; } else a.push_back(av[i]);
@@ -16,7 +17,8 @@ int main(int ac, char** av) {
     const double t2 = now();
     if (ir_bundle) {
         std::string c; if (!f.compile(c)) return 1;
-        toir::ToIr lower; toir::JsonReport rep = lower.lower_all(f.d);
+        HostDbCopy hc; Db* hd = f.host_copy(hc);
+        toir::ToIr lower; toir::JsonReport rep = lower.lower_all(hd);
         if (rep.functions_with_gap || rep.validation_errors) {
             fprintf(stderr, "ir-bundle: %u lowering gap(s), %u validation error(s)\n", rep.functions_with_gap, rep.validation_errors);
             return 1;
@@ -30,7 +32,8 @@ int main(int ac, char** av) {
     }
     if (ir) {
         std::string c; if (!f.compile(c)) return 1;
-        toir::ToIr lower; std::string report = toir::ToIr::to_json(lower.lower_all(f.d));
+        HostDbCopy hc; Db* hd = f.host_copy(hc);
+        toir::ToIr lower; std::string report = toir::ToIr::to_json(lower.lower_all(hd));
         fwrite(report.data(), 1, report.size(), stdout); fputc('\n', stdout);
         return 0;
     }
@@ -45,3 +48,4 @@ int main(int ac, char** av) {
     printf("%u static_asserts hold, %u fail, %u not understood, in %.1f ms | %u types, %u waves\n", good, wrong, open, now() - t3, f.count(C_TYPE), f.waves);
     return !fine;
 }
+#endif // !__CUDA_ARCH__
