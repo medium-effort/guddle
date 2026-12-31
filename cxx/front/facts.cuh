@@ -24,13 +24,24 @@
     // Only the compiler's own version of this member function, in the class and everything in it? which: F_DTOR, F_CTOR (default) or 0 (copying)
     NI bool trivial(u32 t, u32 which) {
         while (ty(nocv(t)).k == K_ARR) t = ty(nocv(t)).a; if (isref(t)) return which != F_CTOR; if (is_scalar(t)) return true; const i32 d = def_of(t); if (d < 0 || ((which != F_DTOR || has_vbases(t)) && poly(t)) || has_vbases(t)) return false;
+        bool any_ctor = false, default_ctor = false;
         for (i32 m = en(d).child; m >= 0; m = en(m).sib) {
             const Ent& e = en(m); if (e.kind == E_VAR && !(e.flags & F_STATIC)) { if (which == F_CTOR && e.init) return false; const u32 f = var_type({ N_ENT, 0, m, nocv(t), 0 }); if (!f || !trivial(f, which)) return false; continue; }
-            if (which == F_DTOR && e.kind == E_FUNC && (e.flags & F_DTOR) && (e.flags & F_VIRTUAL)) return false;
-            if (e.kind != E_FUNC || (e.flags & F_DEFAULTED)) continue;
-            if (which == F_DTOR && (e.flags & F_DTOR)) return false; if (which == F_CTOR && (e.flags & F_CTOR)) return false;
+            if (e.kind != E_FUNC) continue;
+            if (which == F_CTOR && (e.flags & F_CTOR)) {
+                any_ctor = true;
+                if (!(e.flags & F_TEMPLATE) && kind_of(m, nocv(t)) == SP_CTOR) {
+                    default_ctor = true;
+                    if (!(e.flags & F_DEFAULTED)) return false;
+                }
+                continue;
+            }
+            if (which == F_DTOR && (e.flags & F_DTOR) && (e.flags & F_VIRTUAL)) return false;
+            if (e.flags & F_DEFAULTED) continue;
+            if (which == F_DTOR && (e.flags & F_DTOR)) return false;
             if (!which && !(e.flags & F_TEMPLATE) && e.npar >= 1 && ((e.flags & F_CTOR) || e.h == h_oper('=')) && !(e.flags & F_DELETED)) { Scope s{ -1, 0, nocv(t), e.ns }; u32 p = D->par[e.par0].ts, nm = 0; u32 x = specs(p, s); if (x) x = declarator(p, x, s, nm); if (x && nocv(noref(x)) == nocv(t)) return false; }
         }
+        if (which == F_CTOR && any_ctor && !default_ctor) return false;
         u32 b[8]; const u32 n = bases(nocv(t), b); for (u32 i = 0; i < n; i++) if (!trivial(b[i], which)) return false; return true;
     }
     // MSVC x64 returns a class value through a hidden sret pointer when it is non-trivial/non-POD
