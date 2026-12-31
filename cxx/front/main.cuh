@@ -337,9 +337,24 @@ struct Front {
             const std::string* fn = tok_file(tok);
             return !fn || *fn == main_file;
         };
+        auto dir_norm = [](const std::string& s) {
+            std::string r;
+            for (char ch : s) {
+                char x = (ch == '\\' || ch == '/') ? '/' : (char)(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
+                if (x == '/' && !r.empty() && r.back() == '/') continue;
+                r.push_back(x);
+            }
+            const size_t p = r.find_last_of('/');
+            return p == std::string::npos ? std::string() : r.substr(0, p);
+        };
+        auto ends_dir = [](const std::string& a, const std::string& b) {
+            if (a.size() < b.size() || a.compare(a.size() - b.size(), b.size(), b) != 0) return false;
+            return a.size() == b.size() || a[a.size() - b.size() - 1] == '/';
+        };
         auto same_dir = [&](const std::string& name) -> bool {
-            const size_t a = name.find_last_of("\\/"), b = main_file.find_last_of("\\/");
-            return a != std::string::npos && a == b && name.compare(0, a, main_file, 0, b) == 0;
+            const std::string a = dir_norm(name), b = dir_norm(main_file);
+            if (a.empty() || b.empty()) return false;
+            return ends_dir(a, b) || ends_dir(b, a);
         };
         std::vector<u32> host_main_ent(e.size(), 0);
         for (u32 i = 0; i < e.size(); i++) {
