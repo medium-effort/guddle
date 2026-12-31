@@ -24,6 +24,9 @@
   Rebuild just these units (e.g. main,host_coff) and link with the existing objects of the
   others. For quick host-side changes; run a normal build before relying on the result.
 
+.PARAMETER List
+  Only shows which units would be built.
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 #>
@@ -32,7 +35,8 @@ param(
     [switch]$Clean,
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
     [string]$BuildDir = "build",
-    [string[]]$Only
+    [string[]]$Only,
+    [switch]$List
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -111,35 +115,62 @@ $units = @(
     @{ name = "host_info"; ext = ".cpp"; flags = @("-O2", "-DGPU2EXE_BUILT_FOR=$($Arch -join '/')") }
 )
 
-# Any header change rebuilds every unit.
-$hdrTime = (Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", ".hpp" } |
-            Measure-Object -Property LastWriteTime -Maximum).Maximum
+# Next to each object file, <name>.made_from says what it was made from: the contents of its source file and of every header
+# that one includes, also through other headers, the compilers and the options. If that is still the same, it is not built again.
+# Contents, not times: this also notices a file that was saved during a build, and other graphics cards than last time.
+$headers = @(Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", ".hpp" } | ForEach-Object { $_.Name })
+$sources = @{}
+function Read-SourceFile([string]$name) {
+    if (-not $sources.ContainsKey($name)) {
+        $path = Join-Path $src $name
+        $includes = @()
+        foreach ($m in [regex]::Matches([IO.File]::ReadAllText($path), '(?m)^[ \t]*#[ \t]*include[ \t]*(["<])([^">\r\n]+)[">]')) {
+            $file = $m.Groups[2].Value
+            if ($headers -contains $file) { $includes += $file }
+            elseif ($m.Groups[1].Value -eq '"') { $includes += $headers } # not found: rather too many than too few
+        }
+        $sources[$name] = @{ hash = (Get-FileHash $path -Algorithm SHA256).Hash; includes = $includes }
+    }
+    $sources[$name]
+}
+function Get-MadeFrom([string]$file, [string[]]$options) {
+    $found = @($file)
+    for ($i = 0; $i -lt $found.Count; $i++) {
+        foreach ($h in (Read-SourceFile $found[$i]).includes) { if ($found -notcontains $h) { $found += $h } }
+    }
+    $lines = @("$nvcc, $((Get-Command cl.exe).Source)", "$options $env:NVCC_PREPEND_FLAGS $env:NVCC_APPEND_FLAGS")
+    ($lines + @($found | Sort-Object | ForEach-Object { "$((Read-SourceFile $_).hash) $_" })) -join "`n"
+}
 
 $procs = @()
 foreach ($u in $units) {
     $cu = Join-Path $src "$($u.name)$(if ($u.ext) { $u.ext } else { ".cu" })"
     $obj = Join-Path $build "$($u.name).obj"
     $log = Join-Path $build "$($u.name).log"
+    $stamp = Join-Path $build "$($u.name).made_from"
+    $madeFrom = Get-MadeFrom (Split-Path -Leaf $cu) ($common + $u.flags)
     if ($Only) { if ($Only -notcontains $u.name) { continue } }
-    elseif (-not $Clean -and (Test-Path $obj)) {
-        $ot = (Get-Item $obj).LastWriteTime
-        if ($ot -gt (Get-Item $cu).LastWriteTime -and $ot -gt $hdrTime) { Write-Host "  up to date: $($u.name)"; continue }
+    elseif (-not $Clean -and (Test-Path $obj) -and (Test-Path $stamp) -and [IO.File]::ReadAllText($stamp) -ceq $madeFrom) {
+        Write-Host "  up to date: $($u.name)"; continue
     }
+    if ($List) { Write-Host "  to build:   $($u.name)"; continue }
+    if (Test-Path $stamp) { Remove-Item $stamp } # comes back when this unit is done
     # Only the file name, not its path: it ends up in error messages, and nobody else needs the folders of this computer.
     $nvArgs = @($common + $u.flags + @("-c", (Split-Path -Leaf $cu), "-o", "`"$obj`""))
     Write-Host "  compiling:  $($u.name)"
     $p = Start-Process -FilePath $nvcc -ArgumentList $nvArgs -WorkingDirectory $src -NoNewWindow -PassThru `
                        -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $null = $p.Handle  # Windows PowerShell 5.1 only reports ExitCode if the handle was opened early
-    $procs += @{ name = $u.name; log = $log; p = $p }
+    $procs += @{ name = $u.name; log = $log; p = $p; stamp = $stamp; madeFrom = $madeFrom }
 }
+if ($List) { return }
 
 $failed = @()
 foreach ($e in $procs) {
     $e.p.WaitForExit()
     $out = @(Get-Content $e.log -ErrorAction SilentlyContinue) + @(Get-Content "$($e.log).err" -ErrorAction SilentlyContinue)
     $out | Where-Object { $_ -match "error|warning" } | Select-Object -First 40 | ForEach-Object { Write-Host "    [$($e.name)] $_" }
-    if ($e.p.ExitCode -ne 0) { $failed += $e.name }
+    if ($e.p.ExitCode -ne 0) { $failed += $e.name } else { [IO.File]::WriteAllText($e.stamp, $e.madeFrom) }
 }
 if ($failed.Count -gt 0) { throw "Compilation failed: $($failed -join ', ') (full logs in build\*.log)" }
 

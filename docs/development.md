@@ -20,7 +20,9 @@ gpucc's documentation of the original design is in [upstream](upstream/README.md
 | `host_info.cpp` | `--info`: details of the computer, for reports | seconds |
 | `host_coff.cpp`, `host_link.cpp`, `host_asm_emit.hpp` | object files, linking, inline assembly | seconds |
 
-These are the times of one part on its own. All of them compile at the same time, and a full build takes about 2 minutes. To rebuild only some of them:
+These are the times of one part on its own. All of them compile at the same time, and a full build takes about 2 minutes.
+The script builds only the parts whose source file, headers, options or compilers changed since the last time; `-List` shows
+which ones, without building, and `-Clean` builds everything. To choose the parts yourself:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only optimize,main"
@@ -29,8 +31,7 @@ powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only o
 `-Arch sm_75,sm_86,sm_120` makes one program for RTX 20 to 50 cards. `scripts/package_release.ps1` does that and packs a zip
 that works without the CUDA Toolkit.
 
-`-Only` does not notice changed headers. `gpu_ir.cuh` and `gpu_x86_enc.cuh` are used by `arch_d`, `read_decls`,
-`parse_to_ir_plain`, `parse_to_ir_asm`, `inline_calls` and `optimize`, `common.cuh` by all.
+With `-Only`, the other parts stay as they are, even if they are out of date. Run a build without it before the tests.
 
 ## CUDA settings that matter
 
