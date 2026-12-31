@@ -12,7 +12,7 @@
 
     struct Caps { u32 *what, *type; Val* from; u32 nw, nf; }; // the list of the type, and the fields
     NI void cap_item(Caps& c, u32 tok, u32 kind, u32 n) { if (c.nw >= MAXT) { err(tok, "too many captured variables"); return; } c.what[c.nw++] = mkval(K_ULLONG, (i64)((u64)tok | (u64)kind << 32 | (u64)n << 40)); }
-    NI void cap_field(Caps& c, const Val& v, u32 t, u32 at) { if (bad || !t) return; if (is_arr(t)) { err(at, "capturing a copy of an array is not supported yet"); return; } if (c.nf >= MAXT) { err(at, "too many captured variables"); return; } c.type[c.nf] = t; c.from[c.nf++] = v; }
+    NI void cap_field(Caps& c, const Val& v, u32 t, u32 at) { (void)at; if (bad || !t) return; if (c.nf >= MAXT) { err(at, "too many captured variables"); return; } c.type[c.nf] = t; c.from[c.nf++] = v; }
     NI void capture(Caps& c, u32 tok, u32 l, bool ref) { // variable l of the function around the lambda
         for (u32 i = LA_FIRST; i < c.nw; i++) { if (tk((u32)ty(c.what[i]).val).h == tk(tok).h && ty(c.what[i]).a == K_ULLONG) return; if ((ty(c.what[i]).val >> 32 & 3) >= CAP_KNOWN) i++; }
         if (nd(l).op == L_TYPE || nd(l).op == L_USE) { if (nd(l).op == L_USE && en((i32)nd(l).c).kind != E_ENUMR) return; cap_item(c, tok, CAP_TYPE, 0); if (!bad && c.nw < MAXT) c.what[c.nw++] = nd(l).op == L_USE ? mkval(K_UINT, nd(l).c) : nd(l).t; return; }
@@ -32,7 +32,7 @@
             q = r + (isp(r, ',') ? 1 : 0);
         }
         for (u32 q = body + 1; q < z && !bad; q++) if (isid(q) && !isp(q - 1, '.') && !isp(q - 1, ARROW) && !isp(q - 1, COLONS) && !isp(q + 1, COLONS)) { // names that are captured because they are used
-            const u32 l = find_local(tk(q).h); if (l && (nd(l).op == L_TYPE || nd(l).op == L_USE)) capture(c, q, l, false); if (!l || (nd(l).op != L_VAR && nd(l).op != L_PACK)) continue; const bool var = nd(l).op == L_VAR, st = var && (nd(l).c & LF_STATIC); if (def || st || (var && (nd(l).c & LF_KNOWN))) capture(c, q, l, def == '&' || st);
+            const u32 l = find_local(tk(q).h); if (l && (nd(l).op == L_TYPE || nd(l).op == L_USE)) capture(c, q, l, false); if (!l || (nd(l).op != L_VAR && nd(l).op != L_PACK)) continue; const bool var = nd(l).op == L_VAR, st = var && (nd(l).c & LF_STATIC); if (def || st || (var && (nd(l).c & (LF_KNOWN | LF_CONSTEXPR)))) capture(c, q, l, def == '&' || st);
         }
         if (bad) return none(); const u32 me_ = self && (with_this || def) ? self : 0; if (with_this && !self) { err(at, "`this` outside a member function"); return none(); } if (me_) cap_field(c, made(mk(K_PTR, self), 0, emit ? self_ptr() : 0), mk(K_PTR, self), at);
         const Name ce = in_ns(GLOBAL, H("__gpu2exe_caps"), true); if (ce.kind != N_TMPL || bad) { err(at, "internal error: lambda"); return none(); } const u32 ca = bind(ce.e, mklist(c.type, c.nf), 0, at); if (bad) return none(); const u32 caps = mk(K_CLASS, (u32)ce.e, 0, ca);

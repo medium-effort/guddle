@@ -117,7 +117,7 @@ enum Op : u32 {
     S_EXPR, S_IF, S_WHILE, S_DO, S_FOR, S_RET, S_BREAK, S_CONT, S_BLOCK, S_SWITCH, S_CASE, S_DEFAULT, S_LABEL, S_GOTO, S_ONCE /* a: L_VAR, b: statement run the first time */,
     L_VAR /* a: name, b: previous local, c: LocalFlags, d: number, e: next of all locals */, L_TYPE, L_NS /* using namespace. c: namespace */, L_USE /* using X::name. c: entity, d: class */, L_PACK /* c: how many, d: first element, linked by next */
 };
-enum LocalFlags : u32 { LF_BYPTR = 1 /* the variable holds the address */, LF_DTOR = 2, LF_KNOWN = 4 /* next: X_INT */, LF_STATIC = 8, LF_PARAM = 16, LF_MAYBE = 32 /* a flag says if it was built */ };
+enum LocalFlags : u32 { LF_BYPTR = 1 /* the variable holds the address */, LF_DTOR = 2, LF_KNOWN = 4 /* next: X_INT */, LF_STATIC = 8, LF_PARAM = 16, LF_MAYBE = 32 /* a flag says if it was built */, LF_CONSTEXPR = 64 };
 struct Node { u32 op, t, a, b, c, d, next, e; };
 
 enum Counter { C_ENT, C_TPAR, C_PAR, C_TYPE, C_LIST, C_INST, C_MEMO, C_NODE, C_ERR, C_FULL, C_N };

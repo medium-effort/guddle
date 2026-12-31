@@ -73,7 +73,7 @@
             const u32 h = node(X_HOLE, b); const u32 c = build(h, b, &v, 1, expl ? 1 : 3, at); return made(b, 0, node(X_INIT, b, c, h));
         }
         if (is_class(v.t)) { Pick k; if (conv_fn(v, to, &k, expl) < 0) { err(at, "this class cannot be converted to that type"); return none(); } return cvt(call_fn(k, &v, nullptr, 0, at, false), to, at); }
-        if (kb == K_VOID) return made(K_VOID, 0, node(X_CAST, K_VOID, value(v)));
+        if (kb == K_VOID) { const u32 n = is_class(v.t) && v.n && nd(v.n).op == X_INIT ? as_lvalue(v) : value(v); return made(K_VOID, 0, node(X_CAST, K_VOID, n)); }
         if (!expl && rank(v, b, false) < 0) { err(at, "this value cannot be converted to that type"); return none(); }
         if (kb == K_MEMPTR) { // null, or a pointer to a member of a base class
             const u32 m = nocv(v.t); const bool srcm = ty(m).k == K_MEMPTR; int d = rank(v, b, false); bool rev = false;
@@ -157,7 +157,7 @@
         if (bad) return 0; if (low()) return err(at, "nested too deeply"); const Type T = ty(nocv(t)); if (T.dep) return 0;
         if (isref(t)) { if (n != 1) return err(at, "a reference needs a value"); if (a[0].cat == 5) { Args b(*this); int m = 0; list((u32)a[0].e + 1, tk((u32)a[0].e).match, a[0].s, b, m); if (m == 1) { const u32 o = bind(b[0], t, at); return emit && !bad ? assign(to, addr(o, ty(t).a)) : 0; } } const u32 o = bind(a[0], t, at); return emit && !bad ? assign(to, addr(o, ty(t).a)) : 0; }
         if (T.k == K_ARR) {
-            if (n == 1 && a[0].cat == 5) return build_list(to, t, a[0], at); if (n == 1 && a[0].n && nd(a[0].n).op == X_STR) return node(X_COPYSTR, t, to, a[0].n); if (n) { if (emit || !is_arr(a[0].t)) return err(at, "an array needs { }"); return 0; }
+            if (n == 1 && a[0].cat == 5) return build_list(to, t, a[0], at); if (n == 1 && a[0].n && nd(a[0].n).op == X_STR) return node(X_COPYSTR, t, to, a[0].n); if (n == 1 && a[0].t && is_arr(a[0].t) && nocv(a[0].t) == nocv(t) && trivial(T.a, 0) && trivial(T.a, F_CTOR) && trivial(T.a, F_DTOR)) { if (!emit) return 0; u32 al = 1; const u32 sz = sizeof_type(t, at, al); if (bad) return 0; return rt(RT_MEMCPY, K_VOID, arg(addr(to, t)), arg(addr(as_lvalue(a[0]), a[0].t)), arg(num(K_ULLONG, sz))); } if (n) { if (emit || !is_arr(a[0].t)) return err(at, "an array needs { }"); return 0; }
             if (how == 0 && trivial(T.a, F_CTOR)) return 0; if (trivial(T.a, F_CTOR)) return node(X_ZERO, t, to); if (T.n > 64) return err(at, "arrays of more than 64 objects with a constructor are not supported yet"); u32 c = 0; for (u32 i = 0; i < T.n && !bad; i++) c = comma(c, build(item_at(to, T.a, i), T.a, nullptr, 0, how, at)); return c;
         }
         if (T.k != K_CLASS) { if (nocv(t) == K_VOID) return err(at, "an object of type void"); if (n > 1) return err(at, "too many values"); if (!n) return how ? assign(to, num(nocv(t), 0)) : 0; const Val v = cvt(a[0], t, at, how == 1 && !is_class(a[0].t) && false); return bad || !emit ? 0 : assign(to, value(v)); }
@@ -332,7 +332,7 @@
     }
 
     NI Val cast(u32 t, const Val& v, u32 at) { // an explicit conversion
-        if (bad) return none(); if (nocv(t) == K_VOID && is_class(v.t)) return made(K_VOID, 0, emit ? node(X_CAST, K_VOID, v.cat ? addr(as_lvalue(v), v.t) : v.n) : 0); if (ty(t).dep || (v.t && ty(v.t).dep)) return unknown();
+        if (bad) return none(); if (nocv(t) == K_VOID && is_class(v.t)) { u32 n = 0; if (emit) n = v.cat ? addr(as_lvalue(v), v.t) : v.n && nd(v.n).op == X_INIT ? as_lvalue(v) : v.n; return made(K_VOID, 0, emit ? node(X_CAST, K_VOID, n) : 0); } if (ty(t).dep || (v.t && ty(v.t).dep)) return unknown();
         if (isref(t)) {
             const u32 x = ty(t).a; Val r{ x, (u8)(ty(t).k == K_LREF ? 1 : 2), v.known, v.v }; r.e = v.e; r.cls = v.cls; r.args = v.args; if (v.cat == 0 || v.cat == 5) { if (ty(t).k == K_LREF && cvof(x) != 1) { err(at, "reference to a temporary"); return none(); } r.known = false; r.n = bind(v, t, at); return r; }
             if (!emit) { if (!is_class(v.t) || !is_class(x)) r.known = v.known && uncv(v.t) == uncv(x); return r; } if (v.known && uncv(v.t) == uncv(x)) { r.n = v.n; r.known = r.cat == 1; if (r.known) return r; } const u32 n = as_lvalue(v); if (bad) return none(); r.known = false;
