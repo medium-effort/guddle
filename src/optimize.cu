@@ -1324,7 +1324,7 @@ struct Optimizer {
                     break;
                 }
                 case IR_SUB_RR64: case IR_AND_RR64: case IR_OR_RR64: case IR_XOR_RR64: case IR_CMP_RR64:
-                    if (o.r1 == o.r2 && op == IR_XOR_RR64) { ne.kind = 1; next = ext_of_const(0); break; }
+                    if (o.r1 == o.r2 && op == IR_XOR_RR64) { ne.kind = 1; ne.c = 0; next = ext_of_const(0); break; }
                     if (is_const(o.r2) && fits32(w.e[o.r2].c) && o.r1 != RSP) {
                         o.op = op == IR_SUB_RR64 ? IR_SUB_RI64 : op == IR_AND_RR64 ? IR_AND_RI64 : op == IR_OR_RR64 ? IR_OR_RI64 :
                                op == IR_XOR_RR64 ? IR_XOR_RI64 : IR_CMP_RI64;
@@ -1333,7 +1333,7 @@ struct Optimizer {
                     break;
                 case IR_SUB_RR32: case IR_AND_RR32: case IR_OR_RR32: case IR_XOR_RR32: case IR_CMP_RR32:
                     next = X_Z32;
-                    if (o.r1 == o.r2 && op == IR_XOR_RR32) { ne.kind = 1; next = ext_of_const(0); break; }
+                    if (o.r1 == o.r2 && op == IR_XOR_RR32) { ne.kind = 1; ne.c = 0; next = ext_of_const(0); break; }
                     if (is_const(o.r2)) {
                         o.op = op == IR_SUB_RR32 ? IR_SUB_RI32 : op == IR_AND_RR32 ? IR_AND_RI32 : op == IR_OR_RR32 ? IR_OR_RI32 :
                                op == IR_XOR_RR32 ? IR_XOR_RI32 : IR_CMP_RI32;
@@ -1472,10 +1472,11 @@ struct Optimizer {
         if ((d & D_MEM) && !has_segment(o)) changed |= fold_address(w, o, i, out);
         if (!(d & D_SPECIAL)) {
             const bool up = (d & D_R1W) && (d & D_R1G) && upper_live(out, o.r1);
-            if ((d & D_R2G) && !(d & D_R2W) && (!(d & D_MEM) || (d & D_STORE)))
+            const bool zero_idiom = (o.op == IR_XOR_RR64 || o.op == IR_XOR_RR32 || o.op == IR_PXOR_XX) && o.r1 == o.r2;
+            if ((d & D_R2G) && !(d & D_R2W) && !zero_idiom && (!(d & D_MEM) || (d & D_STORE)))
                 changed |= replace(w, o.r2, (d & D_HI2) || ((d & D_HI2D) && up), i);
             if ((d & D_R1G) && (d & D_R1R) && !(d & D_R1W) && !(d & D_MEM)) changed |= replace(w, o.r1, (d & D_HI1) != 0, i);
-            if (d & D_R2X) changed |= replacex(w, o.r2, i);
+            if ((d & D_R2X) && !zero_idiom) changed |= replacex(w, o.r2, i);
             if ((d & D_R1X) && (d & D_R1R) && !(d & D_R1W)) changed |= replacex(w, o.r1, i);
         }
 

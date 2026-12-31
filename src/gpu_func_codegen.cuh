@@ -5789,6 +5789,32 @@ struct FuncCompilerT {
         // Scalar or struct copy initialization
         ExprVal ev = gen_assign(depth + 1);
         uint32_t etid = ty_decay(*env, ev.type_id);
+        if ((t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_ARRAY) &&
+            !ty_is_agg(env->types[etid]) && env->types[etid].kind != TY_ARRAY) {
+            // C brace elision: a scalar initializer for an aggregate initializes its first scalar leaf.
+            uint32_t sub = tid;
+            int32_t off = base_rbp_off;
+            uint8_t bw = 0, bo = 0;
+            for (int guard = 0; guard < 64; guard++) {
+                const TypeRec& st = env->types[sub];
+                if (st.kind == TY_ARRAY) { sub = st.base; continue; }
+                if (st.kind != TY_STRUCT && st.kind != TY_UNION) break;
+                if (st.members_count == 0) return;
+                const FieldRec& f = env->fields[st.members_start];
+                off += (int32_t)f.offset;
+                sub = f.type_id;
+                bw = f.bit_width; bo = f.bit_offset;
+                if (bw > 0) break;
+            }
+            const TypeRec& lt = env->types[sub];
+            if (lt.kind == TY_STRUCT || lt.kind == TY_UNION || lt.kind == TY_ARRAY) return;
+            emit_cast(etid, sub);
+            if (bw > 0) {
+                a.lea(RCX, RBP, off, env->types[sub].size ? env->types[sub].size : 4);
+                emit_bitfield_store(sub, RCX, bo, bw);
+            } else emit_store(sub, RBP, off);
+            return;
+        }
         if (!ty_is_agg(t) || t.kind == TY_I128 || t.kind == TY_U128) emit_cast(etid, tid);
         emit_store(tid, RBP, base_rbp_off);
     }
