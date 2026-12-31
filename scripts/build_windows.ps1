@@ -27,6 +27,10 @@
 .PARAMETER List
   Only shows which units would be built.
 
+.PARAMETER NoCard
+  For a computer without an NVIDIA card: leaves out gpu2exe_rt.lib, because gpu2exe itself compiles that. Shows whether
+  everything builds, but the result cannot make programs that need the library.
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 #>
@@ -36,7 +40,8 @@ param(
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
     [string]$BuildDir = "build",
     [string[]]$Only,
-    [switch]$List
+    [switch]$List,
+    [switch]$NoCard
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -183,6 +188,8 @@ if (Test-Path $exe) {
 # setargv.obj expands wildcards such as *.c, which Windows shells leave to the program.
 & $nvcc @target @($objs | ForEach-Object { $_.Trim('"') }) -Xlinker setargv.obj -Xlinker /NOIMPLIB -Xlinker /NOEXP -o $exe
 if ($LASTEXITCODE -ne 0) { throw "Link failed" }
+
+if ($NoCard) { Write-Host "Built $exe, without gpu2exe_rt.lib"; return }
 
 # The runtime functions that Microsoft's libraries lack, compiled by gpu2exe itself.
 $rtObjs = @()

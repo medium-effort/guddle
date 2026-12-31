@@ -33,6 +33,9 @@ that works without the CUDA Toolkit.
 
 With `-Only`, the other parts stay as they are, even if they are out of date. Run a build without it before the tests.
 
+GitHub also builds everything for each pull request that changes the code, in about 3 minutes (`.github/workflows/build.yml`).
+Its computers have no NVIDIA card, so the tests still have to be run by hand.
+
 ## CUDA settings that matter
 
 Found by measuring, with CUDA 12.8 on one RTX 3060 Ti:
