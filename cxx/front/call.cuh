@@ -113,7 +113,8 @@
         if (B.k == K_CLASS) { const int d = base_depth(a, b); if (d > 0) return CONVERT + d; if (!user) return NO; Pick k; const int c = ctor(b, &v, 1, k, false, false, false) ? USER + k.cost[0] : NO; const int f = A.k == K_CLASS ? conv_fn(v, to, nullptr) : NO; return c < 0 ? f : f < 0 || c < f ? c : f; }
         if (A.k == K_CLASS) return user ? conv_fn(v, to, nullptr) : NO;
         if (is_arith(b)) {
-            if (B.k == K_BOOL && (A.k == K_PTR || A.k == K_MEMPTR || a == K_NULLPTR)) return CONVERT + 1; u32 k = A.k; if (k == K_ENUM) { if (en((i32)A.a).flags & F_SCOPED) return NO; const u32 u = underlying(a); return b == u ? PROMOTE : b == (ty(u).k < K_INT ? K_INT : u) ? PROMOTE + 1 : CONVERT; } if (!is_arith(a)) return NO;
+            if (B.k == K_BOOL && (A.k == K_PTR || A.k == K_MEMPTR || a == K_NULLPTR)) return CONVERT + 200; // pointer-to-bool is worse than any pointer conversion (including to void*), but still better than user conversions (USER = 256)
+            u32 k = A.k; if (k == K_ENUM) { if (en((i32)A.a).flags & F_SCOPED) return NO; const u32 u = underlying(a); return b == u ? PROMOTE : b == (ty(u).k < K_INT ? K_INT : u) ? PROMOTE + 1 : CONVERT; } if (!is_arith(a)) return NO;
             const u32 pr = k == K_CHAR16 || k == K_WCHAR || (k >= K_BOOL && k < K_INT && k != K_CHAR32) ? K_INT : k == K_CHAR32 ? K_UINT : k == K_FLOAT ? K_DOUBLE : 0; return b == pr ? PROMOTE : CONVERT;
         }
         if (B.k == K_PTR) {
