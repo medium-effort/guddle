@@ -1330,6 +1330,10 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
     // 2. Process line by line
     bool in_extable_macro = false;
     uint8_t pending_pfx = 0;
+    struct CondFrame { bool parent_active; bool active; bool seen_else; };
+    std::vector<CondFrame> cond_stack;
+    cond_stack.reserve(4);
+    bool active = true;
     size_t pos = 0;
     while (pos < src.size()) {
         size_t nl = src.find('\n', pos);
@@ -1400,10 +1404,44 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
                     ls.is_str_label = true;
                     ls.label_str = lbl;
                 }
-                stmts.push_back(ls);
+                if (active) stmts.push_back(ls);
                 part = trim_sv(part.substr(col + 1));
             }
             if (part.empty()) continue;
+
+            // GAS conditional assembly directives: `.ifc`/`.ifnc` compare two strings
+            // (e.g. libdeflate cpuid() uses `.ifnc %%ebx, %1; ... .endif` to elide the
+            // ebx save/restore when both operands resolve to the same register).
+            {
+                size_t tws = 0;
+                while (tws < part.size() && part[tws] != ' ' && part[tws] != '\t') tws++;
+                std::string_view tok = part.substr(0, tws);
+                if (tok == ".ifc" || tok == ".ifnc") {
+                    std::vector<std::string_view> cargs;
+                    if (!split_operands(trim_sv(part.substr(tws)), cargs) || cargs.size() != 2) return false;
+                    bool eq = (cargs[0] == cargs[1]);
+                    bool cond = (tok == ".ifc") ? eq : !eq;
+                    cond_stack.push_back({active, active && cond, false});
+                    active = cond_stack.back().active;
+                    continue;
+                }
+                if (tok == ".else") {
+                    if (cond_stack.empty() || cond_stack.back().seen_else ||
+                        !trim_sv(part.substr(tws)).empty()) return false;
+                    CondFrame& cf = cond_stack.back();
+                    cf.seen_else = true;
+                    cf.active = cf.parent_active && !cf.active;
+                    active = cf.active;
+                    continue;
+                }
+                if (tok == ".endif") {
+                    if (cond_stack.empty() || !trim_sv(part.substr(tws)).empty()) return false;
+                    cond_stack.pop_back();
+                    active = cond_stack.empty() ? true : cond_stack.back().active;
+                    continue;
+                }
+            }
+            if (!active) continue;
 
             // Peel standalone or inline prefixes `lock`, `rep`, `repz`/`repe`, `repnz`/`repne`
             while (!part.empty()) {
@@ -1431,7 +1469,7 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
             stmts.push_back(st);
         }
     }
-    if (in_extable_macro || pending_pfx != 0) return false;
+    if (in_extable_macro || pending_pfx != 0 || !cond_stack.empty()) return false;
     return true;
 }
 
@@ -2040,6 +2078,31 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
                     return true;
                 }
                 return false;
+            }
+            return false;
+        }
+
+        // CMOVcc r/m, reg: 0F 40+cc /r (32-bit or 64-bit with REX.W)
+        if (mn.size() > 4 && mn.substr(0, 4) == "cmov") {
+            std::string_view cond_sv = mn.substr(4);
+            int cc = parse_cc_suffix(cond_sv);
+            uint8_t csz = 0;
+            if (cc < 0 && cond_sv.size() >= 2) {
+                char sfx = cond_sv.back();
+                if (sfx == 'l' || sfx == 'q') {
+                    int c2 = parse_cc_suffix(cond_sv.substr(0, cond_sv.size() - 1));
+                    if (c2 >= 0) { cc = c2; csz = (sfx == 'l') ? 4 : 8; }
+                }
+            }
+            if (cc >= 0 && (src.kind == OP_REG || src.kind == OP_MEM) &&
+                dst.kind == OP_REG && dst.reg.cls == RC_GPR) {
+                if (csz == 0) csz = dst.reg.size;
+                if ((csz == 4 || csz == 8) && dst.reg.size == csz &&
+                    (src.kind != OP_REG || (src.reg.cls == RC_GPR && src.reg.size == csz))) {
+                    emit_rex_for_rm(out, csz, dst.reg.num, src);
+                    out.emit8(0x0F); out.emit8((uint8_t)(0x40 + cc));
+                    return emit_modrm_rm(out, dst.reg.num, src);
+                }
             }
             return false;
         }
