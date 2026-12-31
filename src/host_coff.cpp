@@ -316,7 +316,8 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
                 else if (type == 9 || type == 41 || type == 42) {                  // GOTPCREL*: mov -> lea
                     if (doff < 2 || at[-2] != 0x8B) return fail("unsupported GOT access");
                     at[-2] = 0x8D; v += 4; ct = REL_REL32;
-                } else if (type == 10 || type == 11) ct = REL_ADDR32;
+                } else if (type == 10 || type == 11)
+                    ct = (t->name == ".rdata$r" || t->name == ".data$rs") ? REL_ADDR32NB : REL_ADDR32;
                 else return fail("unsupported relocation type " + std::to_string(type));
                 const int32_t v32 = (int32_t)v;
                 if (v32 != v) return fail("relocation addend out of range");

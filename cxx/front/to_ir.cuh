@@ -230,6 +230,7 @@ private:
         int64_t calltemp_used = 0;
         int64_t self_off = 0;
         bool has_self = false;
+        bool is_ctor = false;
         int64_t retv_off = 0;
         bool has_retv = false;
         uint32_t retv_local = 0;
@@ -2783,11 +2784,12 @@ private:
                 if (!convert_value(f, xt, rt)) return false;
             }
         } else {
-            if (!f.ret_void && !f.ret_byptr && !f.ret_class_small && !f.is_main)
+            if (!f.is_ctor && !f.ret_void && !f.ret_byptr && !f.ret_class_small && !f.is_main)
                 return gap(f, "S_RET", "non-void return without a value");
             if (f.is_main && !f.ret_byptr) emit_mov_ri64(f, RAX, 0);
         }
         if (f.has_retv) emit_mov_rm(f, RAX, RBP, f.retv_off);
+        if (f.is_ctor) emit_mov_rm(f, RAX, RBP, f.self_off);
         emit_leave(f);
         emit_ret(f);
         return true;
@@ -2902,6 +2904,7 @@ private:
             u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
             if (ent < D->cnt[C_ENT]) {
                 const Ent& e = D->ent[ent];
+                if (e.flags & F_CTOR) f.is_ctor = true;
                 if (I.cls && !(e.flags & (F_STATIC | F_FRIEND))) self_cls = I.cls;
             }
         }
@@ -3004,6 +3007,7 @@ private:
         // Final epilogue (also absorbs any label bound at the end of the body).
         if (f.is_main && !f.ret_byptr) emit_mov_ri64(f, RAX, 0);
         if (f.has_retv) emit_mov_rm(f, RAX, RBP, f.retv_off);
+        if (f.is_ctor) emit_mov_rm(f, RAX, RBP, f.self_off);
         emit_leave(f);
         emit_ret(f);
         // Resolve branch targets.

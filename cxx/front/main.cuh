@@ -326,13 +326,27 @@ struct Front {
         const std::string main_file = marks.empty() ? std::string() : (marks[0].pos == 0 ? marks[0].name : file);
         std::vector<Tok> host_tok;
         if (!m.cpu && !marks.empty()) host_tok = m.read(h.tok, (size_t)h.ntok + 1);
-        auto in_main_file = [&](u32 tok) -> bool {
-            if (marks.empty()) return true;
+        auto tok_file = [&](u32 tok) -> const std::string* {
+            if (marks.empty()) return nullptr;
             const size_t off = m.cpu ? h.tok[tok].off : host_tok[tok].off;
             auto it = std::upper_bound(marks.begin(), marks.end(), off, [](size_t off, const FileMark& a) { return off < a.pos; });
-            if (it == marks.begin()) return true;
-            --it; return it->name == main_file;
+            if (it == marks.begin()) return nullptr;
+            --it; return &it->name;
         };
+        auto in_main_file = [&](u32 tok) -> bool {
+            const std::string* fn = tok_file(tok);
+            return !fn || *fn == main_file;
+        };
+        auto same_dir = [&](const std::string& name) -> bool {
+            const size_t a = name.find_last_of("\\/"), b = main_file.find_last_of("\\/");
+            return a != std::string::npos && a == b && name.compare(0, a, main_file, 0, b) == 0;
+        };
+        std::vector<u32> host_main_ent(e.size(), 0);
+        for (u32 i = 0; i < e.size(); i++) {
+            const Ent& x = e[i]; if (x.kind != E_CLASS || !x.body) continue;
+            if (in_main_file(x.body)) host_main_ent[i] = 1;
+            else { const std::string* fn = tok_file(x.body); if (fn && same_dir(*fn)) host_main_ent[i] = 1; }
+        }
         for (u32 i = 0; i < e.size(); i++) { // where to start: main, and whatever else must be right
             const Ent& x = e[i]; if (x.parent >= 0 || (x.flags & (F_TEMPLATE | F_INLINE | F_CONSTEXPR | F_FULLSPEC))) continue; Inst n{};
             if (x.flags & F_LAMBDA) continue; if (x.kind == E_FUNC && x.body && !(x.flags & F_STATIC)) { if (!in_main_file(x.body)) continue; n.ent = (i32)i; } else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) { if (!in_main_file(x.name)) continue; n.ent = (i32)i | EMIT; } else continue; if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size(); seed.push_back(n);
@@ -392,7 +406,7 @@ struct Front {
         const u32 ns = (u32)seed.size();
         { Inst* p = m.alloc<Inst>(ns); m.put(p, seed.data(), ns); Db* D = d; m.each(ns - 1, [=] HDL (u32 i) { Core x; x.D = D; const Inst& n = p[i + 1]; x.mkinst(n.ent, n.cls, n.args); }); }
         u32 good, wrong, open_; if (!asserts(good, wrong, open_, true)) return false;
-        const u32 ni = count(C_INST); std::vector<Inst> in = m.read(h.inst, ni); u32* idx = m.alloc<u32>(h.cap_type + ni); u32* kinds = m.alloc<u32>(2 * ni + 16); u32* ats = m.alloc<u32>(2 * ni + 16); Out O{}; O.ref = m.alloc<u32>(h.cap_inst); O.used = m.alloc<u32>(h.cap_type); O.info = m.alloc<u32>(h.cap_type); O.tag = m.alloc<u32>(h.cap_type); O.depth = m.alloc<u32>(h.cap_type);
+        const u32 ni = count(C_INST); std::vector<Inst> in = m.read(h.inst, ni); u32* idx = m.alloc<u32>(h.cap_type + ni); u32* kinds = m.alloc<u32>(2 * ni + 16); u32* ats = m.alloc<u32>(2 * ni + 16); Out O{}; O.ref = m.alloc<u32>(h.cap_inst); O.used = m.alloc<u32>(h.cap_type); O.info = m.alloc<u32>(h.cap_type); O.tag = m.alloc<u32>(h.cap_type); O.depth = m.alloc<u32>(h.cap_type); O.main_ent = m.alloc<u32>(e.size()); if (!e.empty()) m.put(O.main_ent, host_main_ent.data(), e.size());
         std::vector<u32> todo, used(ni, 0); for (u32 i = 1; i < ni; i++) if (!in[i].args) for (u32 k = 1; k < ns; k++) if (seed[k].ent == in[i].ent && seed[k].cls == in[i].cls) { const bool var = in[i].ent & EMIT; if (in[i].status != I_DONE || k == mn || (lib && (!var || (in[i].params < 3 && in[i].params != 0))) || (var && in[i].params == 3 && (in[i].root || in[i].fini))) todo.push_back(i); break; }
         while (!todo.empty()) { // follow what is used, starting from these
             std::vector<u32> broken; for (u32 i : todo) { used[i] = 1; if (in[i].status != I_DONE) broken.push_back(i); } if (!broken.empty()) return report(broken, in);
@@ -410,7 +424,13 @@ struct Front {
         u32 *dk = m.alloc<u32>(np), *dw = m.alloc<u32>(np), *da = m.alloc<u32>(np + 1); Note* err = m.alloc<Note>(np); m.put(dk, k.data(), np); m.put(dw, w.data(), np); m.each(np, PrintJob{ d, O, dk, dw, da, err }, h.rooms); if (!ok("internal error") || !notes(err, np)) return false;
         const u32 total = m.sum(da, np); O.text = m.alloc<char>(total); m.each(np, PrintJob{ d, O, dk, dw, da, err }, h.rooms); if (!ok("internal error")) return false; const std::vector<char> t = m.read(O.text, total); const std::vector<u32> a = m.read(da, np + 1);
         bool has_start = false; for (u32 id : vars) if (in[id].params == 3 && (in[id].root || in[id].fini)) has_start = true;
-        out = "extern void* malloc(unsigned long long); extern void free(void*); extern void* memcpy(void*, const void*, unsigned long long); extern void* memset(void*, int, unsigned long long); extern unsigned long long strlen(const char*); extern int memcmp(const void*, const void*, unsigned long long); extern void* memchr(const void*, int, unsigned long long); extern int atexit(void (*)(void));\nstatic void start_(void);\n"; if (!mn && has_start) out += "static void (*const __gpu2exe_ctor)(void) __attribute__((used, section(\".CRT$XCU\"))) = start_;\n"; out += "static int __vb_cbusy_, __vb_dbusy_; static void* vb_(void* p, int o, int i) { return (char*)p + ((int*)*(void***)((char*)p + o))[i]; }\n"; helpers(out, std::string(t.data(), t.size()));
+        out = "extern void* malloc(unsigned long long); extern void free(void*); extern void* memcpy(void*, const void*, unsigned long long); extern void* memset(void*, int, unsigned long long); extern unsigned long long strlen(const char*); extern int memcmp(const void*, const void*, unsigned long long); extern void* memchr(const void*, int, unsigned long long); extern int atexit(void (*)(void));\n";
+        out += "extern void* __gpu2exe_ti_vft __asm__(\"??_7type_info@@6B@\");\n";
+        out += "struct __gpu2exe_rtti_td { void* vft; void* spare; char name[512]; };\n";
+        out += "struct __gpu2exe_rtti_bcd { unsigned int td, ncb, mdisp, pdisp, vdisp, attrs, chd; };\n";
+        out += "struct __gpu2exe_rtti_chd { unsigned int a, b, n, bca; };\n";
+        out += "struct __gpu2exe_rtti_col { unsigned int a, b, c, td, chd, self; };\n";
+        out += "static void start_(void);\n"; if (!mn && has_start) out += "static void (*const __gpu2exe_ctor)(void) __attribute__((used, section(\".CRT$XCU\"))) = start_;\n"; out += "static int __vb_cbusy_, __vb_dbusy_; static void* vb_(void* p, int o, int i) { return (char*)p + ((int*)*(void***)((char*)p + o))[i]; }\n"; helpers(out, std::string(t.data(), t.size()));
         out.append(t.data(), a[bodies]); out.append(t.data() + a[bodies], a[starts] - a[bodies]); out += "static void start_(void) {\n"; out.append(t.data() + a[starts], total - a[starts]); out += "}\n"; pieces = np; functions = (u32)fn.size(); return true;
     }
     u32 pieces = 0, functions = 0;

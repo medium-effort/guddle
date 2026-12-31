@@ -5,7 +5,7 @@
 #include <unordered_set>
 #include "sema.cuh"
 
-struct Out { char* text; u32 *ref, *used, *tag, *depth, *info; };
+struct Out { char* text; u32 *ref, *used, *tag, *depth, *info, *main_ent; };
 // text: null while counting. ref: per instance; per type: used: must be defined, tag: is named, depth: comes after types of lower depth, info: typeid needs its name
 enum PieceKind : u32 { P_TAG, P_TYPE, P_INFO, P_PROTO, P_BODY, P_START };
 
@@ -65,6 +65,54 @@ struct Print : Sema {
             s("; ");
         }
     }
+    // ------------------------------------------------------------ MSVC RTTI for classes defined in this file
+    NI void rtti_m_class(u32 t) { Names m{}; const Type o = ty(nocv(t)); m_class((i32)o.a, o.own, o.list, nocv(t), m); }
+    NI void rtti_m_type(u32 t) { Names m{}; m_type(nocv(t), m); }
+    NI void rtti_sym_bcd(u32 t) { s("??_R1A@?0A@EA@"); rtti_m_class(t); s("8"); }
+    NI void rtti_sym_bca(u32 t) { s("??_R2"); rtti_m_class(t); s("8"); }
+    NI void rtti_sym_chd(u32 t) { s("??_R3"); rtti_m_class(t); s("8"); }
+    NI void rtti_sym_col(u32 t) { s("??_R4"); rtti_m_class(t); s("6B@"); }
+    NI void rtti_sym_td(u32 t) { s("??_R0?A"); rtti_m_type(t); s("@8"); }
+    NI void rtti_collect_bases(u32 t, u32* out, u32& n) {
+        u32 b[8]; u8 vf[8]; const u32 nb = vb_bases_v(nocv(t), b, vf);
+        for (u32 i = 0; i < nb; i++) {
+            const u32 c = nocv(b[i]); if (!poly(c)) continue;
+            const Type o = ty(c); if (!m_ok_cls((i32)o.a, o.own, o.list)) continue;
+            bool seen = false; for (u32 k = 0; k < n; k++) if (out[k] == c) seen = true;
+            if (!seen && n < 64) out[n++] = c;
+            rtti_collect_bases(c, out, n);
+        }
+    }
+    NI void rtti_emit(u32 t) {
+        const u32 cl = nocv(t); if (t != cl) return; const i32 d = def_of(cl);
+        if (d < 0 || !poly(cl) || !O.main_ent || !O.main_ent[d]) return;
+        { const Type o = ty(cl); if (!m_ok_cls((i32)o.a, o.own, o.list)) return; }
+        u32 bl[64]; u32 nb = 0; rtti_collect_bases(cl, bl, nb);
+        // forward declarations for the COMDAT symbols of this class
+        s("extern struct __gpu2exe_rtti_bcd __rtti_bcd_"); num_(cl); c(' '); s("__asm__(\""); rtti_sym_bcd(cl); s("\");\n");
+        s("extern struct __gpu2exe_rtti_chd __rtti_chd_"); num_(cl); c(' '); s("__asm__(\""); rtti_sym_chd(cl); s("\");\n");
+        s("extern struct __gpu2exe_rtti_col __rtti_col_"); num_(cl); c(' '); s("__asm__(\""); rtti_sym_col(cl); s("\");\n");
+        s("extern unsigned int __rtti_bca_"); num_(cl); s("[] __asm__(\""); rtti_sym_bca(cl); s("\");\n");
+        for (u32 k = 0; k < nb; k++) {
+            s("extern char __rtti_base_"); num_(cl); c('_'); num_(k); s("[] __asm__(\""); rtti_sym_bcd(bl[k]); s("\");\n");
+        }
+        // type descriptor
+        s("struct __gpu2exe_rtti_td __rtti_td_"); num_(cl); c(' '); s("__asm__(\""); rtti_sym_td(cl); s("\") __attribute__((weak, section(\".data$rs\"))) = { &__gpu2exe_ti_vft, 0, \".?A");
+        rtti_m_type(cl);
+        s("\" };\n");
+        // base class descriptor (self)
+        s("struct __gpu2exe_rtti_bcd __rtti_bcd_"); num_(cl); c(' '); s("__asm__(\""); rtti_sym_bcd(cl); s("\") __attribute__((weak, section(\".rdata$r\"))) = { (unsigned int)(unsigned long long)&__rtti_td_");
+        num_(cl); s(", "); num_(nb); s("u, 0u, 0xffffffffu, 0u, 0x40u, (unsigned int)(unsigned long long)&__rtti_chd_"); num_(cl); s(" };\n");
+        // class hierarchy descriptor
+        s("struct __gpu2exe_rtti_chd __rtti_chd_"); num_(cl); c(' '); s("__asm__(\""); rtti_sym_chd(cl); s("\") __attribute__((weak, section(\".rdata$r\"))) = { 0u, 0u, "); num_(nb + 1); s("u, (unsigned int)(unsigned long long)&__rtti_bca_"); num_(cl); s(" };\n");
+        // base class array: self, bases, terminator
+        s("unsigned int __rtti_bca_"); num_(cl); c('['); num_(nb + 2); s("] __asm__(\""); rtti_sym_bca(cl); s("\") __attribute__((weak, section(\".rdata$r\"))) = { (unsigned int)(unsigned long long)&__rtti_bcd_"); num_(cl);
+        for (u32 k = 0; k < nb; k++) { s(", (unsigned int)(unsigned long long)&__rtti_base_"); num_(cl); c('_'); num_(k); }
+        s(", 0u };\n");
+        // complete object locator
+        s("struct __gpu2exe_rtti_col __rtti_col_"); num_(cl); c(' '); s("__asm__(\""); rtti_sym_col(cl); s("\") __attribute__((weak, section(\".rdata$r\"))) = { 1u, 0u, 0u, (unsigned int)(unsigned long long)&__rtti_td_");
+        num_(cl); s(", (unsigned int)(unsigned long long)&__rtti_chd_"); num_(cl); s(", (unsigned int)(unsigned long long)&__rtti_col_"); num_(cl); s(" };\n");
+    }
     NI void define_type(u32 t) {
         const Type x = ty(t); if (x.k == K_ARR || x.k == K_UARR) { s("typedef "); type(x.a); c(' '); id('t', t); c('['); if (x.k == K_ARR) num_(x.n); s("];\n"); return; }
         if (x.k == K_FUNC) { s("typedef "); rtype_(x.a); c(' '); id('t', t); signature(x.a, 0, x.list, x.n); s(";\n"); return; }
@@ -81,6 +129,7 @@ struct Print : Sema {
                 if (reqm) { s("_Alignas("); num_(reqm); s(") "); } type(p); c(' ');
                 if (m.bits) { const u32 w = bit_width((i32)k, t); if (w) id('m', k); s(" : "); num_(w); } else id('m', k); s("; "); });
             if (!any) s("char e; "); s("};\n"); if (pk && pk < 8) s("#pragma pack(pop)\n");
+            rtti_emit(t);
             return;
         }
         u32 o[8]; vb_layout_nv(b, n, vf, o); u32 nv = 0; for (u32 i = 0; i < n; i++) if (!vf[i]) nv++;
@@ -122,6 +171,7 @@ struct Print : Sema {
             for (u32 q = 0; q < ne; q++) { if (q) s(", "); if (ent[q] < 0) c('-'); num_(ent[q] < 0 ? (u64)(-(i64)ent[q]) : (u64)ent[q]); }
             s(" };\n");
         }
+        rtti_emit(t);
     }
 
     // ------------------------------------------------------------ expressions
@@ -220,7 +270,7 @@ struct Print : Sema {
         case X_COPYSTR: { const Type& A = ty(nocv(x.t)); const u32 have = ty(nocv(nd(x.b).t)).n; s("(memset("); target(x.a); s(", 0, sizeof("); type(nocv(x.t)); s(")), memcpy("); target(x.a); s(", "); expr_(x.b); s(", "); num_((u64)(have < A.n ? have : A.n) * bits_of(ty(nocv(A.a)).k)); s("))"); return; }
         case X_HOLE: if (!x.a) err(1, "internal error: a value without a place"); else expr_(x.a); return;
         case X_VPTR: s("(*(void***)"); target(x.a); c(')'); return;
-        case X_VTABLE: mark(O.ref, x.a); id('g', x.a); return;
+        case X_VTABLE: mark(O.ref, x.a); if (vtable_has_col(D->inst[x.a])) { c('('); id('g', x.a); s(" + 1)"); } else id('g', x.a); return;
         case X_SLOT: s("(("); rtype_(x.t); s("(*)"); signature(x.t, K_VOID, x.c, 0); s(")(*(void***)"); target(x.a); s(")["); num_(x.b); s("])"); return;
         }
         err(1, "internal error: this expression cannot be written");
@@ -237,7 +287,7 @@ struct Print : Sema {
             case S_WHILE: s("while ("); expr_(x.a); s(") {\n"); stmts(x.b); s("}\n"); break;
             case S_DO: s("do {\n"); stmts(x.b); s("} while ("); expr_(x.a); s(");\n"); break;
             case S_FOR: s("for (; "); if (x.b) expr_(x.b); s("; "); if (x.c) expr_(x.c); s(") {\n"); stmts(x.d); s("}\n"); break;
-            case S_RET: s("return"); if (x.a) { c(' '); expr_(x.a); } s(";\n"); break;
+            case S_RET: s("return"); if (x.a) { c(' '); expr_(x.a); } else if (cur && D->inst[cur].args < SPECIAL && (en(D->inst[cur].ent).flags & F_CTOR)) s(" self"); s(";\n"); break;
             case S_BREAK: s("break;\n"); break; case S_CONT: s("continue;\n"); break;
             case S_BLOCK: s("{\n"); stmts(x.a); s("}\n"); break;
             case S_SWITCH: s("switch ("); expr_(x.a); s(") {\n"); stmts(x.b); s("}\n"); break;
@@ -255,6 +305,9 @@ struct Print : Sema {
     NI void static_ends(u32 l) { for (; l; l = nd(l).e) if ((nd(l).c & (LF_STATIC | LF_DTOR)) == (LF_STATIC | LF_DTOR)) { s("static void "); vname('d', l); s("(void) {\n"); stmts(nd(l).next); s("}\n"); } }
     HD bool is_var(const Inst& I) const { return !I.args || I.args < SPECIAL ? (I.ent & EMIT) != 0 : false; }
     HD bool is_vtable(const Inst& I) const { return I.args >= SPECIAL && (I.args & 15) == SP_VTABLE; }
+    HD bool main_class(u32 t) { t = nocv(t); const i32 d = def_of(t); if (d < 0 || !O.main_ent || !O.main_ent[d] || !poly(t)) return false; const Type o = ty(t); return m_ok_cls((i32)o.a, o.own, o.list); }
+    HD bool vtable_has_col(const Inst& I) { return is_vtable(I) && I.cls && main_class(I.cls); }
+    HD bool ctor_fn(const Inst& I) const { return I.args < SPECIAL && (en(I.ent).flags & F_CTOR) != 0; }
     HD u32 self_of(const Inst& I) const { if (I.args >= SPECIAL) return (I.args & 15) == SP_STATIC ? 0 : I.cls; return I.cls && !(en(I.ent).flags & (F_STATIC | F_FRIEND)) ? I.cls : 0; }
     HD bool is_main(const Inst& I) const { return I.args < SPECIAL && !(I.ent & EMIT) && en(I.ent).h == h_main && en(I.ent).scope == GLOBAL; }
     HD bool lib_mode() const { return find(GLOBAL, h_main) < 0; }
@@ -340,17 +393,17 @@ struct Print : Sema {
     }
     NI void proto(u32 i) {
         const Inst& I = D->inst[i]; cur = i; statics(I.vars); if (is_main(I) || helper(I)) return;
-        if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k); s("];\n"); return; }
+        if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k + (vtable_has_col(I) ? 1u : 0u)); s("];\n"); return; }
         if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); if (I.params == 2) s("extern "); else if (!export_var(I)) s("static "); type(I.sig); s(" "); id('g', i); if (I.params == 2 || export_var(I)) extern_name(x, I); attrs(export_var(I) && weak_def(I), x.dll != 0, I.params == 3 && (I.root || I.fini)); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
-        const Ent& x = en(I.ent); const bool ext = !I.root; const bool exp = export_fn(I); s(ext || exp ? "extern " : "static "); rtype_(I.ret); c(' '); id('f', i); signature(I.ret, self_of(I), I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext || exp) extern_name(x, I); attrs(exp && weak_def(I), x.dll != 0, false); s(";\n");
+        const Ent& x = en(I.ent); const bool ext = !I.root; const bool exp = export_fn(I); const u32 sf = self_of(I); const bool ctor = ctor_fn(I); s(ext || exp ? "extern " : "static "); if (ctor) { type(sf); c('*'); } else rtype_(I.ret); c(' '); id('f', i); signature(I.ret, sf, I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext || exp) extern_name(x, I); attrs(exp && weak_def(I), x.dll != 0, false); s(";\n");
     }
     NI void body(u32 i) {
         const Inst& I = D->inst[i]; cur = i; static_ends(I.vars);
-        if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k); s("] = { "); for (u32 n = I.root; n; n = nd(n).next) { s("(void*)"); expr_(n); s(", "); } s("0 };\n"); return; }
+        if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; const bool col = vtable_has_col(I); s("static void* g"); num_(i); c('['); num_(k + (col ? 1u : 0u)); s("] = { "); if (col) { s("(void*)&__rtti_col_"); num_(nocv(I.cls)); s(", "); } for (u32 n = I.root; n; n = nd(n).next) { s("(void*)"); expr_(n); s(", "); } s("0 };\n"); return; }
         if (is_var(I)) { if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void) {\n"); locals_(I.vars); stmts(I.root); s("}\n"); } if (I.fini) { s("static void d"); num_(i); s("(void) {\n"); stmts(I.fini); s("}\n"); } return; }
-        if (!I.root) return; const bool mn = is_main(I); if (!mn && !export_fn(I)) s("static "); rtype_(I.ret); c(' '); fname(i); c('('); bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; const u32 sf = self_of(I); u32 p = I.params;
+        if (!I.root) return; const bool mn = is_main(I); if (!mn && !export_fn(I)) s("static "); const u32 sf = self_of(I); const bool ctor = ctor_fn(I); if (ctor) { type(sf); c('*'); } else rtype_(I.ret); c(' '); fname(i); c('('); bool any = false; auto sep = [&]() { if (any) s(", "); any = true; }; u32 p = I.params;
         if (sf) { sep(); type(sf); s("* self"); } if (p && !isref(I.ret) && sret_type(I.ret)) { sep(); var_decl(nd(p).a); p = nd(p).next; } for (; p; p = nd(p).next) { sep(); var_decl(nd(p).a); } if (I.args < SPECIAL && (en(I.ent).flags & F_ELLIPSIS)) s(", ..."); else if (!any) s("void"); s(") {\n");
-        locals_(I.vars); if (mn) s("start_();\n"); stmts(I.root); if (mn) s("return 0;\n"); s("}\n");
+        locals_(I.vars); if (mn) s("start_();\n"); stmts(I.root); if (mn) s("return 0;\n"); if (ctor) s("return self;\n"); s("}\n");
     }
     NI void start_line(u32 i) { const Inst& I = D->inst[i]; if (!is_var(I) || I.params != 3) return; if (I.root) { id('i', i); s("();\n"); } if (I.fini) { s("atexit("); id('d', i); s(");\n"); } } // global variables, in the order of the file
     HD void piece(u32 kind, u32 n) {
