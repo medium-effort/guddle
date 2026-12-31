@@ -395,9 +395,11 @@ struct Print : Sema {
     }
     HD bool skip_tls_body(const Inst& I) const {
         if (I.args >= SPECIAL || !I.root || !O.main_ent) return false;
+        const u32 ei = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
+        const Ent& x = en((i32)ei); if (!x.body || O.main_ent[ei]) return false;
+        if ((x.flags & (F_EXTC | F_INLINE)) == (F_EXTC | F_INLINE) && x.h == H("wmemcmp")) return true; // UCRT's AVX2 inline uses unsupported SIMD intrinsics; use the CRT export
         bool tls = false; for (u32 l = I.vars; l; l = nd(l).e) if (nd(l).op == L_VAR && (nd(l).c & LF_TLS)) { tls = true; break; }
         if (!tls) return false;
-        const Ent& x = en(I.ent); if (!x.body || O.main_ent[I.ent]) return false;
         return export_fn(I);
     }
     NI void proto(u32 i) {
