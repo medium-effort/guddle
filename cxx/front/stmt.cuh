@@ -51,7 +51,7 @@
 
     // ------------------------------------------------------------ virtual functions
     // A class shares the table of its first base with virtual functions. Every other such base has a table of its own (Sub).
-    struct Slots { static constexpr int MAX = 128; i32 e[MAX]; u32 cls[MAX], pt[MAX]; int n; };
+    struct Slots { static constexpr int MAX = 800; i32 e[MAX]; u32 cls[MAX], pt[MAX]; int n; };
     struct Sub { u32 cls, len; u8 path[8]; }; // path: which base to take, step by step
     struct Subs { Sub s[15]; u32 n; };
     NI int main_base(const u32* b, u32 n) { for (u32 i = 0; i < n; i++) if (poly(b[i])) return (int)i; return -1; }

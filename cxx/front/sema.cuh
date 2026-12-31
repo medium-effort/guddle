@@ -23,7 +23,7 @@ struct Sema : Index {
     NI Keep outside(bool c) { const Keep k{ locals, self, stop, swtype, packi, branch, emit, cst, throws_ }; locals = self = stop = 0; packi = -1; branch = 0; emit = false; cst = c; throws_ = 0; return k; } // goes on reading somewhere else, where the names of this function mean nothing
     NI void back(const Keep& k) { locals = k.locals; self = k.self; stop = k.stop; swtype = k.swtype; packi = k.packi; branch = k.branch; emit = k.emit; cst = k.cst; throws_ = k.throws_; }
     // An array that is not on the stack, because a GPU thread has little of it. Each thread has its own room in graphics memory.
-    char* room; u32 rtop; static constexpr u32 SPARE = 4096; // bytes that are always left, so that nothing is overwritten when the room is full
+    char* room; u32 rtop; static constexpr u32 SPARE = 10240; // bytes that are always left, so that nothing is overwritten when the room is full
     template <class T, u32 N> struct Room {
         Sema& s; u32 at; T* p;
         HD explicit Room(Sema& x, bool zero = false) : s(x), at(x.rtop) { const u32 z = (u32)(sizeof(T) * N + 7) & ~7u; static_assert(sizeof(T) * N <= SPARE, "too large"); if (at + z + SPARE > x.D->room_size) { x.full = true; x.err(1, "nested too deeply"); p = (T*)(x.room + x.D->room_size - SPARE); } else { p = (T*)(x.room + at); x.rtop = at + z; } if (zero) for (u32 i = 0; i < N; i++) p[i] = T{}; }
