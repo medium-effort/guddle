@@ -397,7 +397,8 @@ struct Print : Sema {
         const Inst& I = D->inst[i]; cur = i; statics(I.vars); if (is_main(I) || helper(I)) return;
         if (is_vtable(I)) { u32 k = 1; for (u32 n = I.root; n; n = nd(n).next) k++; s("static void* g"); num_(i); c('['); num_(k + (vtable_has_col(I) ? 1u : 0u)); s("];\n"); return; }
         if (is_var(I)) { const Ent& x = en(I.ent & ~EMIT); if (I.params == 2) s("extern "); else if (!export_var(I)) s("static "); type(I.sig); s(" "); id('g', i); if (I.params == 2 || export_var(I)) extern_name(x, I); attrs(export_var(I) && weak_def(I), x.dll != 0, I.params == 3 && (I.root || I.fini)); if (I.params == 1) { s(" = "); expr_(I.root); } s(";\n"); if (I.params == 3 && I.root) { s("static void i"); num_(i); s("(void);\n"); } if (I.fini) { s("static void d"); num_(i); s("(void);\n"); } return; }
-        const Ent& x = en(I.ent); const bool ext = !I.root; const bool exp = export_fn(I); const u32 sf = self_of(I); const bool ctor = ctor_fn(I); s(ext || exp ? "extern " : "static "); if (ctor) { type(sf); c('*'); } else rtype_(I.ret); c(' '); id('f', i); signature(I.ret, sf, I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext || exp) extern_name(x, I); attrs(exp && weak_def(I), x.dll != 0, false); s(";\n");
+        // Only functions defined in this TU may carry weak; a declaration-only member function is a normal external reference that must pull archive members.
+        const Ent& x = en(I.ent); const bool ext = !I.root; const bool exp = export_fn(I); const u32 sf = self_of(I); const bool ctor = ctor_fn(I); s(ext || exp ? "extern " : "static "); if (ctor) { type(sf); c('*'); } else rtype_(I.ret); c(' '); id('f', i); signature(I.ret, sf, I.sig, I.args < SPECIAL && (x.flags & F_ELLIPSIS) ? FF_ELLIPSIS : 0); if (ext || exp) extern_name(x, I); attrs(exp && I.root && weak_def(I), x.dll != 0, false); s(";\n");
     }
     NI void body(u32 i) {
         const Inst& I = D->inst[i]; cur = i; static_ends(I.vars);
