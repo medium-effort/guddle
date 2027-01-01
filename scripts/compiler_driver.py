@@ -128,6 +128,7 @@ VALUE_OPTIONS = {
     "--steal-min-bytes",
     "--obj-cache-limit-mb",
     "--obj-cache-limit-bytes",
+    "--obj-cache-dir",
 }
 BOOL_OPTIONS = {
     "--fallback-msvc",
@@ -261,6 +262,7 @@ def parse_driver_args(argv):
         "obj_cache": True,
         "obj_cache_limit_mb": None,
         "obj_cache_limit_bytes": None,
+        "obj_cache_dir": None,
     }
     cl_args = []
     args = expand_response_files(list(argv))
@@ -289,6 +291,8 @@ def parse_driver_args(argv):
                 opts["state_file"] = value
             elif arg == "--work-dir":
                 opts["work_dir"] = value
+            elif arg == "--obj-cache-dir":
+                opts["obj_cache_dir"] = value
             elif arg == "--jobs":
                 try:
                     opts["jobs"] = max(1, int(value))
@@ -624,8 +628,11 @@ class ObjectCache:
         self.include_dirs = _flag_include_dirs(self.flags)
         self.limit_bytes = _obj_cache_limit_bytes(opts)
         self.enabled = _obj_cache_enabled(opts) and self.limit_bytes > 0
-        base = opts.get("work_dir") or tempfile.gettempdir()
-        self.root = os.path.join(base, OBJ_CACHE_DIR_NAME)
+        base = opts.get("obj_cache_dir") or os.environ.get("GPU2EXE_OBJ_CACHE_DIR") or opts.get("work_dir") or tempfile.gettempdir()
+        if not os.path.basename(base).lower().startswith("gpu2exe_obj_cache"):
+            self.root = os.path.join(base, OBJ_CACHE_DIR_NAME)
+        else:
+            self.root = base
         self.tool_fingerprint = ""
         if self.enabled:
             fp = hashlib.sha256()
