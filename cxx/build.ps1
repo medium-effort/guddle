@@ -8,7 +8,7 @@
 .PARAMETER NoGlobalGuard
   Skip the machine-wide nvcc guard mutex (the workspace guard is still held).
 #>
-param([string]$Name = "front", [string[]]$Arch = @(), [switch]$HostOnly, [switch]$NoGlobalGuard)
+param([string]$Name = "front", [string[]]$Arch = @(), [switch]$HostOnly, [switch]$NoGlobalGuard, [string]$Stem = "")
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 
@@ -20,7 +20,10 @@ if (-not $HostOnly -and -not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
     if ($Arch -and $Arch.Count) { $guardArgs += @("-Arch", ($Arch -join ",")) }
     & python @guardArgs
     if ($HostOnly) {
-    & python (Join-Path $root "scripts\write_build_manifest.py") --build-dir "build" --version "0.1.1" --arch "host" --cuda "none" --msvc $env:VCToolsVersion
+    $manifestArgs = @((Join-Path $root "scripts\write_build_manifest.py"), "--build-dir", "build",
+                      "--version", "0.1.1", "--arch", "host", "--cuda", "none", "--msvc", $env:VCToolsVersion)
+    if ($Stem) { $manifestArgs += @("--stem", $Stem) }
+    & python @manifestArgs
 }
 exit $LASTEXITCODE
 }
@@ -30,10 +33,26 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUD
     foreach ($l in (cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && set")) { $i = $l.IndexOf("="); if ($i -gt 0) { [Environment]::SetEnvironmentVariable($l.Substring(0, $i), $l.Substring($i + 1), "Process") } }
 }
 New-Item -ItemType Directory -Force (Join-Path $root "build") | Out-Null
-$out = Join-Path $root ("build\$Name" + $(if ($HostOnly) { ".cpu.exe" } else { ".exe" }))
+$frontLayout = $null
+if ($Name -eq "front") {
+    $layoutArgs = @((Join-Path $root "scripts\toolchain_paths.py"), "--layout", "--json")
+    if ($Stem) { $layoutArgs += @("--stem", $Stem) }
+    $layoutJson = & python @layoutArgs
+    if ($LASTEXITCODE -ne 0 -or -not $layoutJson) { throw "toolchain_paths.py failed" }
+    $frontLayout = ($layoutJson -join "`n") | ConvertFrom-Json
+}
+if ($Name -eq "front") {
+    $outLeaf = if ($HostOnly) { $frontLayout.front_cpu } else { $frontLayout.front }
+    $objLeaf = [IO.Path]::GetFileNameWithoutExtension($outLeaf) + ".obj"
+} else {
+    $outLeaf = $Name + $(if ($HostOnly) { ".cpu.exe" } else { ".exe" })
+    $objLeaf = $Name + $(if ($HostOnly) { ".cpu.obj" } else { ".obj" })
+}
+$out = Join-Path $root ("build\" + $outLeaf)
+$objPath = Join-Path $root ("build\" + $objLeaf)
 if (Test-Path $out) { Remove-Item $out -ErrorAction Stop } # after a failed build, no old program may be left to test
 if ($HostOnly) {
-    & cl.exe /nologo /O2 /std:c++17 /EHsc /bigobj /F 67108864 /TP "$PSScriptRoot\$Name.cu" "/Fo$root\build\$Name.cpu.obj" "/Fe$root\build\$Name.cpu.exe"
+    & cl.exe /nologo /O2 /std:c++17 /EHsc /bigobj /F 67108864 /TP "$PSScriptRoot\$Name.cu" "/Fo$objPath" "/Fe$out"
 } else {
     if (-not $Arch) {
         $Arch = @("sm_75")
@@ -79,21 +98,24 @@ if ($HostOnly) {
     Push-Location $PSScriptRoot # only the file name: the program should not contain the folders of this computer
     try {
         if ($sccache) {
-            $obj = Join-Path $root "build\$Name.obj"
+            $obj = $objPath
             & $sccache $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -c "$PSScriptRoot\$Name.cu" -o "$obj"
             $code = $LASTEXITCODE
             if ($code -eq 0) {
-                & $nvcc @nvccCompat @target "$obj" -o "$root\build\$Name.exe"
+                & $nvcc @nvccCompat @target "$obj" -o "$out"
                 $code = $LASTEXITCODE
             }
         } else {
-            & $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$Name.cu"
+            & $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -o "$out" "$Name.cu"
             $code = $LASTEXITCODE
         }
     } finally { Pop-Location }
     exit $code
 }
 if ($HostOnly) {
-    & python (Join-Path $root "scripts\write_build_manifest.py") --build-dir "build" --version "0.1.1" --arch "host" --cuda "none" --msvc $env:VCToolsVersion
+    $manifestArgs = @((Join-Path $root "scripts\write_build_manifest.py"), "--build-dir", "build",
+                      "--version", "0.1.1", "--arch", "host", "--cuda", "none", "--msvc", $env:VCToolsVersion)
+    if ($Stem) { $manifestArgs += @("--stem", $Stem) }
+    & python @manifestArgs
 }
 exit $LASTEXITCODE

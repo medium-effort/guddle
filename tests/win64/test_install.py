@@ -4,8 +4,11 @@
 
 Every install and uninstall here runs with --prefix <temp folder> --no-path, so
 the real %LOCALAPPDATA% and the real HKCU\\Environment\\Path are never changed.
+Artifact role names come from build-manifest.json (single tool-stem layout).
 """
 import ctypes
+import hashlib
+import json
 import os
 import pathlib
 import shutil
@@ -35,21 +38,64 @@ def read_user_path():
         return None
 
 
-def run(exe, *args):
-    r = subprocess.run([str(exe), *args], capture_output=True, text=True, errors="replace", timeout=60)
+def run(exe, *args, env=None):
+    r = subprocess.run([str(exe), *args], capture_output=True, text=True, errors="replace",
+                       timeout=60, env=env)
     return r.returncode, r.stdout + r.stderr
+
+
+def file_entry(path):
+    data = path.read_bytes()
+    return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+
+def bundle_roles(stem, rt_name=None):
+    if stem.lower() == "gpu2exe":
+        front, front_cpu = "front.exe", "front.cpu.exe"
+    else:
+        front, front_cpu = stem + "_front.exe", stem + "_front_cpu.exe"
+    return {
+        "tool": stem + ".exe",
+        "compiler": stem + ".exe",
+        "driver": stem + "_driver.exe",
+        "front": front,
+        "front_cpu": front_cpu,
+        "rt_lib": rt_name or (stem + "_rt.lib"),
+    }
+
+
+def write_manifest(bin_dir, stem, roles, file_names):
+    files = {}
+    for rel in file_names:
+        p = bin_dir / rel
+        if p.is_file():
+            files[rel] = file_entry(p)
+    manifest = {"schema": 1, "tool_stem": stem, "roles": roles, "files": files}
+    (bin_dir / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
+                                                encoding="utf-8")
+    return bin_dir / "build-manifest.json"
 
 
 def make_bundle(base, name, full=True, repo_layout=False, driver="compiler_driver.py"):
     bundle = base / name
     bin_dir = bundle / "build" if repo_layout else bundle
     bin_dir.mkdir(parents=True)
+    stem = pathlib.Path(name).stem
     exe = bin_dir / f"{name}.exe"
     shutil.copy2(GPU2EXE, exe)
+    roles = bundle_roles(stem)
+    tracked = [exe.name]
     if full:
-        (bin_dir / "front.exe").write_bytes(b"front-binary-v1")
-        (bin_dir / "front.cpu.exe").write_bytes(b"front-cpu-binary-v1")
-        (bin_dir / "brand_rt.lib").write_bytes(b"runtime-lib-v1")
+        payloads = {
+            "driver": b"native-driver-binary-v1",
+            "front": b"front-binary-v1",
+            "front_cpu": b"front-cpu-binary-v1",
+            "rt_lib": b"runtime-lib-v1",
+        }
+        for role in ("driver", "front", "front_cpu", "rt_lib"):
+            p = bin_dir / roles[role]
+            p.write_bytes(payloads[role])
+            tracked.append(p.name)
         inc = bundle / "include" if repo_layout else bin_dir / "include"
         (inc / "sub").mkdir(parents=True)
         (inc / "top.h").write_text("#define TOP 1\n", encoding="utf-8")
@@ -62,9 +108,19 @@ def make_bundle(base, name, full=True, repo_layout=False, driver="compiler_drive
             scripts.mkdir(parents=True)
             if driver:
                 (scripts / driver).write_text("print('repo driver')\n", encoding="utf-8")
+                (scripts / "toolchain_paths.py").write_text("print('repo toolchain')\n",
+                                                            encoding="utf-8")
         else:
-            (bin_dir / "compiler_driver.py").write_text("print('flat driver')\n", encoding="utf-8")
-        (bin_dir / "build-manifest.json").write_text("{}", encoding="utf-8")
+            if driver:
+                (bin_dir / "compiler_driver.py").write_text("print('flat driver')\n",
+                                                             encoding="utf-8")
+                (bin_dir / "toolchain_paths.py").write_text("print('flat toolchain')\n",
+                                                             encoding="utf-8")
+        # Include hashed role/support files in the manifest.
+        for p in bin_dir.iterdir():
+            if p.is_file() and p.name != "build-manifest.json":
+                tracked.append(p.name)
+        write_manifest(bin_dir, stem, roles, tracked)
     return exe
 
 
@@ -80,8 +136,11 @@ def check_help(t, results):
     results.append(("main help uses the executable name", rc == 0 and "renamed-tool install" in out and
                     "renamed-tool uninstall" in out and "Programs\\renamed-tool" in out, out[:500]))
     rc, out = run(exe, "install", "--help")
-    results.append(("install help", rc == 0 and "Usage: renamed-tool install" in out and "--prefix <dir>" in out and
-                    "--no-path" in out and "Programs\\renamed-tool" in out, out[:500]))
+    results.append(("install help names the computed hybrid driver",
+                    rc == 0 and "Usage: renamed-tool install" in out and "--prefix <dir>" in out and
+                    "--no-path" in out and "Programs\\renamed-tool" in out and
+                    "renamed-tool_driver.exe" in out and "hybrid compiler driver" in out,
+                    out[:600]))
     rc, out = run(exe, "uninstall", "--help")
     results.append(("uninstall help", rc == 0 and "Usage: renamed-tool uninstall" in out and "--prefix <dir>" in out and
                     "Programs\\renamed-tool" in out, out[:500]))
@@ -99,19 +158,23 @@ def check_help(t, results):
 def check_full_install(t, results, before_path):
     bundle = t / "bundle with space" / "mytool"
     exe = make_bundle(t / "bundle with space", "mytool", full=True)
+    roles = bundle_roles("mytool")
     prefix = t / "installed app"
     rc, out = run(exe, "install", "--prefix", str(prefix), "--no-path")
-    expected = ["mytool.exe", "front.exe", "front.cpu.exe", "brand_rt.lib", "compiler_driver.py",
-                "build-manifest.json", "include/top.h", "include/sub/nested.h", "mingw/include/stdio.h",
-                "install-manifest.txt"]
+    expected = ["mytool.exe", roles["driver"], roles["front"], roles["front_cpu"],
+                roles["rt_lib"], "compiler_driver.py", "toolchain_paths.py",
+                "build-manifest.json", "include/top.h", "include/sub/nested.h",
+                "mingw/include/stdio.h", "install-manifest.txt"]
     contents_ok = True
     for rel in expected:
-        p = prefix / rel
-        if not p.is_file():
+        if not (prefix / rel).is_file():
             contents_ok = False
-    for rel, src in (("mytool.exe", exe), ("front.exe", bundle / "front.exe"),
-                     ("front.cpu.exe", bundle / "front.cpu.exe"), ("brand_rt.lib", bundle / "brand_rt.lib"),
-                     ("compiler_driver.py", bundle / "compiler_driver.py")):
+    for rel, src in (("mytool.exe", exe), (roles["driver"], bundle / roles["driver"]),
+                     (roles["front"], bundle / roles["front"]),
+                     (roles["front_cpu"], bundle / roles["front_cpu"]),
+                     (roles["rt_lib"], bundle / roles["rt_lib"]),
+                     ("compiler_driver.py", bundle / "compiler_driver.py"),
+                     ("toolchain_paths.py", bundle / "toolchain_paths.py")):
         if not (prefix / rel).is_file() or (prefix / rel).read_bytes() != src.read_bytes():
             contents_ok = False
     lines = manifest_lines(prefix) if (prefix / "install-manifest.txt").is_file() else []
@@ -119,29 +182,43 @@ def check_full_install(t, results, before_path):
     manifest_ok = (lines[:1] == ["self-install-manifest 1"] and "stem=mytool" in lines and "dir=include" in lines and
                    "dir=mingw" in lines and "file=include/sub/nested.h" in lines and
                    "file=mingw/include/stdio.h" in lines and "file=build-manifest.json" in lines and
-                   len(file_lines) == len(set(file_lines)) and len(file_lines) == 9)
-    results.append(("full install copies the portable bundle", rc == 0 and contents_ok and manifest_ok and
-                    "PATH not changed (--no-path)" in out and read_user_path() == before_path, out[:800]))
+                   ("file=" + roles["driver"]) in lines and
+                   len(file_lines) == len(set(file_lines)) and len(file_lines) == 11)
+    results.append(("full install copies manifest role artifacts and python fallback",
+                    rc == 0 and contents_ok and manifest_ok and
+                    "PATH not changed (--no-path)" in out and read_user_path() == before_path, out[:1000]))
+
+    verify_rc, verify_out = run(prefix / "mytool.exe", "--verify-install", "--prefix", str(prefix))
+    verify_ok = (verify_rc == 0 and
+                 all(("OK   " + name) in verify_out for name in
+                     (roles["driver"], roles["front"], roles["front_cpu"], roles["rt_lib"])))
+    results.append(("verify-install checks manifest role artifacts", verify_ok,
+                    (verify_rc, verify_out[:800])))
 
     # Reinstall over an existing install updates files and keeps the manifest unique.
-    (bundle / "front.exe").write_bytes(b"front-binary-v2")
+    front_path = bundle / roles["front"]
+    front_path.write_bytes(b"front-binary-v2")
+    manifest_path = bundle / "build-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"][roles["front"]] = file_entry(front_path)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     rc2, out2 = run(exe, "install", "--prefix", str(prefix), "--no-path")
     lines2 = manifest_lines(prefix)
     file_lines2 = [line for line in lines2 if line.startswith("file=")]
-    updated = (prefix / "front.exe").read_bytes() == b"front-binary-v2"
+    updated = (prefix / roles["front"]).read_bytes() == b"front-binary-v2"
     results.append(("reinstall updates files and deduplicates the manifest",
-                    rc2 == 0 and updated and len(file_lines2) == len(set(file_lines2)) == 9 and
+                    rc2 == 0 and updated and len(file_lines2) == len(set(file_lines2)) == 11 and
                     read_user_path() == before_path, out2[:800]))
 
     # Running install from the installed copy itself (source and target are the same folder) succeeds.
     rc3, out3 = run(prefix / "mytool.exe", "install", "--prefix", str(prefix), "--no-path")
     results.append(("reinstall from the installed folder", rc3 == 0 and "in place: mytool.exe" in out3 and
-                    (prefix / "front.exe").read_bytes() == b"front-binary-v2" and
+                    (prefix / roles["front"]).read_bytes() == b"front-binary-v2" and
                     read_user_path() == before_path, out3[:800]))
 
     rc4, out4 = run(exe, "uninstall", "--prefix", str(prefix), "--no-path")
     results.append(("uninstall removes installed files and the folder",
-                    rc4 == 0 and not prefix.exists() and "Removed 9 installed files" in out4 and
+                    rc4 == 0 and not prefix.exists() and "Removed 11 installed files" in out4 and
                     read_user_path() == before_path, out4[:800]))
     rc5, out5 = run(exe, "uninstall", "--prefix", str(prefix), "--no-path")
     results.append(("uninstall on a missing folder is harmless",
@@ -151,6 +228,7 @@ def check_full_install(t, results, before_path):
 def check_safe_uninstall(t, results, before_path):
     bundle = t / "safe bundle"
     exe = make_bundle(bundle, "safetool", full=True)
+    roles = bundle_roles("safetool")
     prefix = t / "safe install"
     rc, out = run(exe, "install", "--prefix", str(prefix), "--no-path")
     if rc != 0:
@@ -160,8 +238,9 @@ def check_safe_uninstall(t, results, before_path):
     user_file.write_text("keep me\n", encoding="utf-8")
     rc, out = run(exe, "uninstall", "--prefix", str(prefix), "--no-path")
     installed_gone = not any((prefix / name).exists() for name in
-                             ("safetool.exe", "front.exe", "front.cpu.exe", "brand_rt.lib",
-                              "compiler_driver.py", "include", "mingw", "install-manifest.txt"))
+                             ("safetool.exe", roles["driver"], roles["front"], roles["front_cpu"],
+                              roles["rt_lib"], "compiler_driver.py", "toolchain_paths.py",
+                              "include", "mingw", "install-manifest.txt"))
     results.append(("uninstall keeps files it did not install",
                     rc == 0 and installed_gone and user_file.read_text(encoding="utf-8") == "keep me\n" and
                     "kept non-empty folder" in out and read_user_path() == before_path, out[:800]))
@@ -180,23 +259,29 @@ def check_sparse_and_repo_bundle(t, results, before_path):
     prefix = t / "bare install"
     rc, out = run(sparse, "install", "--prefix", str(prefix), "--no-path")
     skipped_ok = all(text in out for text in ("skipped (not found): front.exe", "skipped (not found): front.cpu.exe",
+                                              "skipped (not found): bare_driver.exe",
                                               "skipped (not found): *_rt.lib", "skipped (not found): include\\",
                                               "skipped (not found): mingw\\",
-                                              "skipped (not found): compiler_driver.py"))
+                                              "skipped (not found): compiler_driver.py",
+                                              "skipped (not found): toolchain_paths.py"))
     results.append(("missing optional files are reported and skipped",
                     rc == 0 and skipped_ok and (prefix / "bare.exe").is_file() and
-                    (prefix / "install-manifest.txt").is_file() and not (prefix / "front.exe").exists(), out[:800]))
+                    (prefix / "install-manifest.txt").is_file() and not (prefix / "front.exe").exists(), out[:1000]))
 
     repo = make_bundle(t / "repo bundle", "repotool", full=True, repo_layout=True, driver="compiler_driver.py")
     repo_root = t / "repo bundle" / "repotool"
     (repo_root / "scripts" / "gpu2exe_driver.py").write_text("print('old name')\n", encoding="utf-8")
     prefix2 = t / "repo install"
     rc2, out2 = run(repo, "install", "--prefix", str(prefix2), "--no-path")
-    results.append(("repository layout finds include, mingw and compiler_driver.py",
+    repo_roles = bundle_roles("repotool")
+    results.append(("repository layout finds manifest roles, include, mingw and scripts",
                     rc2 == 0 and (prefix2 / "include" / "sub" / "nested.h").is_file() and
                     (prefix2 / "mingw" / "include" / "stdio.h").is_file() and
+                    (prefix2 / repo_roles["driver"]).is_file() and
+                    (prefix2 / repo_roles["front_cpu"]).is_file() and
                     (prefix2 / "compiler_driver.py").read_text(encoding="utf-8") == "print('repo driver')\n" and
-                    (prefix2 / "repotool.exe").is_file(), out2[:800]))
+                    (prefix2 / "toolchain_paths.py").read_text(encoding="utf-8") == "print('repo toolchain')\n" and
+                    (prefix2 / "repotool.exe").is_file(), out2[:1000]))
 
     old_only = make_bundle(t / "old driver bundle", "oldtool", full=True, repo_layout=True, driver="")
     old_root = t / "old driver bundle" / "oldtool"
@@ -205,7 +290,8 @@ def check_sparse_and_repo_bundle(t, results, before_path):
     rc3, out3 = run(old_only, "install", "--prefix", str(prefix3), "--no-path")
     results.append(("gpu2exe_driver.py fallback is copied as compiler_driver.py",
                     rc3 == 0 and (prefix3 / "compiler_driver.py").read_text(encoding="utf-8") ==
-                    "print('legacy driver')\n", out3[:800]))
+                    "print('legacy driver')\n" and "skipped (not found): toolchain_paths.py" in out3,
+                    out3[:800]))
     results.append(("registry was not modified by any install test", read_user_path() == before_path, ""))
 
 

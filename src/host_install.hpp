@@ -444,12 +444,52 @@ static bool read_manifest(const fs::path& prefix, Manifest& m, std::wstring& err
     return true;
 }
 
-static std::wstring install_help_text(const std::wstring& stem, const std::wstring& default_dir) {
+static bool has_suffix_ci(const std::wstring& s, const std::wstring& suffix) {
+    if (s.size() < suffix.size()) return false;
+    return CompareStringOrdinal(s.c_str() + (s.size() - suffix.size()), (int)suffix.size(),
+                                suffix.c_str(), (int)suffix.size(), TRUE) == CSTR_EQUAL;
+}
+
+// Artifact role names come from build-manifest.json (single layout source written by
+// write_build_manifest.py). Legacy bundles without roles fall back to derived names.
+static std::wstring manifest_role_name(const fs::path& manifest, const wchar_t* role) {
+    std::ifstream f(manifest, std::ios::binary);
+    if (!f) return std::wstring();
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::regex block("\"roles\"\\s*:\\s*\\{([^}]*)\\}");
+    std::smatch bm;
+    if (!std::regex_search(content, bm, block)) return std::wstring();
+    const std::string body = bm.str(1);
+    const std::string role_u = wide_to_utf8(role);
+    std::regex item("\"" + role_u + "\"\\s*:\\s*\"([^\"]+)\"");
+    std::smatch m;
+    if (!std::regex_search(body, m, item)) return std::wstring();
+    const std::wstring value = utf8_to_wide(m.str(1));
+    if (!safe_relative_path(value)) return std::wstring();
+    return value;
+}
+
+static std::wstring default_driver_name(const std::wstring& stem) {
+    if (has_suffix_ci(stem, L"_driver")) return stem + L".exe";
+    return stem + L"_driver.exe";
+}
+
+static std::wstring compute_driver_name(const fs::path& manifest, const std::wstring& stem) {
+    const std::wstring role = manifest_role_name(manifest, L"driver");
+    return role.empty() ? default_driver_name(stem) : role;
+}
+
+static std::wstring install_help_text(const std::wstring& stem, const std::wstring& default_dir,
+                                      const std::wstring& driver_name,
+                                      const std::wstring& front_name,
+                                      const std::wstring& front_cpu_name,
+                                      const std::wstring& rt_name) {
     return L"Usage: " + stem + L" install [--prefix <dir>] [--no-path]\n"
            L"\n"
-           L"Copies " + stem + L" and its portable bundle (" + stem + L".exe, front.exe,\n"
-           L"front.cpu.exe, *_rt.lib, include\\, mingw\\, compiler_driver.py) from the folder\n"
-           L"of the running program into a folder on this computer.\n"
+           L"Copies the running executable and its portable hybrid compiler driver bundle\n"
+           L"(" + driver_name + L", " + front_name + L", " + front_cpu_name + L", " + rt_name + L",\n"
+           L"include\\, mingw\\, compiler_driver.py, toolchain_paths.py) from the folder of\n"
+           L"the running program into a folder on this computer.\n"
            L"\n"
            L"Default folder: " + default_dir + L"\n"
            L"\n"
@@ -497,27 +537,32 @@ static bool parse_options(const std::vector<std::wstring>& args, Options& opt, s
     return true;
 }
 
-static bool has_suffix_ci(const std::wstring& s, const std::wstring& suffix) {
-    if (s.size() < suffix.size()) return false;
-    return CompareStringOrdinal(s.c_str() + (s.size() - suffix.size()), (int)suffix.size(),
-                                suffix.c_str(), (int)suffix.size(), TRUE) == CSTR_EQUAL;
-}
-
 inline int verify_install(const std::wstring& prefix, const std::wstring& stem);
 
 static int cmd_install(const std::vector<std::wstring>& args, const std::wstring& exe_path, const std::wstring& stem) {
     Options opt;
     std::wstring err;
+    const fs::path help_manifest = fs::path(exe_path).parent_path() / L"build-manifest.json";
+    const std::wstring help_driver = compute_driver_name(help_manifest, stem);
+    std::wstring help_front = manifest_role_name(help_manifest, L"front");
+    if (help_front.empty()) help_front = L"front.exe";
+    std::wstring help_front_cpu = manifest_role_name(help_manifest, L"front_cpu");
+    if (help_front_cpu.empty()) help_front_cpu = L"front.cpu.exe";
+    std::wstring help_rt = manifest_role_name(help_manifest, L"rt_lib");
+    if (help_rt.empty()) help_rt = L"*_rt.lib";
+    auto help_text = [&](const std::wstring& default_dir) {
+        return install_help_text(stem, default_dir, help_driver, help_front, help_front_cpu, help_rt);
+    };
     if (!parse_options(args, opt, err)) {
         print_err(L"error: " + err + L"\n");
         std::wstring dummy;
-        print_err(install_help_text(stem, default_install_dir(stem, dummy) ? dummy : fallback_default_dir(stem)));
+        print_err(help_text(default_install_dir(stem, dummy) ? dummy : fallback_default_dir(stem)));
         return 1;
     }
     std::wstring def_dir;
     if (!default_install_dir(stem, def_dir)) def_dir = fallback_default_dir(stem);
     if (opt.help) {
-        print_msg(install_help_text(stem, def_dir));
+        print_msg(help_text(def_dir));
         return 0;
     }
 
@@ -552,6 +597,13 @@ static int cmd_install(const std::vector<std::wstring>& args, const std::wstring
     }
 
     const fs::path src_dir = fs::path(exe_path).parent_path();
+    const fs::path source_manifest = src_dir / L"build-manifest.json";
+    const std::wstring driver_rel = compute_driver_name(source_manifest, stem);
+    std::wstring front_rel = manifest_role_name(source_manifest, L"front");
+    if (front_rel.empty()) front_rel = L"front.exe";
+    std::wstring front_cpu_rel = manifest_role_name(source_manifest, L"front_cpu");
+    if (front_cpu_rel.empty()) front_cpu_rel = L"front.cpu.exe";
+    const std::wstring rt_rel = manifest_role_name(source_manifest, L"rt_lib");
     const fs::path dst_dir(prefix);
     Manifest manifest;
     std::set<std::wstring> manifest_file_set, manifest_dir_set;
@@ -583,26 +635,31 @@ static int cmd_install(const std::vector<std::wstring>& args, const std::wstring
     const std::wstring exe_rel = exe_name.wstring();
     if (!copy_named(fs::path(exe_path), exe_rel, false)) return 1;
 
-    if (!copy_named(src_dir / L"front.exe", L"front.exe", true)) return 1;
-    if (!copy_named(src_dir / L"front.cpu.exe", L"front.cpu.exe", true)) return 1;
+    if (!copy_named(src_dir / front_rel, front_rel, true)) return 1;
+    if (!copy_named(src_dir / front_cpu_rel, front_cpu_rel, true)) return 1;
+    if (!copy_named(src_dir / driver_rel, driver_rel, true)) return 1;
 
-    // Runtime library files: any *_rt.lib in the bundle folder.
-    std::vector<std::wstring> rt_names;
-    {
-        std::error_code ec;
-        for (fs::directory_iterator it(src_dir, ec), end; !ec && it != end; it.increment(ec)) {
-            const fs::directory_entry& de = *it;
-            if (!de.is_regular_file(ec)) continue;
-            const std::wstring name = de.path().filename().wstring();
-            if (has_suffix_ci(name, L"_rt.lib")) rt_names.push_back(name);
-        }
-        std::sort(rt_names.begin(), rt_names.end());
-    }
-    if (rt_names.empty()) {
-        print_msg(L"  skipped (not found): *_rt.lib\n");
+    // Runtime library: role name from the manifest when present, else legacy wildcard.
+    if (!rt_rel.empty()) {
+        if (!copy_named(src_dir / rt_rel, rt_rel, true)) return 1;
     } else {
-        for (const auto& name : rt_names) {
-            if (!copy_named(src_dir / name, name, false)) return 1;
+        std::vector<std::wstring> rt_names;
+        {
+            std::error_code ec;
+            for (fs::directory_iterator it(src_dir, ec), end; !ec && it != end; it.increment(ec)) {
+                const fs::directory_entry& de = *it;
+                if (!de.is_regular_file(ec)) continue;
+                const std::wstring name = de.path().filename().wstring();
+                if (has_suffix_ci(name, L"_rt.lib")) rt_names.push_back(name);
+            }
+            std::sort(rt_names.begin(), rt_names.end());
+        }
+        if (rt_names.empty()) {
+            print_msg(L"  skipped (not found): *_rt.lib\n");
+        } else {
+            for (const auto& name : rt_names) {
+                if (!copy_named(src_dir / name, name, false)) return 1;
+            }
         }
     }
 
@@ -692,8 +749,29 @@ static int cmd_install(const std::vector<std::wstring>& args, const std::wstring
     } else {
         if (!copy_named(driver_src, L"compiler_driver.py", false)) return 1;
     }
+    // Python fallback support module (needed by compiler_driver.py when the
+    // explicit GPU2EXE_DRIVER=python escape is used).
+    fs::path toolchain_src;
+    {
+        const fs::path parent = src_dir.parent_path();
+        std::vector<fs::path> cands;
+        if (!driver_src.empty()) cands.push_back(driver_src.parent_path() / L"toolchain_paths.py");
+        cands.push_back(src_dir / L"toolchain_paths.py");
+        if (!parent.empty()) cands.push_back(parent / L"scripts" / L"toolchain_paths.py");
+        for (const auto& c : cands) {
+            if (path_is_file(c)) {
+                toolchain_src = c;
+                break;
+            }
+        }
+    }
+    if (toolchain_src.empty()) {
+        print_msg(L"  skipped (not found): toolchain_paths.py\n");
+    } else {
+        if (!copy_named(toolchain_src, L"toolchain_paths.py", false)) return 1;
+    }
 
-    if (!copy_named(src_dir / L"build-manifest.json", L"build-manifest.json", true)) return 1;
+    if (!copy_named(source_manifest, L"build-manifest.json", true)) return 1;
 
     // Remove stale files recorded by a previous install manifest but not present in this install.
     {
@@ -714,7 +792,8 @@ static int cmd_install(const std::vector<std::wstring>& args, const std::wstring
         return 1;
     }
 
-    if (verify_install(dst_dir.wstring(), stem) != 0) {
+    if (path_is_file(dst_dir / L"build-manifest.json") &&
+        verify_install(dst_dir.wstring(), stem) != 0) {
         print_err(L"error: installed artifact verification failed\n");
         return 1;
     }
@@ -951,17 +1030,33 @@ inline int verify_install(const std::wstring& prefix, const std::wstring& stem) 
         return 1;
     }
     std::vector<std::wstring> candidates;
+    auto add_candidate = [&](const std::wstring& name) {
+        if (!name.empty()) candidates.push_back(name);
+    };
     // The executable's own name is discovered at runtime.
     std::wstring exe_name;
-    if (module_exe_path(exe_name)) candidates.push_back(fs::path(exe_name).filename().wstring());
-    // Runtime libraries and optional artifacts.
-    std::error_code ec;
-    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        const std::wstring name = it->path().filename().wstring();
-        if (has_suffix_ci(name, L"_rt.lib")) candidates.push_back(name);
+    if (module_exe_path(exe_name)) add_candidate(fs::path(exe_name).filename().wstring());
+    // Role names from build-manifest.json, with legacy fallbacks.
+    add_candidate(manifest_role_name(manifest, L"tool"));
+    add_candidate(manifest_role_name(manifest, L"compiler"));
+    std::wstring driver_role = manifest_role_name(manifest, L"driver");
+    add_candidate(driver_role.empty() ? default_driver_name(stem) : driver_role);
+    std::wstring front_role = manifest_role_name(manifest, L"front");
+    add_candidate(front_role.empty() ? L"front.exe" : front_role);
+    std::wstring front_cpu_role = manifest_role_name(manifest, L"front_cpu");
+    add_candidate(front_cpu_role.empty() ? L"front.cpu.exe" : front_cpu_role);
+    std::wstring rt_role = manifest_role_name(manifest, L"rt_lib");
+    if (!rt_role.empty()) {
+        add_candidate(rt_role);
+    } else {
+        std::error_code ec;
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::wstring name = it->path().filename().wstring();
+            if (has_suffix_ci(name, L"_rt.lib")) add_candidate(name);
+        }
     }
-    for (const wchar_t* name : { L"front.exe", L"front.cpu.exe", L"compiler_driver.py", L"build-manifest.json" }) {
-        candidates.push_back(name);
+    for (const wchar_t* name : { L"compiler_driver.py", L"toolchain_paths.py", L"build-manifest.json" }) {
+        add_candidate(name);
     }
     std::set<std::wstring> seen;
     int failures = 0, checked = 0;

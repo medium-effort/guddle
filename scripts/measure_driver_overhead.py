@@ -222,7 +222,9 @@ class Bench:
         for key in ("GPU2EXE", "GPU2EXE_EXE", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE",
                     "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE", "GPU2EXE_STATE_FILE",
                     "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS", "GPU2EXE_GUARD_HELD",
-                    "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB", "GPU2EXE_OBJ_CACHE_LIMIT_BYTES"):
+                    "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB", "GPU2EXE_OBJ_CACHE_LIMIT_BYTES",
+                    "GPU2EXE_DRIVER", "GPU2EXE_FRONT_CPU", "GPU2EXE_DRIVER_PROFILE",
+                    "GPU2EXE_DRIVER_PROFILE_PCH"):
             env.pop(key, None)
         tmp = scenario_dir / "tmp"
         tmp.mkdir(parents=True, exist_ok=True)
@@ -276,6 +278,10 @@ class Bench:
         cmd = self.driver_cmd(driver, scenario, source, obj, state, driver_opts, cl_args,
                               tools=tools)
         env = self.env(scenario, extra=env_extra)
+        if driver == "python":
+            env["GPU2EXE_DRIVER"] = "python"
+        else:
+            env["GPU2EXE_DRIVER"] = "native"
         start = time.perf_counter()
         proc = subprocess.run(cmd, cwd=str(scenario), env=env, capture_output=True, text=True,
                               errors="replace", timeout=120)
@@ -341,11 +347,15 @@ class Bench:
         micro["python_c_pass_s"] = stats(vals)
 
         # 2. driver --help (startup + full imports + arg parse).
+        base_env = dict(os.environ)
+        base_env.pop("GPU2EXE_DRIVER", None)
+        py_oracle_env = dict(base_env, GPU2EXE_DRIVER="python")
+        native_env = dict(base_env, GPU2EXE_DRIVER="native")
         vals = []
         for _ in range(n):
             t = time.perf_counter()
             subprocess.run([sys.executable, str(self.args.python_driver), "--help"],
-                           capture_output=True)
+                           capture_output=True, env=py_oracle_env)
             vals.append(time.perf_counter() - t)
         micro["python_driver_help_s"] = stats(vals)
 
@@ -355,13 +365,14 @@ class Bench:
             vals = []
             for _ in range(n):
                 t = time.perf_counter()
-                subprocess.run([str(native), "--help"], capture_output=True)
+                subprocess.run([str(native), "--help"], capture_output=True, env=native_env)
                 vals.append(time.perf_counter() - t)
             micro["native_driver_help_s"] = stats(vals)
 
         # 3. import breakdown.
         proc = subprocess.run([sys.executable, "-X", "importtime", str(self.args.python_driver),
-                               "--help"], capture_output=True, text=True, errors="replace")
+                               "--help"], capture_output=True, text=True, errors="replace",
+                              env=py_oracle_env)
         imports = []
         for line in proc.stderr.splitlines():
             if line.startswith("import time:"):
@@ -467,6 +478,10 @@ class Bench:
         cmd = self.driver_cmd(driver, scenario, None, None, state, driver_opts, cl_args,
                               tools=tools)
         env = self.env(scenario, extra=env_extra)
+        if driver == "python":
+            env["GPU2EXE_DRIVER"] = "python"
+        else:
+            env["GPU2EXE_DRIVER"] = "native"
         start = time.perf_counter()
         proc = subprocess.run(cmd, cwd=str(scenario), env=env, capture_output=True, text=True,
                               errors="replace", timeout=240)

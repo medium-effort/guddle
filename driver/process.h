@@ -25,8 +25,22 @@ struct Tools {
     std::optional<std::string> cl;
 };
 
+std::string exe_path_utf8();
+std::string exe_directory();
 std::string repo_root_from_exe();
 std::string python_interpreter();
+
+struct LayoutNames {
+    std::string stem;
+    std::string tool;
+    std::string driver;
+    std::string front;
+    std::string front_cpu;
+    std::string rt_lib;
+};
+// Single layout source at runtime: roles from <exe_dir>/build-manifest.json,
+// falling back to names derived from the driver executable's own stem.
+LayoutNames layout_names_from_exe(const std::string& exe_dir);
 std::string toolchain_tool_name();
 std::string toolchain_exe_name();
 std::optional<std::string> resolve_explicit(const std::string& value);

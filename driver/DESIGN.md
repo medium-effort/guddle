@@ -1,10 +1,13 @@
-# Native compiler driver design (gpu2exe_driver)
+# Hybrid compiler driver design (default shipped driver)
 
-Status: prototype on main 8d560a4 (warm per-TU object cache, staged parallel PCH emit and
-`--obj-cache-dir` merged). Reference implementation remains `scripts/compiler_driver.py`.
-This document is the CLI, env, state and module contract for the native replacement and
-its parity tests. Measured overhead results are in `driver/OVERHEAD.md` (multi-TU
-real-tool comparison after 8d560a4 pending the next timing token).
+Status: the host-only hybrid compiler driver is the default shipped driver on main
+3c27f60 + this branch. Its default artifact name is `<stem>_driver.exe`
+(`gpu2exe_driver.exe` for the default stem). The Python implementation
+(`scripts/compiler_driver.py`) remains as the reference/oracle behind the explicit
+`GPU2EXE_DRIVER=python` escape; it is not the default path. This document is the CLI,
+env, naming/layout, state and module contract for the driver and its parity tests.
+Measured overhead results are in `driver/OVERHEAD.md`; cold-PCH profiling is in
+`driver/PCH_COLD_ANALYSIS.md`.
 
 ## 1. Motivation and measurement targets
 
@@ -34,24 +37,62 @@ Measured first when the timing token is granted: fake-tool cold/warm invocations
 driver overhead from real compilation), interpreter/import microbenchmarks, then real-tool
 single-TU cold/warm runs under `perf_guard.ps1`.
 
-## 2. Distribution and binary shape
+## 2. Distribution, naming and binary shape
 
-Recommended: separate host-only `build/gpu2exe_driver.exe` built with `cl.exe` only
-(`driver/build.ps1`, `/std:c++17`, no CUDA/nvcc).
+Default shipped driver: separate host-only `<stem>_driver.exe` built with `cl.exe` only
+(`driver/build.ps1`, `/std:c++17`, no CUDA/nvcc). Normal build flow integration:
 
-Why not a `gpu2exe driver` subcommand:
+- `scripts/build_windows.ps1` calls `driver/build.ps1` early (cl-only, incremental
+  up-to-date check) so `-Only`, `-NoCard` and sccache nvcc flows all produce the driver
+  and the build manifest hashes it.
+- `driver/build.ps1` accepts `-BuildDir`, `-Stem`, `-Force`; artifacts are named from the
+  shared layout (below).
+- `scripts/write_build_manifest.py` writes `roles` (role -> filename) and hashes every
+  present role artifact in `build-manifest.json`.
+- `scripts/package_release.ps1` builds host front, full build (including driver) and GPU
+  front, then packages all role artifacts, `build-manifest.json`, and the scripts needed
+  for the optional Python fallback.
+- `src/host_install.hpp` copies/verifies artifacts by manifest role names (fallback to
+  derived legacy names when a manifest has no roles), installs `compiler_driver.py` and
+  `toolchain_paths.py`, and keeps the existing install manifest/uninstall behavior.
 
-- host-only build takes seconds and does not need nvcc or a GPU context
-- keeps the CUDA `gpu2exe.exe` binary/startup free of driver-only code
-- callers can point an existing cl wrapper (SCons tool, build script variable) at the new
-  exe without changing argument lists
-- the driver itself never touches CUDA; all GPU work stays in child `gpu2exe.exe` calls
+Calling it the "hybrid compiler driver" is preferred in help/docs; the role/filename uses
+`driver` (`<stem>_driver.exe`) consistent with `compiler_driver.py`. The executable is
+not named as a `gpu2exe driver` subcommand: host-only build takes seconds without
+nvcc/GPU, keeps CUDA startup out of the driver, and fits existing cl-wrapper call sites.
+The driver itself never touches CUDA; GPU work stays in child compiler calls.
 
-Repo root detection: `GPU2EXE_ROOT` env override, otherwise the parent directory of the
-directory containing `gpu2exe_driver.exe` (matches install layout `build/gpu2exe_driver.exe`
-next to `build/gpu2exe.exe`, `build/front.cpu.exe`, `scripts/gpu_guard.py`). The Python
-driver keeps deriving root from `scripts/compiler_driver.py`'s parent directory until
-retired.
+### Single layout source (one stem -> all role names)
+
+`scripts/toolchain_paths.py` is the single source of truth. One stem (from `-ExeName` /
+`GPU2EXE_TOOL_NAME`, default `gpu2exe`) derives every role:
+
+| Role | Default stem `gpu2exe` | Renamed stem `mytool` |
+|---|---|---|
+| tool / compiler exe | `gpu2exe.exe` | `mytool.exe` |
+| hybrid compiler driver | `gpu2exe_driver.exe` | `mytool_driver.exe` |
+| front | `front.exe` | `mytool_front.exe` |
+| front_cpu | `front.cpu.exe` | `mytool_front_cpu.exe` |
+| runtime library | `gpu2exe_rt.lib` | `mytool_rt.lib` |
+
+Default names stay upstream-compatible; a renamed build propagates all roles through
+`build-manifest.json` (`tool_stem`, `roles`: `tool`, `compiler`, `driver`, `front`,
+`front_cpu`, `rt_lib`). Legacy `GPU2EXE_EXE_NAME` / `GPU2EXE_RT_LIB_NAME` are accepted
+as backward-compatible aliases, not required configuration. `install`/`verify-uninstall`
+and runtime discovery read manifest roles rather than assuming fixed filenames.
+
+Runtime discovery order for each tool role (driver `process.cpp`):
+1. explicit CLI option (`--gpu2exe`, `--front`, `--front-gpu`, `--cl`);
+2. environment override (`GPU2EXE`/`GPU2EXE_EXE`, `GPU2EXE_FRONT_CPU` then
+   `GPU2EXE_FRONT`/`GPU2EXE_FRONT_EXE`, `GPU2EXE_FRONT_GPU`/`GPU2EXE_GPU_FRONT_EXE`/
+   `GPU2EXE_GPU_FRONT`, `GPU2EXE_CL`/`GPU2EXE_CL_EXE`);
+3. roles read from `build-manifest.json` beside the running driver, resolved in the
+   driver's own directory (plus repository `build\` fallback);
+4. names derived from the driver executable's own stem (`mytool_driver.exe` ->
+   `mytool.exe`, `mytool_front.exe`, `mytool_front_cpu.exe`);
+5. `PATH`.
+`GPU2EXE_ROOT` overrides the repository root used for `scripts/gpu_guard.py` and the
+Python oracle script; sibling discovery still uses the driver executable's directory.
 
 ## 3. CLI contract (parity with scripts/compiler_driver.py at a0b6c05)
 
@@ -96,10 +137,17 @@ argument, optional `:`), `/Fe`/`/Fd`/`/Fm` (consumed, ignored), `/mp*` (ignored)
 
 Existing Python driver env names (same precedence):
 
-- Tools: `GPU2EXE`, `GPU2EXE_EXE`, `GPU2EXE_FRONT`, `GPU2EXE_FRONT_EXE`,
-  `GPU2EXE_FRONT_GPU`, `GPU2EXE_GPU_FRONT_EXE`, `GPU2EXE_GPU_FRONT`,
-  `GPU2EXE_CL`, `GPU2EXE_CL_EXE`
+- Tools (legacy overrides; manifest roles are the default source):
+  `GPU2EXE`, `GPU2EXE_EXE`, `GPU2EXE_FRONT_CPU` (alias), `GPU2EXE_FRONT`,
+  `GPU2EXE_FRONT_EXE`, `GPU2EXE_FRONT_GPU`, `GPU2EXE_GPU_FRONT_EXE`,
+  `GPU2EXE_GPU_FRONT`, `GPU2EXE_CL`, `GPU2EXE_CL_EXE`
 - Branding/toolchain: `GPU2EXE_TOOL_NAME`, `GPU2EXE_EXE_NAME`, `GPU2EXE_RT_LIB_NAME`
+  (legacy aliases used by `toolchain_paths.py` layout derivation)
+- Driver backend escape: `GPU2EXE_DRIVER` (`native`/unset = default hybrid compiler
+  driver, `python`/`py`/`oracle` = delegate to `compiler_driver.py`). Unknown values fail
+  with rc 2 in both the native driver and the Python entry point. Delegation uses
+  `GPU2EXE_PYTHON` if set, otherwise `python` from PATH, and requires Python + the
+  reference script; the normal native path has no Python dependency.
 - State: `GPU2EXE_DRIVER_STATE`, `GPU2EXE_STATE_FILE` (default
   `<TEMP>/gpu2exe_driver/state.jsonl`)
 - CPU-O2: `CPU_O2_TUS`, `GPU2EXE_CPU_O2_TUS`
@@ -122,13 +170,13 @@ Native-only shims (documented; not used by callers in production):
 | `util.h/.cpp` | strings, paths, UTF-8/Wide, SHA-256 (BCrypt), file helpers, temp dirs | os/pathlib/hashlib/tempfile helpers |
 | `options.h/.cpp` | response files, driver args, env CPU-O2 list, cl args, normalization, TU list helpers | `parse_driver_args`, `_parse_name_list`, `parse_cl_args`, `normalize_cl_flags`, `force_o2`, `translate_gpu_c_flags`, `source_kind`, `output_path_for`, `display_tu`, `is_cpu_o2` |
 | `pch.h/.cpp` | GXPCH001 validation, frontend fingerprint, markers, inert-prelude/prefix checks, prefix length, cluster planning, cache digest/path | `pch_cache_file_valid`, `pch_front_fingerprint`, `pch_marker_offsets`, `pch_common_anchor*`, `pch_leading_is_inert_bytes`, `pch_prelude_is_inert`, `pch_prefix_skip_reason`, `longest_common_prefix_len`, `pch_plan_groups`, `build_cached_pch` key part |
-| `process.h/.cpp` | tool resolution, `.py` command shaping, CreateProcessW + pipes + job object + timeout, output forwarding, GPU guard mutex | `resolve_tool`, `tool_command`, `build_tools`, `run_tool`, `gpu_guard_context`, `run_gpu_tool` |
+| `process.h/.cpp` | manifest-role/sibling tool discovery, `.py` command shaping, CreateProcessW + pipes + job object + timeout, output forwarding, GPU guard mutex | `resolve_tool`, `tool_command`, `build_tools`, `run_tool`, `gpu_guard_context`, `run_gpu_tool` |
 | `state.h/.cpp` | sorted/ASCII JSON writer, minimal JSON parser, locked JSONL append/reset/load, summary printer | `append_record`, `reset_state`, `load_records`, `print_summary` |
 | `coff.h/.cpp` | COFF header sanity check | `coff_check` |
 | `compile.h/.cpp` | single-TU pipeline (CPU-O2, GPU C, C++, direct-IR, gpu-front fallback, gpu2exe fallback/msvc fallback) plus object-cache hook | `compile_tu` |
-| `main.cpp` | entry point, help, summary/reset modes, pass-through, source loop | `main` |
+| `main.cpp` | entry point, `GPU2EXE_DRIVER=python` delegation, help, summary/reset modes, pass-through, source loop | `main` |
 | `selftest.cpp` | internal parity dump CLI for tests (arg/TU/PCH/COFF) | n/a |
-| `build.ps1` | host-only cl build of `build/gpu2exe_driver.exe` and `build/gpu2exe_driver_selftest.exe` | `cxx/build.ps1 -HostOnly` pattern |
+| `build.ps1` | host-only cl build of `<stem>_driver.exe` and `<stem>_driver_selftest.exe` (`-BuildDir`, `-Stem`, `-Force`; incremental up-to-date check) | `cxx/build.ps1 -HostOnly` pattern |
 
 Implemented after main 6e272e9 landed (new files, covered by parity tests):
 

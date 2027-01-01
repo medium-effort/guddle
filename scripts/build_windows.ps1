@@ -76,6 +76,18 @@ if (-not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
     exit $LASTEXITCODE
 }
 
+# ---- Single tool layout source (scripts\toolchain_paths.py) ----
+if (-not $PSBoundParameters.ContainsKey("ExeName")) {
+    $envTool = if ($env:GPU2EXE_TOOL_NAME) { $env:GPU2EXE_TOOL_NAME.Trim() } else { "" }
+    if ($envTool) { $ExeName = $envTool }
+}
+$stem = $ExeName.Trim()
+if ($stem -match '(?i)\.exe$') { $stem = $stem.Substring(0, $stem.Length - 4) }
+if (-not $stem) { $stem = "gpu2exe" }
+$layoutJson = & python (Join-Path $PSScriptRoot "toolchain_paths.py") --layout --json --stem $stem
+if ($LASTEXITCODE -ne 0 -or -not $layoutJson) { throw "toolchain_paths.py failed" }
+$layout = ($layoutJson -join "`n") | ConvertFrom-Json
+
 # ---- MSVC environment (vcvars64) ----
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -88,6 +100,15 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     foreach ($line in $envDump) {
         $i = $line.IndexOf("=")
         if ($i -gt 0) { [Environment]::SetEnvironmentVariable($line.Substring(0, $i), $line.Substring($i + 1), "Process") }
+    }
+}
+
+# ---- Host-only hybrid compiler driver (cl only; names/roles from the shared layout) ----
+if (-not $List) {
+    $driverScript = Join-Path $root "driver\build.ps1"
+    if (Test-Path $driverScript) {
+        & $driverScript -BuildDir $BuildDir -Stem $stem -Force:$Clean
+        if ($LASTEXITCODE -ne 0) { throw "Hybrid compiler driver build failed" }
     }
 }
 
@@ -154,7 +175,7 @@ try {
     $m = [regex]::Match(($nvccOut -join "`n"), 'release\s+(\d+\.\d+)')
     if ($m.Success) { $cudaVer = $m.Groups[1].Value }
 } catch { }
-& python (Join-Path $PSScriptRoot "write_build_manifest.py") --build-dir $BuildDir --version $Version --arch ($Arch -join '/') --cuda $cudaVer --msvc $env:VCToolsVersion
+& python (Join-Path $PSScriptRoot "write_build_manifest.py") --build-dir $BuildDir --version $Version --arch ($Arch -join '/') --cuda $cudaVer --msvc $env:VCToolsVersion --stem $stem
 $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 # sm_120 is made from the general code for sm_86. From its own, CUDA 12.8 was still busy with arch_d.cu after 25 minutes; this way takes 3.
 $target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
@@ -288,7 +309,7 @@ foreach ($e in $procs) {
 if ($failed.Count -gt 0) { throw "Compilation failed: $($failed -join ', ') (full logs in build\*.log)" }
 
 $objs = $units | ForEach-Object { "`"$(Join-Path $build "$($_.name).obj")`"" }
-$exe = Join-Path $build "$ExeName.exe"
+$exe = Join-Path $build $layout.tool
 if (Test-Path $exe) {
     Start-Process $exe "--server-stop" -Wait -WindowStyle Hidden  # a running background process locks the file
     for ($i = 0; $i -lt 50 -and (Test-Path $exe); $i++) { try { Remove-Item $exe } catch { Start-Sleep -Milliseconds 100 } }
@@ -297,7 +318,7 @@ if (Test-Path $exe) {
 & $nvcc @target @($objs | ForEach-Object { $_.Trim('"') }) -Xlinker setargv.obj -Xlinker /NOIMPLIB -Xlinker /NOEXP -o $exe
 if ($LASTEXITCODE -ne 0) { throw "Link failed" }
 
-if ($NoCard) { Write-Host "Built $exe, without gpu2exe_rt.lib"; return }
+if ($NoCard) { Write-Host "Built $exe, without $($layout.rt_lib)"; return }
 
 # The runtime functions that Microsoft's libraries lack, compiled by gpu2exe itself.
 $rtObjs = @()
@@ -308,7 +329,7 @@ foreach ($f in Get-ChildItem (Join-Path $root "runtime") -Filter *.c) {
     $rtObjs += Split-Path -Leaf $o
 }
 Push-Location $build # the library remembers the path of each file it is given
-try { & lib.exe /nologo "/out:${ExeName}_rt.lib" @rtObjs; $code = $LASTEXITCODE } finally { Pop-Location }
+try { & lib.exe /nologo "/out:$($layout.rt_lib)" @rtObjs; $code = $LASTEXITCODE } finally { Pop-Location }
 if ($code -ne 0) { throw "lib.exe failed" }
 if (-not $Version) { $Version = $env:GPU2EXE_VERSION }
 if (-not $Version) { $Version = "0.1.1" }
@@ -318,5 +339,5 @@ try {
     $m = [regex]::Match(($nvccOut -join "`n"), 'release\s+(\d+\.\d+)')
     if ($m.Success) { $cudaVer = $m.Groups[1].Value }
 } catch { }
-& python (Join-Path $PSScriptRoot "write_build_manifest.py") --build-dir $BuildDir --version $Version --arch ($Arch -join '/') --cuda $cudaVer --msvc $env:VCToolsVersion
+& python (Join-Path $PSScriptRoot "write_build_manifest.py") --build-dir $BuildDir --version $Version --arch ($Arch -join '/') --cuda $cudaVer --msvc $env:VCToolsVersion --stem $stem
 Write-Host "Built $exe"

@@ -122,12 +122,14 @@ def selftest_json(args, cwd, env=None):
 def clean_env(extra=None):
     env = dict(os.environ)
     for key in ("GPU2EXE", "GPU2EXE_EXE", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE",
-                "GPU2EXE_FRONT_GPU", "GPU2EXE_GPU_FRONT_EXE", "GPU2EXE_GPU_FRONT",
-                "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE", "GPU2EXE_STATE_FILE",
-                "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS", "GPU2EXE_GUARD_HELD",
+                "GPU2EXE_FRONT_CPU", "GPU2EXE_FRONT_GPU", "GPU2EXE_GPU_FRONT_EXE",
+                "GPU2EXE_GPU_FRONT", "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE",
+                "GPU2EXE_STATE_FILE", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS", "GPU2EXE_GUARD_HELD",
                 "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
                 "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_OBJ_CACHE_DIR",
-                "GPU2EXE_DRIVER_PROFILE", "GPU2EXE_DRIVER_PROFILE_PCH"):
+                "GPU2EXE_DRIVER_PROFILE", "GPU2EXE_DRIVER_PROFILE_PCH", "GPU2EXE_DRIVER",
+                "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME", "GPU2EXE_RT_LIB_NAME",
+                "GPU2EXE_ROOT"):
         env.pop(key, None)
     if extra:
         env.update(extra)
@@ -195,7 +197,10 @@ class Harness:
         if driver_opts:
             cmd += list(driver_opts)
         cmd += list(args)
-        proc = subprocess.run(cmd, cwd=str(cwd), env=self.env(env_extra), capture_output=True,
+        call_env = dict(env_extra or {})
+        if driver == "python":
+            call_env.setdefault("GPU2EXE_DRIVER", "python")
+        proc = subprocess.run(cmd, cwd=str(cwd), env=self.env(call_env), capture_output=True,
                               text=True, errors="replace", timeout=60)
         calls = self.read_log()
         records = []
@@ -1081,6 +1086,158 @@ def main():
               ws_py[0].returncode == 0 and len(out_files(ws_dir)) == 3,
               (ws_py[0].returncode, ws_py[0].stderr))
 
+        # --- 5b. Native driver default path, Python oracle escape, manifest roles. ---
+        default_help = subprocess.run([PY, str(PY_DRIVER), "--help"], cwd=str(ROOT),
+                                      env=clean_env(), capture_output=True, text=True,
+                                      errors="replace", timeout=60)
+        check("python driver entry defaults to native driver",
+              default_help.returncode == 0
+              and "gpu2exe hybrid compiler driver" in default_help.stdout
+              and "Reference implementation and full contract" in default_help.stdout,
+              default_help.stdout[:300] + default_help.stderr[:200])
+        oracle_help = subprocess.run([PY, str(PY_DRIVER), "--help"], cwd=str(ROOT),
+                                     env=clean_env({"GPU2EXE_DRIVER": "python"}),
+                                     capture_output=True, text=True, errors="replace", timeout=60)
+        check("GPU2EXE_DRIVER=python selects Python oracle entry",
+              oracle_help.returncode == 0
+              and "Hybrid gpu2exe / MSVC compiler driver" in oracle_help.stdout
+              and "Reference implementation and full contract" not in oracle_help.stdout,
+              oracle_help.stdout[:200])
+
+        bad_mode = subprocess.run([str(DRIVER), "--help"], cwd=str(ROOT),
+                                  env=clean_env({"GPU2EXE_DRIVER": "bogus"}),
+                                  capture_output=True, text=True, errors="replace", timeout=60)
+        check("unknown GPU2EXE_DRIVER is rejected",
+              bad_mode.returncode == 2 and "unknown GPU2EXE_DRIVER" in bad_mode.stderr,
+              (bad_mode.returncode, bad_mode.stderr))
+
+        esc_dir = base / "escape_case"
+        (esc_dir / "src").mkdir(parents=True)
+        (esc_dir / "work").mkdir()
+        (esc_dir / "src" / "hello.c").write_text("int hello(void) { return 1; }\n",
+                                                 encoding="utf-8")
+        esc_state = esc_dir / "state.jsonl"
+        esc_args = ["/nologo", "/c", "/Foout\\hello.obj", "src/hello.c"]
+        py_esc_proc, py_esc_calls, py_esc_recs = h.compile(
+            "python", esc_dir, esc_state, esc_args, work_dir=esc_dir / "work")
+        try:
+            esc_state.unlink()
+        except OSError:
+            pass
+        nv_esc_proc, nv_esc_calls, nv_esc_recs = h.compile(
+            "native", esc_dir, esc_state, esc_args, work_dir=esc_dir / "work",
+            env_extra={"GPU2EXE_DRIVER": "python"})
+        check("native driver GPU2EXE_DRIVER=python delegates to oracle",
+              nv_esc_proc.returncode == py_esc_proc.returncode == 0
+              and normalize_calls(nv_esc_calls) == normalize_calls(py_esc_calls)
+              and [normalize_record(r) for r in nv_esc_recs]
+              == [normalize_record(r) for r in py_esc_recs]
+              and normalize_text(nv_esc_proc.stdout) == normalize_text(py_esc_proc.stdout),
+              (nv_esc_proc.stderr, nv_esc_calls, py_esc_calls, nv_esc_recs, py_esc_recs))
+
+        role_tool = r'''import pathlib, struct, sys
+def write_coff(path):
+    header = struct.pack("<HHIIIHH", 0x8664, 1, 0, 64, 1, 0, 0)
+    section = bytearray(40); section[0:5] = b".data"
+    struct.pack_into("<I", section, 16, 4); struct.pack_into("<I", section, 20, 60)
+    struct.pack_into("<I", section, 36, 0xC0000040)
+    data = header + bytes(section) + b"\0\0\0\0" + b"sym\0\0\0\0\0" + struct.pack("<IhHBB", 0, 1, 0, 2, 0) + b"\0\0\0\0"
+    pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(path).write_bytes(data)
+def main():
+    argv = sys.argv[1:]
+    out = argv[argv.index("-o") + 1] if "-o" in argv else None
+    outdir = argv[argv.index("--outdir") + 1] if "--outdir" in argv else None
+    if out is None and outdir:
+        for arg in argv:
+            if arg.lower().endswith((".c", ".cpp")):
+                write_coff(pathlib.Path(outdir) / (pathlib.Path(arg).stem + ".o"))
+        return 0
+    if out:
+        write_coff(out)
+        return 0
+    return 2
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+        role_front = r'''import pathlib, sys
+def main():
+    argv = sys.argv[1:]
+    if "--ir-bundle" in argv:
+        pathlib.Path(argv[argv.index("--ir-bundle") + 1]).write_bytes(b"GXIRBND1" + b"x" * 32)
+        return 0
+    if "--all" in argv:
+        pathlib.Path(argv[-1]).write_text("int role_translated;\n", encoding="utf-8")
+        return 0
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+        bundle = base / "role_bundle"
+        bundle.mkdir()
+        shutil.copy2(DRIVER, bundle / "custom_driver.exe")
+        (bundle / "role_tool.py").write_text(role_tool, encoding="utf-8")
+        (bundle / "role_front.py").write_text(role_front, encoding="utf-8")
+        (bundle / "role_front_cpu.py").write_text(role_front, encoding="utf-8")
+        (bundle / "build-manifest.json").write_text(json.dumps({
+            "tool_stem": "mytool",
+            "roles": {
+                "tool": "role_tool.py",
+                "compiler": "role_tool.py",
+                "driver": "custom_driver.exe",
+                "front": "role_front.py",
+                "front_cpu": "role_front_cpu.py",
+                "rt_lib": "mytool_rt.lib",
+            },
+            "files": {},
+        }), encoding="utf-8")
+        role_case = base / "role_case"
+        (role_case / "src").mkdir(parents=True)
+        (role_case / "work").mkdir()
+        (role_case / "src" / "foo.cpp").write_text("int foo() { return 1; }\n", encoding="utf-8")
+        role_state = role_case / "state.jsonl"
+        h.write_config({})
+        role_env = h.env()
+        role_env.pop("FAKE_TOOL_LOG", None)
+        role_cmd = [
+            str(bundle / "custom_driver.exe"), "--cl", str(h.tools / "cl.py"),
+            "--state-file", str(role_state), "--work-dir", str(role_case / "work"),
+            "--no-guard", "--no-obj-cache", "--direct-ir",
+            "/nologo", "/c", "/Foout\\foo.obj", "/std:c++20", "src/foo.cpp",
+        ]
+        role_proc = subprocess.run(role_cmd, cwd=str(role_case), env=role_env,
+                                   capture_output=True, text=True, errors="replace",
+                                   timeout=60)
+        role_recs = [json.loads(ln) for ln in role_state.read_text(encoding="utf-8").splitlines()
+                     if ln.strip()] if role_state.is_file() else []
+        check("runtime discovery uses build-manifest role names beside driver",
+              role_proc.returncode == 0 and (role_case / "out" / "foo.obj").is_file()
+              and bool(role_recs) and role_recs[-1].get("route") == "gpu_direct_ir",
+              (role_proc.returncode, role_proc.stderr, role_recs))
+
+        # GPU2EXE_FRONT_CPU env alias overrides front_cpu discovery.
+        alias_case = base / "alias_case"
+        (alias_case / "src").mkdir(parents=True)
+        (alias_case / "work").mkdir()
+        (alias_case / "src" / "foo.cpp").write_text("int foo() { return 1; }\n", encoding="utf-8")
+        alias_state = alias_case / "state.jsonl"
+        alias_cmd = [
+            str(DRIVER), "--gpu2exe", str(h.tools / "gpu2exe.py"),
+            "--cl", str(h.tools / "cl.py"), "--state-file", str(alias_state),
+            "--work-dir", str(alias_case / "work"), "--no-guard", "--no-obj-cache",
+            "--direct-ir", "/nologo", "/c", "/Foout\\foo.obj", "/std:c++20", "src/foo.cpp",
+        ]
+        h.write_config({})
+        alias_env = h.env({"GPU2EXE_FRONT_CPU": str(h.tools / "front.py")})
+        alias_proc = subprocess.run(alias_cmd, cwd=str(alias_case), env=alias_env,
+                                    capture_output=True, text=True, errors="replace", timeout=60)
+        alias_recs = [json.loads(ln) for ln in alias_state.read_text(encoding="utf-8").splitlines()
+                      if ln.strip()] if alias_state.is_file() else []
+        check("GPU2EXE_FRONT_CPU env override selects front_cpu tool",
+              alias_proc.returncode == 0 and (alias_case / "out" / "foo.obj").is_file()
+              and bool(alias_recs) and alias_recs[-1].get("route") == "gpu_direct_ir",
+              (alias_proc.returncode, alias_proc.stderr, alias_recs))
+
         # --- 6. State summary / reset parity on deterministic JSONL. ---
         summary_state = base / "summary_state.jsonl"
         summary_records = [
@@ -1125,10 +1282,10 @@ def main():
         for extra in ([], ["--verbose"]):
             py_sum = subprocess.run([PY, str(PY_DRIVER), "--summary", "--state-file",
                                      str(summary_state)] + extra, capture_output=True, text=True,
-                                    timeout=60)
+                                    timeout=60, env=clean_env({"GPU2EXE_DRIVER": "python"}))
             nv_sum = subprocess.run([str(DRIVER), "--summary", "--state-file",
                                      str(summary_state)] + extra, capture_output=True, text=True,
-                                    timeout=60)
+                                    timeout=60, env=clean_env())
             check("summary %s rc" % (extra or ["plain"]),
                   py_sum.returncode == nv_sum.returncode == 0, nv_sum.stderr)
             check("summary %s stdout parity" % (extra or ["plain"]),
@@ -1137,7 +1294,8 @@ def main():
         reset_state = base / "reset_state.jsonl"
         reset_state.write_text('{"key": "x"}\n', encoding="utf-8")
         nv_reset = subprocess.run([str(DRIVER), "--reset-summary", "--state-file",
-                                   str(reset_state)], capture_output=True, text=True, timeout=60)
+                                   str(reset_state)], capture_output=True, text=True, timeout=60,
+                                  env=clean_env())
         check("reset-summary clears state",
               nv_reset.returncode == 0 and reset_state.read_text(encoding="utf-8") == "",
               nv_reset.stderr)

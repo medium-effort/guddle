@@ -23,28 +23,51 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build"
+$stem = $ExeName.Trim()
+if ($stem -match '(?i)\.exe$') { $stem = $stem.Substring(0, $stem.Length - 4) }
+if (-not $stem) { $stem = "gpu2exe" }
+$layoutJson = & python (Join-Path $PSScriptRoot "toolchain_paths.py") --layout --json --stem $stem
+if ($LASTEXITCODE -ne 0 -or -not $layoutJson) { throw "toolchain_paths.py failed" }
+$layout = ($layoutJson -join "`n") | ConvertFrom-Json
+
 if (-not $SkipBuild) {
-    $env:NVCC_APPEND_FLAGS = "--threads $(($Arch -split ',').Count)" # the generations at the same time
-    & (Join-Path $PSScriptRoot "build_windows.ps1") -Arch $Arch -Jobs $Jobs -Clean -ExeName $ExeName
-    & (Join-Path $root "cxx\build.ps1") -Arch $Arch
+    # Build front/front_cpu first (HostOnly writes only a temporary host manifest), then
+    # the full GPU build last so its final manifest hashes every role artifact including
+    # the driver built by driver\build.ps1.
+    & (Join-Path $root "cxx\build.ps1") -HostOnly -Stem $stem
+    if ($LASTEXITCODE -ne 0) { throw "The CPU C++ front end was not built" }
+    & (Join-Path $root "cxx\build.ps1") -Arch $Arch -Stem $stem
     if ($LASTEXITCODE -ne 0) { throw "The C++ front end was not built" }
+    $env:NVCC_APPEND_FLAGS = "--threads $(($Arch -split ',').Count)" # the generations at the same time
+    & (Join-Path $PSScriptRoot "build_windows.ps1") -Arch $Arch -Jobs $Jobs -Clean -ExeName $stem
+    if ($LASTEXITCODE -ne 0) { throw "gpu2exe was not built" }
 }
-$programs = "$ExeName.exe", "${ExeName}_rt.lib", "front.exe" | ForEach-Object { Join-Path $build $_ }
+$programNames = @($layout.tool, $layout.rt_lib, $layout.front, $layout.front_cpu, $layout.driver)
+$programs = @($programNames | ForEach-Object { Join-Path $build $_ })
+foreach ($f in $programs) {
+    if (-not (Test-Path $f)) { throw "Missing release artifact: $f" }
+}
 # The folders of this computer do not belong in a public file.
 foreach ($f in $programs) {
     if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)).IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
         throw "$f contains the path of your user folder"
     }
 }
-$name = "$ExeName-$Version-windows-x64"
+$manifestPath = Join-Path $build "build-manifest.json"
+if (-not (Test-Path $manifestPath)) { throw "Missing build-manifest.json in build" }
+$name = "$stem-$Version-windows-x64"
 $out = Join-Path $build $name
 $zip = "$out.zip"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 if (Test-Path $zip) { Remove-Item $zip }
-New-Item -ItemType Directory "$out\build", "$out\cxx" | Out-Null
+New-Item -ItemType Directory "$out\build", "$out\cxx", "$out\scripts" | Out-Null
 Copy-Item $programs "$out\build"
+Copy-Item $manifestPath "$out\build"
 Copy-Item (Join-Path $root "LICENSE") $out
 Copy-Item (Join-Path $root "cxx\cpp2exe.ps1") "$out\cxx"
+foreach ($script in "compiler_driver.py", "toolchain_paths.py", "gpu_guard.py") {
+    Copy-Item (Join-Path $root "scripts\$script") "$out\scripts"
+}
 Copy-Item -Recurse (Join-Path $root "include"), (Join-Path $root "mingw") $out
 Copy-Item -Recurse (Join-Path $root "packaging\*") $out
 Compress-Archive -Path $out -DestinationPath $zip -CompressionLevel Optimal

@@ -7,7 +7,7 @@ Status: **experimental**. This fork may be unmaintained at any time. Default bin
 ## 1. Status and scope
 
 - C compiler: production-oriented Windows x64 COFF path used by Godot GDExtension builds.
-- Hybrid driver (`scripts/compiler_driver.py`): `cl.exe` drop-in wrapper that routes C/C++ TUs through the GPU compiler and falls back to MSVC.
+- Hybrid compiler driver (`build\gpu2exe_driver.exe`, default): native host-only `cl.exe` drop-in wrapper that routes C/C++ TUs through the GPU compiler and falls back to MSVC. The Python implementation (`scripts/compiler_driver.py`) remains as the reference/oracle behind the explicit `GPU2EXE_DRIVER=python` escape.
 - C++ front end: **preview subset**. Real GDExtension and Godot engine code compiles in practice, but C++ coverage is not complete.
 - Direct IR (`front --ir-bundle` / `gpu2exe --from-ir`): available, but end-to-end startup parity is still under debug — treat as experimental.
 - Shared-header PCH (`--pch`, opt-in): works. Mode d, 4 jobs: 98.5s with PCH vs 125.4s without (about 26.9s saved).
@@ -17,7 +17,7 @@ Status: **experimental**. This fork may be unmaintained at any time. Default bin
 ## 2. What it does
 
 - Compiles C to native Windows x64 executables and COFF objects on an NVIDIA GPU.
-- Wraps `cl.exe` for Godot/SCons builds through `scripts/compiler_driver.py`.
+- Wraps `cl.exe` for Godot/SCons builds through the hybrid compiler driver (`build\gpu2exe_driver.exe`; Python fallback `scripts/compiler_driver.py` via `GPU2EXE_DRIVER=python`).
 - Provides a CPU/GPU C++17 preview front end (`cxx/front`) that lowers C++ to C, then runs the GPU compiler.
 - Provides optional PCH snapshots for shared headers and optional CPU/GPU work-stealing.
 
@@ -27,20 +27,31 @@ Status: **experimental**. This fork may be unmaintained at any time. Default bin
 - CPU with AVX2.
 - NVIDIA GPU with a working driver.
 - Visual Studio 2022 or Build Tools with the C++ workload.
-- Python 3 for the hybrid driver and tests.
+- Python 3 for tests, build helper scripts, and the optional `GPU2EXE_DRIVER=python` reference driver fallback. Using the shipped hybrid compiler driver does not require Python.
 - To build guddle itself: CUDA Toolkit 12.8 (CUDA 13 drops `sm_61` support). A minimal toolkit with `nvcc`, `nvlink`, headers and libraries is enough; `cuobjdump`/`nvdisasm` are only needed for the optional `tests/win64/check_kernels.py` (which fails on a minimal install with "Could not find executable file 'nvdisasm'"). Runtime use does not need the CUDA Toolkit (driver only).
 - Tested hardware: GTX 1050 Ti, `sm_61`, 4 GB VRAM, MSVC 14.50, Windows SDK 10.0.26100.
 
 ## 4. Quick start: Godot GDExtension build
 
-Use the hybrid driver as a `cl.exe` replacement in your SCons/Godot build:
+Use the hybrid compiler driver as a `cl.exe` replacement in your SCons/Godot build (default native path):
 
 ```powershell
-python scripts\compiler_driver.py --fallback-msvc --jobs 4 --gpu-batch-size 64 --work-steal --pch --verbose --work-dir .\build\work <cl args>
-python scripts\compiler_driver.py --summary --state-file <state.jsonl>
+build\gpu2exe_driver.exe --fallback-msvc --jobs 4 --gpu-batch-size 64 --work-steal --pch --verbose --work-dir .\build\work <cl args>
+build\gpu2exe_driver.exe --summary --state-file <state.jsonl>
 ```
 
 Typical Godot GDExtension flags are preserved and normalized by the driver (CRT choice, iterator debug level, `/utf-8`).
+
+The Python reference driver stays available for bisect/parity behind an explicit escape (this requires Python 3):
+
+```powershell
+$env:GPU2EXE_DRIVER = "python"
+build\gpu2exe_driver.exe <cl args>                     # delegates to scripts\compiler_driver.py
+python scripts\compiler_driver.py <cl args>            # direct oracle entry, same escape honored
+$env:GPU2EXE_DRIVER = "native"                         # or remove it; native is the default
+```
+
+`python scripts\compiler_driver.py <cl args>` with no escape delegates to the built native driver by default. `GPU2EXE_DRIVER=python` selects the Python oracle in either entry point.
 
 ## 5. Build from source
 
@@ -56,18 +67,25 @@ CPU-only front-end iteration:
 powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -HostOnly
 ```
 
+The normal GPU build also builds the host-only hybrid compiler driver with `cl.exe` (no nvcc needed for the driver; `driver\build.ps1` can be run directly for fast driver-only iteration).
+
 Useful flags:
 
 - `scripts/build_windows.ps1`: `-Arch`, `-Clean`, `-Jobs`, `-Only`, `-ExeName`, `-List`, `-NoCard`, `-NoGlobalGuard`
-- `cxx/build.ps1`: `-Arch`, `-HostOnly`, `-Name`, `-NoGlobalGuard`
+- `cxx/build.ps1`: `-Arch`, `-HostOnly`, `-Name`, `-NoGlobalGuard`, `-Stem`
+- `driver/build.ps1`: `-BuildDir`, `-Stem`, `-Force`
 
-Tool names can be overridden without editing code:
+Tool layout comes from one stem (`-ExeName` or `GPU2EXE_TOOL_NAME`; default `gpu2exe`). `scripts/toolchain_paths.py` derives all artifact roles from it and `scripts/write_build_manifest.py` records them in `build/build-manifest.json` under `roles`:
 
-```powershell
-$env:GPU2EXE_TOOL_NAME = "mytool"
-$env:GPU2EXE_EXE_NAME = "mytool.exe"
-$env:GPU2EXE_RT_LIB_NAME = "mytool_rt.lib"
-```
+| Role | Default | Renamed stem `mytool` |
+|---|---|---|
+| tool/compiler exe | `gpu2exe.exe` | `mytool.exe` |
+| hybrid compiler driver | `gpu2exe_driver.exe` | `mytool_driver.exe` |
+| front | `front.exe` | `mytool_front.exe` |
+| front_cpu | `front.cpu.exe` | `mytool_front_cpu.exe` |
+| runtime library | `gpu2exe_rt.lib` | `mytool_rt.lib` |
+
+The default names stay upstream-compatible. A renamed build propagates every role through the manifest; install/verify and runtime discovery read those roles instead of assuming fixed filenames. Legacy `GPU2EXE_EXE_NAME` and `GPU2EXE_RT_LIB_NAME` env vars remain accepted as backward-compatible aliases, not as the configuration mechanism.
 
 ## 6. Install / uninstall
 
@@ -80,9 +98,11 @@ gpu2exe uninstall [--prefix <dir>] [--no-path]
 
 Default folder: `%LOCALAPPDATA%\Programs\<stem>`. Each install writes `install-manifest.txt` and, when present, `build-manifest.json`.
 
-## 7. Using the hybrid driver
+Install copies the manifest role artifacts (`tool`, `<stem>_driver.exe`, front/front_cpu role binaries, runtime library) plus `include\`, `mingw\`, `compiler_driver.py` and `toolchain_paths.py`. `install --help` names the computed driver file for the executable being installed; renamed tools such as `mytool.exe` install `mytool_driver.exe` and their manifest role binaries. The installed default path runs `mytool_driver.exe` without Python; `GPU2EXE_DRIVER=python` is the optional Python fallback.
 
-`scripts/compiler_driver.py` is a `cl.exe` drop-in. Options include:
+## 7. Using the hybrid compiler driver
+
+`build\gpu2exe_driver.exe` (role name from `build-manifest.json`) is the default `cl.exe` drop-in. `scripts/compiler_driver.py` is the Python reference/oracle implementation, selected only with `GPU2EXE_DRIVER=python`. Options include:
 
 - `--jobs N`, `--gpu-batch-size N`
 - `--strict`, `--no-fallback`
@@ -92,7 +112,15 @@ Default folder: `%LOCALAPPDATA%\Programs\<stem>`. Each install writes `install-m
 - `--state-file <file>`, `--summary`, `--verbose`
 - `--no-guard`
 
-Tool discovery uses `--gpu2exe`, `--front`, `--cl`, then `GPU2EXE`, `GPU2EXE_FRONT`, `GPU2EXE_GPU_FRONT`, `GPU2EXE_CL`.
+Driver tool discovery order (each role independently):
+
+1. Explicit CLI options: `--gpu2exe`, `--front`, `--front-gpu`, `--cl`.
+2. Environment overrides: `GPU2EXE` / `GPU2EXE_EXE` (compiler), `GPU2EXE_FRONT_CPU` / `GPU2EXE_FRONT` / `GPU2EXE_FRONT_EXE` (front_cpu), `GPU2EXE_FRONT_GPU` / `GPU2EXE_GPU_FRONT_EXE` / `GPU2EXE_GPU_FRONT` (front), `GPU2EXE_CL` / `GPU2EXE_CL_EXE` (cl).
+3. Manifest roles from `build-manifest.json` beside the running driver, resolved in the driver's own directory (with repository `build\` fallback).
+4. Names derived from the driver executable's own stem (for example `mytool_driver.exe` -> `mytool.exe`, `mytool_front.exe`, `mytool_front_cpu.exe`; default `gpu2exe_driver.exe` -> `front.exe`, `front.cpu.exe`, `gpu2exe.exe`).
+5. `PATH`.
+
+Set `GPU2EXE_DRIVER=python` to run the Python reference driver for parity/bisect; the default is the native hybrid compiler driver (`GPU2EXE_DRIVER=native` may also be set explicitly).
 
 ## 8. Using gpu2exe directly
 
@@ -138,13 +166,14 @@ Keep upstream and fork-measured numbers separate.
 powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
 ```
 
-Note: the current package script does not yet include `front.cpu.exe` or `compiler_driver.py`; verify the produced zip before release.
+The package includes the manifest role artifacts (`build\gpu2exe.exe`, `build\gpu2exe_driver.exe`, `build\front.exe`, `build\front.cpu.exe`, `build\gpu2exe_rt.lib`), `build\build-manifest.json`, and `scripts\compiler_driver.py`, `scripts\toolchain_paths.py`, `scripts\gpu_guard.py` for the optional Python fallback; verify the produced zip before release.
 
 ## 12. Repository layout
 
-- `src/` — gpu2exe compiler
-- `cxx/` — C++ front end and tests
-- `scripts/` — build, hybrid driver, packaging, toolchain paths
+- `src/` - gpu2exe compiler and self-install
+- `driver/` - host-only hybrid compiler driver (default shipped driver)
+- `cxx/` - C++ front end and tests
+- `scripts/` - build, Python reference driver, packaging, toolchain layout
 - `tests/win64/` — Windows tests
 - `include/`, `mingw/` — headers used by self-install and compilation
 - `.agents/` — agent/worktree metadata (not part of the shipped product)

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <thread>
 
+#include "state.h"
 #include "util.h"
 
 namespace drv {
@@ -24,17 +25,99 @@ static std::string rstrip_ws(const std::string& s) {
     return s.substr(0, b);
 }
 
+std::string exe_path_utf8() {
+    wchar_t buf[32768];
+    DWORD n = GetModuleFileNameW(nullptr, buf, 32768);
+    if (n == 0 || n >= 32768) return std::string();
+    return utf8_from_wide(std::wstring(buf, n));
+}
+
+std::string exe_directory() {
+    std::string exe = exe_path_utf8();
+    if (exe.empty()) return current_dir();
+    return dirname(exe);
+}
+
 std::string repo_root_from_exe() {
     std::string env_root = getenv_str("GPU2EXE_ROOT");
     if (!env_root.empty()) return absolute_path(env_root);
-    wchar_t buf[32768];
-    DWORD n = GetModuleFileNameW(nullptr, buf, 32768);
-    if (n == 0 || n >= 32768) return current_dir();
-    std::string exe = utf8_from_wide(std::wstring(buf, n));
+    std::string exe = exe_path_utf8();
+    if (exe.empty()) return current_dir();
     std::string dir = dirname(exe);
     std::string parent = dirname(dir);
     if (lower_ascii(basename(dir)) == "build" && !parent.empty()) return parent;
     return dir;
+}
+
+static bool safe_role_name(const std::string& value) {
+    if (value.empty()) return false;
+    if (is_abs_path(value) || value.find(':') != std::string::npos) return false;
+    std::string norm = replace_all(value, "\\", "/");
+    size_t pos = 0;
+    while (pos <= norm.size()) {
+        size_t end = norm.find('/', pos);
+        if (end == std::string::npos) end = norm.size();
+        std::string part = norm.substr(pos, end - pos);
+        if (part == "..") return false;
+        if (end == norm.size()) break;
+        pos = end + 1;
+    }
+    return true;
+}
+
+LayoutNames layout_names_from_exe(const std::string& exe_dir) {
+    LayoutNames layout;
+    // Derive fallback roles from own executable name and tool stem.
+    std::string own_exe = basename(exe_path_utf8());
+    std::string own_stem = stem(own_exe);
+    std::string base = own_stem;
+    if (ends_with(lower_ascii(base), "_driver")) {
+        base = base.substr(0, base.size() - 7);
+    }
+    if (base.empty()) base = toolchain_tool_name();
+    layout.stem = base;
+    layout.tool = base + ".exe";
+    layout.driver = own_exe.empty() ? (base + "_driver.exe") : own_exe;
+    layout.rt_lib = base + "_rt.lib";
+    if (lower_ascii(base) == "gpu2exe") {
+        layout.front = "front.exe";
+        layout.front_cpu = "front.cpu.exe";
+    } else {
+        layout.front = base + "_front.exe";
+        layout.front_cpu = base + "_front_cpu.exe";
+    }
+    // Merge manifest roles when build-manifest.json sits beside the executable.
+    std::string manifest_path = join_path(exe_dir, "build-manifest.json");
+    auto manifest_data = read_file_bytes(manifest_path);
+    if (manifest_data) {
+        auto parsed = JsonValue::parse(*manifest_data);
+        if (parsed && parsed->is_object()) {
+            const JsonValue* stem_field = parsed->get("tool_stem");
+            if (stem_field && stem_field->is_string() && !stem_field->s.empty()) {
+                layout.stem = stem_field->s;
+            }
+            const JsonValue* roles = parsed->get("roles");
+            if (roles && roles->is_object()) {
+                auto role_value = [&](const char* key) -> std::string {
+                    const JsonValue* v = roles->get(key);
+                    if (!v || !v->is_string() || !safe_role_name(v->s)) return std::string();
+                    return v->s;
+                };
+                std::string tool = role_value("tool");
+                if (tool.empty()) tool = role_value("compiler");
+                if (!tool.empty()) layout.tool = tool;
+                std::string driver = role_value("driver");
+                if (!driver.empty()) layout.driver = driver;
+                std::string front = role_value("front");
+                if (!front.empty()) layout.front = front;
+                std::string front_cpu = role_value("front_cpu");
+                if (!front_cpu.empty()) layout.front_cpu = front_cpu;
+                std::string rt_lib = role_value("rt_lib");
+                if (!rt_lib.empty()) layout.rt_lib = rt_lib;
+            }
+        }
+    }
+    return layout;
 }
 
 std::string python_interpreter() {
@@ -80,7 +163,8 @@ std::optional<std::string> resolve_tool(const std::optional<std::string>& explic
     }
     for (const std::string& rel : relative_candidates) {
         std::string normalized_rel = replace_all(rel, "/", "\\");
-        std::string candidate = join_path(root, normalized_rel);
+        std::string candidate = is_abs_path(normalized_rel) ? normalized_rel
+                                                            : join_path(root, normalized_rel);
         if (file_exists(candidate)) return candidate;
     }
     for (const std::string& name : path_names) {
@@ -91,18 +175,40 @@ std::optional<std::string> resolve_tool(const std::optional<std::string>& explic
 }
 
 Tools build_tools(const Options& opts, const std::string& root) {
-    std::string exe_name = toolchain_exe_name();
-    std::string exe_stem = stem(exe_name);
+    std::string exe_dir = exe_directory();
+    LayoutNames layout = layout_names_from_exe(exe_dir);
     Tools tools;
-    tools.gpu2exe = resolve_tool(opts.gpu2exe, {"GPU2EXE", "GPU2EXE_EXE"},
-                                 {"build/" + exe_name, exe_name}, {exe_name, exe_stem}, root);
-    tools.front = resolve_tool(opts.front, {"GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE"},
-                               {"build/front.cpu.exe", "front.cpu.exe"},
-                               {"front.cpu.exe", "front.cpu"}, root);
+    // Discovery order for each role: CLI option, legacy env override, sibling
+    // artifact next to this driver (name from build-manifest.json roles, or names
+    // derived from the driver executable's own stem), repository build folder,
+    // then PATH. GPU2EXE_FRONT_CPU is accepted as an alias for front.cpu.exe.
+    std::vector<std::string> gpu_candidates = {
+        join_path(exe_dir, layout.tool),
+        join_path(join_path(root, "build"), layout.tool),
+        join_path(root, layout.tool),
+    };
+    std::string tool_stem_name = stem(layout.tool);
+    tools.gpu2exe = resolve_tool(opts.gpu2exe, {"GPU2EXE", "GPU2EXE_EXE"}, gpu_candidates,
+                                 {layout.tool, tool_stem_name}, root);
+    std::vector<std::string> front_candidates = {
+        join_path(exe_dir, layout.front_cpu),
+        join_path(join_path(root, "build"), layout.front_cpu),
+        join_path(root, layout.front_cpu),
+    };
+    std::string front_stem_name = stem(layout.front_cpu);
+    tools.front = resolve_tool(opts.front,
+                               {"GPU2EXE_FRONT_CPU", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE"},
+                               front_candidates, {layout.front_cpu, front_stem_name}, root);
+    std::vector<std::string> front_gpu_candidates = {
+        join_path(exe_dir, layout.front),
+        join_path(join_path(root, "build"), layout.front),
+        join_path(root, layout.front),
+    };
+    std::string front_gpu_stem = stem(layout.front);
     tools.front_gpu = resolve_tool(
         opts.front_gpu,
         {"GPU2EXE_FRONT_GPU", "GPU2EXE_GPU_FRONT_EXE", "GPU2EXE_GPU_FRONT"},
-        {"build/front.exe", "front.exe"}, {"front.exe", "front"}, root);
+        front_gpu_candidates, {layout.front, front_gpu_stem}, root);
     tools.cl = resolve_tool(opts.cl, {"GPU2EXE_CL", "GPU2EXE_CL_EXE"}, {}, {"cl.exe", "cl"}, root);
     return tools;
 }

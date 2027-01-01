@@ -11,7 +11,19 @@
 #>
 param([Parameter(Mandatory)][string]$Source, [Alias("o")][string]$Out, [switch]$KeepC, [string]$ExeName = "gpu2exe")
 $root = Split-Path -Parent $PSScriptRoot
-$front = Join-Path $root "build\front.exe"; $gpu2exe = Join-Path $root "build\$ExeName.exe"
+$frontName = "front.exe"; $toolName = "$ExeName.exe"
+$manifestPath = Join-Path $root "build\build-manifest.json"
+if (Test-Path $manifestPath) {
+    try {
+        $manifest = [IO.File]::ReadAllText($manifestPath, [System.Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+        if ($manifest.roles) {
+            if ($manifest.roles.front) { $frontName = $manifest.roles.front }
+            if ($manifest.roles.tool) { $toolName = $manifest.roles.tool }
+            elseif ($manifest.roles.compiler) { $toolName = $manifest.roles.compiler }
+        }
+    } catch { $manifest = $null }
+}
+$front = Join-Path $root ("build\" + $frontName); $gpu2exe = Join-Path $root ("build\" + $toolName)
 foreach ($x in $front, $gpu2exe) { if (-not (Test-Path $x)) { Write-Host "Missing $x. Build it first, see README.md."; exit 2 } }
 if (-not (Test-Path $Source)) { Write-Host "Cannot find $Source"; exit 2 }
 if (-not $Out) { $Out = [IO.Path]::ChangeExtension($Source, ".exe") }

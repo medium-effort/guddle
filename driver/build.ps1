@@ -1,16 +1,48 @@
 <#
 .SYNOPSIS
-  Builds the native host-only compiler driver (build\gpu2exe_driver.exe) and its
-  parity selftest helper (build\gpu2exe_driver_selftest.exe) with cl.exe only.
+  Builds the host-only hybrid compiler driver (<stem>_driver.exe) and its parity
+  selftest helper (<stem>_driver_selftest.exe) with cl.exe only.
 .DESCRIPTION
-  No nvcc or GPU is needed. Objects go to build\driver_obj. Mirrors the vcvars
-  bootstrap used by cxx\build.ps1 -HostOnly.
+  No nvcc or GPU is needed. Artifact names come from scripts\toolchain_paths.py
+  (single source of truth derived from the tool stem). Objects go to
+  <BuildDir>\driver_obj. Mirrors the vcvars bootstrap used by cxx\build.ps1 -HostOnly.
+.PARAMETER BuildDir
+  Output folder (default: build).
+.PARAMETER Stem
+  Tool stem passed to toolchain_paths.py (default: env tool name or gpu2exe).
+.PARAMETER Force
+  Rebuild even when the driver outputs are newer than all driver sources.
 #>
-param()
+param(
+    [string]$BuildDir = "build",
+    [string]$Stem = "",
+    [switch]$Force
+)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$buildDir = Join-Path $root "build"
+if ([IO.Path]::IsPathRooted($BuildDir)) { $buildDir = $BuildDir } else { $buildDir = Join-Path $root $BuildDir }
 $objDir = Join-Path $buildDir "driver_obj"
+$layoutScript = Join-Path $root "scripts\toolchain_paths.py"
+$layoutArgs = @($layoutScript, "--layout", "--json")
+if ($Stem) { $layoutArgs += @("--stem", $Stem) }
+$layoutJson = & python @layoutArgs
+if ($LASTEXITCODE -ne 0 -or -not $layoutJson) { Write-Output "ERROR: toolchain_paths.py failed" -ForegroundColor Red; exit 1 }
+$layout = ($layoutJson -join "`n") | ConvertFrom-Json
+$driverOut = Join-Path $buildDir $layout.driver
+$selftestOut = Join-Path $buildDir $layout.driver_selftest
+
+if (-not $Force -and (Test-Path $driverOut) -and (Test-Path $selftestOut)) {
+    $inputs = @(Get-ChildItem $PSScriptRoot -File | Where-Object { $_.Extension -in ".cpp", ".h", ".ps1" })
+    if ($inputs.Count -gt 0) {
+        $newestInput = ($inputs | Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
+        $oldestOutput = @((Get-Item $driverOut), (Get-Item $selftestOut)) |
+            Measure-Object -Property LastWriteTimeUtc -Minimum | Select-Object -ExpandProperty Minimum
+        if ($newestInput -le $oldestOutput) {
+            Write-Output "Hybrid compiler driver up to date: $driverOut"
+            exit 0
+        }
+    }
+}
 
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUDE) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -41,8 +73,6 @@ function Invoke-DriverObjectCompile([string[]]$names) {
 
 Invoke-DriverObjectCompile ($coreSources + @("main.cpp", "selftest.cpp"))
 
-$driverOut = Join-Path $buildDir "gpu2exe_driver.exe"
-$selftestOut = Join-Path $buildDir "gpu2exe_driver_selftest.exe"
 if (Test-Path $driverOut) { Remove-Item $driverOut -ErrorAction Stop }
 if (Test-Path $selftestOut) { Remove-Item $selftestOut -ErrorAction Stop }
 
@@ -52,9 +82,9 @@ $selftestObjs = @()
 foreach ($n in ($coreSources + @("selftest.cpp"))) { $selftestObjs += $objects[$n] }
 
 & cl.exe /nologo /Fe"$driverOut" @driverObjs
-if ($LASTEXITCODE -ne 0) { Write-Output "ERROR: link failed for gpu2exe_driver.exe" -ForegroundColor Red; exit 1 }
+if ($LASTEXITCODE -ne 0) { Write-Output "ERROR: link failed for $($layout.driver)" -ForegroundColor Red; exit 1 }
 & cl.exe /nologo /Fe"$selftestOut" @selftestObjs
-if ($LASTEXITCODE -ne 0) { Write-Output "ERROR: link failed for gpu2exe_driver_selftest.exe" -ForegroundColor Red; exit 1 }
+if ($LASTEXITCODE -ne 0) { Write-Output "ERROR: link failed for $($layout.driver_selftest)" -ForegroundColor Red; exit 1 }
 
 Write-Output "Built $driverOut"
 Write-Output "Built $selftestOut"

@@ -16,7 +16,7 @@ using namespace drv;
 
 static void print_help() {
     std::printf(
-        "gpu2exe native compiler driver (hybrid gpu2exe / MSVC cl.exe drop-in wrapper)\n"
+        "gpu2exe hybrid compiler driver (cl.exe drop-in wrapper)\n"
         "\n"
         "Accepts cl.exe-style arguments plus driver options:\n"
         "  --front PATH --front-gpu PATH --gpu2exe PATH --cl PATH\n"
@@ -30,11 +30,62 @@ static void print_help() {
         "  --summary --reset-summary --no-obj-cache --obj-cache-limit-mb N\n"
         "  --obj-cache-limit-bytes N --obj-cache-dir PATH --help\n"
         "\n"
+        "Tool roles are read from build-manifest.json next to this driver (or derived\n"
+        "from its own stem). CLI options and GPU2EXE/GPU2EXE_FRONT/GPU2EXE_FRONT_CPU/\n"
+        "GPU2EXE_CL env vars override discovery. Set GPU2EXE_DRIVER=python to run the\n"
+        "Python reference driver (compiler_driver.py) for parity/bisect;\n"
+        "GPU2EXE_DRIVER=native (the default) runs this driver.\n"
+        "\n"
         "Reference implementation and full contract: scripts/compiler_driver.py and driver/DESIGN.md\n");
     std::fflush(stdout);
 }
 
+static int maybe_run_python_driver(int argc, wchar_t** wargv, const std::string& root,
+                                   const std::string& exe_dir) {
+    std::string mode = lower_ascii(trim_copy(getenv_str("GPU2EXE_DRIVER")));
+    if (mode.empty() || mode == "native" || mode == "exe") return -1;
+    if (!(mode == "python" || mode == "py" || mode == "oracle")) {
+        std::fprintf(stderr,
+                     "gpu2exe-driver: unknown GPU2EXE_DRIVER value: %s (use native or python)\n",
+                     mode.c_str());
+        return 2;
+    }
+    std::vector<std::string> candidates;
+    auto add_candidate = [&](const std::string& path) {
+        if (path.empty()) return;
+        for (const std::string& existing : candidates) {
+            if (existing == path) return;
+        }
+        candidates.push_back(path);
+    };
+    add_candidate(join_path(exe_dir, "compiler_driver.py"));
+    add_candidate(join_path(root, "compiler_driver.py"));
+    add_candidate(join_path(join_path(root, "scripts"), "compiler_driver.py"));
+    std::string script;
+    for (const std::string& candidate : candidates) {
+        if (file_exists(candidate)) {
+            script = candidate;
+            break;
+        }
+    }
+    if (script.empty()) {
+        std::fprintf(stderr,
+                     "gpu2exe-driver: GPU2EXE_DRIVER=python selected but compiler_driver.py was "
+                     "not found\n");
+        return 1;
+    }
+    std::vector<std::string> cmd = tool_command(script);
+    for (int i = 1; i < argc; ++i) cmd.push_back(utf8_from_wide(wargv[i]));
+    RunResult result = run_tool(cmd, 1000000000.0);
+    forward_cl_output(result);
+    return result.rc;
+}
+
 int wmain(int argc, wchar_t** wargv) {
+    std::string root = repo_root_from_exe();
+    std::string exe_dir = exe_directory();
+    int delegated = maybe_run_python_driver(argc, wargv, root, exe_dir);
+    if (delegated >= 0) return delegated;
     std::vector<std::string> argv;
     for (int i = 1; i < argc; ++i) argv.push_back(utf8_from_wide(wargv[i]));
 
@@ -69,7 +120,6 @@ int wmain(int argc, wchar_t** wargv) {
     }
 
     ClInfo cl_info = parse_cl_args(cl_args);
-    std::string root = repo_root_from_exe();
     Tools tools = build_tools(opts, root);
 
     if (!cl_info.is_compile) {
