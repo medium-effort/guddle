@@ -110,6 +110,25 @@ def main():
         if mode == "fail_generic":
             sys.stderr.write("error: internal gpu2exe failure\n")
             return 1
+        simd_names = [str(x).lower() for x in gcfg.get("simd_names", [])]
+        if simd_names and "--from-ir" not in argv:
+            bad_simd = None
+            for arg in argv:
+                if pathlib.Path(arg).name.lower() in simd_names:
+                    bad_simd = arg
+                    break
+            if bad_simd is not None:
+                if gcfg.get("simd_header_only"):
+                    sys.stderr.write(
+                        "gpu2exe: error: fake/include/x86intrin.h:3: "
+                        "#error gpu2exe does not support SSE/AVX intrinsics\n")
+                else:
+                    where = os.path.abspath(bad_simd) if gcfg.get("simd_abs", True) else bad_simd
+                    where = where.replace("\\", "/")
+                    sys.stderr.write(
+                        "gpu2exe: error: %s: fake/include/x86intrin.h:3: "
+                        "#error gpu2exe does not support SSE/AVX intrinsics\n" % where)
+                return 1
         if gcfg.get("fail_from_ir") and "--from-ir" in argv:
             sys.stderr.write("gpu2exe: fake from-ir failure\n")
             return 1
@@ -310,7 +329,7 @@ class Harness:
                     "GPU2EXE_STATE_FILE", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS",
                     "GPU2EXE_GUARD_HELD", "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME",
                     "GPU2EXE_RT_LIB_NAME", "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
-                    "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_DRIVER",
+                    "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_ROUTE_CACHE", "GPU2EXE_DRIVER",
                     "GPU2EXE_DRIVER_PROFILE", "GPU2EXE_DRIVER_PROFILE_PCH"):
             env.pop(key, None)
         # These tests exercise the Python reference/oracle driver explicitly.
@@ -1873,6 +1892,259 @@ def main():
               and all(rec.get("cache_hit") is False and rec["route"] == "gpu_cpp" for rec in recs_off)
               and len(h.calls("front")) == 2,
               (r.returncode, r2.returncode, h.calls(), recs_off))
+
+        # 47. Persistent negative route cache for deterministic unsupported-SIMD failures.
+        def route_cache_files(work_dir):
+            root = work_dir / "gpu2exe_route_cache"
+            if not root.is_dir():
+                return []
+            return sorted(p for p in root.iterdir() if p.is_file() and p.suffix == ".json")
+
+        def gpu_arg_names(call):
+            return [pathlib.Path(a).name.lower() for a in call["argv"]
+                    if pathlib.Path(a).suffix.lower() in (".c", ".cpp", ".cc", ".cxx")]
+
+        # 47a. Cold multi-source batch peels SIMD failures once; warm rerun skips them.
+        work = make_work(base, "route_cache_batch")
+        for name in ("bad_simd1.c", "good_a.c", "bad_simd2.c", "good_b.c"):
+            (work / name).write_text("int %s_fn(void) { return 1; }\n" % name[:-2], encoding="utf-8")
+        work_dir = work / "work"
+        work_dir.mkdir()
+        out1 = work / "objs1"
+        out1.mkdir()
+        cfg_simd = {"gpu2exe": {"simd_names": ["bad_simd1.c", "bad_simd2.c"]}}
+        batch_args = ["/nologo", "/c", "/Fo" + str(out1) + "/",
+                      "bad_simd1.c", "good_a.c", "bad_simd2.c", "good_b.c"]
+        state1 = base / "route_cache_batch1.jsonl"
+        r = h.compile(work, state1, batch_args, cfg_simd,
+                      driver_opts=["--jobs", "2", "--work-dir", str(work_dir)])
+        gpu = h.calls("gpu2exe")
+        cl = h.calls("cl")
+        recs = {rec["tu"]: rec for rec in h.read_state(state1)}
+        cold_bad_gpu = [c for c in gpu
+                        if any(n in ("bad_simd1.c", "bad_simd2.c") for n in gpu_arg_names(c))]
+        check("negative route cache cold batch compiles all TUs with MSVC fallback",
+              r.returncode == 0 and all((out1 / (n + ".obj")).is_file()
+                                        for n in ("bad_simd1", "good_a", "bad_simd2", "good_b"))
+              and len(cl) == 2 and len(cold_bad_gpu) >= 2
+              and recs.get("bad_simd1.c", {}).get("route") == "msvc_fallback"
+              and recs.get("bad_simd2.c", {}).get("route") == "msvc_fallback"
+              and recs.get("bad_simd1.c", {}).get("reason") == "gpu2exe_unsupported_simd"
+              and recs.get("bad_simd2.c", {}).get("reason") == "gpu2exe_unsupported_simd"
+              and recs.get("good_a.c", {}).get("route") == "gpu_c"
+              and recs.get("good_b.c", {}).get("route") == "gpu_c"
+              and not recs.get("bad_simd1.c", {}).get("route_cache_hit")
+              and len(route_cache_files(work_dir)) == 2,
+              (r.returncode, r.stderr, gpu, cl, recs, route_cache_files(work_dir)))
+        out2 = work / "objs2"
+        out2.mkdir()
+        state2 = base / "route_cache_batch2.jsonl"
+        r = h.compile(work, state2, ["/nologo", "/c", "/Fo" + str(out2) + "/",
+                                     "bad_simd1.c", "good_a.c", "bad_simd2.c", "good_b.c"],
+                      cfg_simd, driver_opts=["--jobs", "2", "--work-dir", str(work_dir)])
+        gpu = h.calls("gpu2exe")
+        cl = h.calls("cl")
+        recs = {rec["tu"]: rec for rec in h.read_state(state2)}
+        warm_bad_gpu = [c for c in gpu
+                        if any(n in ("bad_simd1.c", "bad_simd2.c") for n in gpu_arg_names(c))]
+        check("negative route cache warm batch skips GPU attempts for cached SIMD TUs",
+              r.returncode == 0 and len(warm_bad_gpu) == 0 and len(gpu) >= 1
+              and len(cl) == 2
+              and all((out2 / (n + ".obj")).is_file()
+                      for n in ("bad_simd1", "good_a", "bad_simd2", "good_b"))
+              and recs.get("bad_simd1.c", {}).get("route") == "msvc_fallback"
+              and recs.get("bad_simd2.c", {}).get("route") == "msvc_fallback"
+              and recs.get("bad_simd1.c", {}).get("route_cache_hit") is True
+              and recs.get("bad_simd2.c", {}).get("route_cache_hit") is True
+              and recs.get("bad_simd1.c", {}).get("reason") == "gpu2exe_unsupported_simd"
+              and recs.get("good_a.c", {}).get("route") == "gpu_c"
+              and recs.get("good_b.c", {}).get("route") == "gpu_c",
+              (r.returncode, r.stderr, gpu, cl, recs))
+        summ = h.summary(state2)
+        check("negative route cache summary keeps fallback reasons",
+              summ.returncode == 0 and "fallback reasons: gpu2exe_unsupported_simd=2" in summ.stdout,
+              summ.stdout)
+
+        # 47b. Source content change invalidates only that cached TU.
+        (work / "bad_simd1.c").write_text("int bad_simd1_changed(void) { return 7; }\n",
+                                          encoding="utf-8")
+        out3 = work / "objs3"
+        out3.mkdir()
+        state3 = base / "route_cache_batch3.jsonl"
+        r = h.compile(work, state3, ["/nologo", "/c", "/Fo" + str(out3) + "/",
+                                     "bad_simd1.c", "good_a.c", "bad_simd2.c", "good_b.c"],
+                      cfg_simd, driver_opts=["--jobs", "2", "--work-dir", str(work_dir)])
+        gpu = h.calls("gpu2exe")
+        recs = {rec["tu"]: rec for rec in h.read_state(state3)}
+        check("negative route cache source change invalidates only that TU",
+              r.returncode == 0
+              and any("bad_simd1.c" in gpu_arg_names(c) for c in gpu)
+              and not any("bad_simd2.c" in gpu_arg_names(c) for c in gpu)
+              and recs.get("bad_simd1.c", {}).get("route") == "msvc_fallback"
+              and not recs.get("bad_simd1.c", {}).get("route_cache_hit")
+              and recs.get("bad_simd2.c", {}).get("route_cache_hit") is True
+              and len(route_cache_files(work_dir)) >= 3,
+              (r.returncode, r.stderr, gpu, recs, route_cache_files(work_dir)))
+
+        # 47c. Single-source path caches SIMD fallback and invalidates on flag change.
+        work = make_work(base, "route_cache_single")
+        work_dir = work / "work"
+        work_dir.mkdir()
+        (work / "sim.c").write_text("int simd_fn(void) { return 1; }\n", encoding="utf-8")
+        cfg_sim = {"gpu2exe": {"simd_names": ["sim.c"]}}
+        out1 = work / "sim1.obj"
+        state1 = base / "route_cache_single1.jsonl"
+        r = h.compile(work, state1, ["/nologo", "/c", "/Fo" + str(out1), "sim.c"],
+                      cfg_sim, driver_opts=["--work-dir", str(work_dir)])
+        gpu1 = h.calls("gpu2exe")
+        cl1 = h.calls("cl")
+        rec1 = h.read_state(state1)[0]
+        out2 = work / "sim2.obj"
+        state2 = base / "route_cache_single2.jsonl"
+        r2 = h.compile(work, state2, ["/nologo", "/c", "/Fo" + str(out2), "sim.c"],
+                       cfg_sim, driver_opts=["--work-dir", str(work_dir)])
+        gpu2 = h.calls("gpu2exe")
+        cl2 = h.calls("cl")
+        rec2 = h.read_state(state2)[0]
+        out3 = work / "sim3.obj"
+        state3 = base / "route_cache_single3.jsonl"
+        r3 = h.compile(work, state3, ["/nologo", "/c", "/Fo" + str(out3), "/DSIMD=2", "sim.c"],
+                       cfg_sim, driver_opts=["--work-dir", str(work_dir)])
+        gpu3 = h.calls("gpu2exe")
+        rec3 = h.read_state(state3)[0]
+        check("negative route cache works on single-source path and flag change invalidates",
+              r.returncode == 0 and r2.returncode == 0 and r3.returncode == 0
+              and out1.is_file() and out2.is_file() and out3.is_file()
+              and len(gpu1) == 1 and len(cl1) == 1
+              and len(gpu2) == 0 and len(cl2) == 1
+              and len(gpu3) == 1
+              and rec1.get("route") == "msvc_fallback"
+              and rec1.get("reason") == "gpu2exe_unsupported_simd"
+              and not rec1.get("route_cache_hit")
+              and rec2.get("route_cache_hit") is True
+              and rec2.get("reason") == "gpu2exe_unsupported_simd"
+              and not rec3.get("route_cache_hit")
+              and rec3.get("reason") == "gpu2exe_unsupported_simd",
+              (r.returncode, r2.returncode, r3.returncode, gpu1, gpu2, gpu3, cl1, cl2,
+               rec1, rec2, rec3))
+
+        # 47d. Header-only GPU error (no source path) still learns after isolation.
+        work = make_work(base, "route_cache_header_only")
+        for name in ("bad_h1.c", "good_h.c", "bad_h2.c"):
+            (work / name).write_text("int %s_fn(void) { return 2; }\n" % name[:-2], encoding="utf-8")
+        work_dir = work / "work"
+        work_dir.mkdir()
+        cfg_hdr = {"gpu2exe": {"simd_names": ["bad_h1.c", "bad_h2.c"], "simd_header_only": True}}
+        out1 = work / "objs1"
+        out1.mkdir()
+        state1 = base / "route_cache_hdr1.jsonl"
+        r = h.compile(work, state1, ["/nologo", "/c", "/Fo" + str(out1) + "/",
+                                     "bad_h1.c", "good_h.c", "bad_h2.c"],
+                      cfg_hdr, driver_opts=["--jobs", "2", "--work-dir", str(work_dir)])
+        recs1 = {rec["tu"]: rec for rec in h.read_state(state1)}
+        out2 = work / "objs2"
+        out2.mkdir()
+        state2 = base / "route_cache_hdr2.jsonl"
+        r2 = h.compile(work, state2, ["/nologo", "/c", "/Fo" + str(out2) + "/",
+                                      "bad_h1.c", "good_h.c", "bad_h2.c"],
+                       cfg_hdr, driver_opts=["--jobs", "2", "--work-dir", str(work_dir)])
+        gpu2 = h.calls("gpu2exe")
+        recs2 = {rec["tu"]: rec for rec in h.read_state(state2)}
+        check("negative route cache learns header-only SIMD errors and skips them on rerun",
+              r.returncode == 0 and r2.returncode == 0
+              and all((out1 / (n + ".obj")).is_file() for n in ("bad_h1", "good_h", "bad_h2"))
+              and all((out2 / (n + ".obj")).is_file() for n in ("bad_h1", "good_h", "bad_h2"))
+              and len(route_cache_files(work_dir)) == 2
+              and recs1.get("good_h.c", {}).get("route") == "gpu_c"
+              and recs1.get("bad_h1.c", {}).get("route") == "msvc_fallback"
+              and not any(n in ("bad_h1.c", "bad_h2.c")
+                          for c in gpu2 for n in gpu_arg_names(c))
+              and recs2.get("bad_h1.c", {}).get("route_cache_hit") is True
+              and recs2.get("bad_h2.c", {}).get("route_cache_hit") is True
+              and recs2.get("good_h.c", {}).get("route") == "gpu_c",
+              (r.returncode, r2.returncode, r.stderr, r2.stderr, gpu2, recs1, recs2,
+               route_cache_files(work_dir)))
+
+        # 47e. Fallback failure is not cached; strict and env-disable bypass cache hits.
+        work = make_work(base, "route_cache_guards")
+        work_dir = work / "work"
+        work_dir.mkdir()
+        (work / "guard.c").write_text("int guard_fn(void) { return 3; }\n", encoding="utf-8")
+        cfg_bad = {"gpu2exe": {"simd_names": ["guard.c"]},
+                   "cl": {"mode": "fail_parse"}}
+        state1 = base / "route_cache_guard1.jsonl"
+        r = h.compile(work, state1, ["/nologo", "/c", "/Fo" + str(work / "g1.obj"), "guard.c"],
+                      cfg_bad, driver_opts=["--work-dir", str(work_dir)])
+        cache_after_fail = route_cache_files(work_dir)
+        cfg_ok = {"gpu2exe": {"simd_names": ["guard.c"]}}
+        state2 = base / "route_cache_guard2.jsonl"
+        r2 = h.compile(work, state2, ["/nologo", "/c", "/Fo" + str(work / "g2.obj"), "guard.c"],
+                       cfg_ok, driver_opts=["--work-dir", str(work_dir)])
+        gpu2 = h.calls("gpu2exe")
+        rec2 = h.read_state(state2)[0]
+        state3 = base / "route_cache_guard3.jsonl"
+        r3 = h.compile(work, state3, ["/nologo", "/c", "/Fo" + str(work / "g3.obj"), "guard.c"],
+                       cfg_ok, driver_opts=["--strict", "--work-dir", str(work_dir)])
+        gpu3 = h.calls("gpu2exe")
+        cl3 = h.calls("cl")
+        rec3 = h.read_state(state3)[0]
+        state4 = base / "route_cache_guard4.jsonl"
+        r4 = h.compile(work, state4, ["/nologo", "/c", "/Fo" + str(work / "g4.obj"), "guard.c"],
+                       cfg_ok, driver_opts=["--work-dir", str(work_dir)],
+                       env_extra={"GPU2EXE_ROUTE_CACHE": "0"})
+        gpu4 = h.calls("gpu2exe")
+        cl4 = h.calls("cl")
+        rec4 = h.read_state(state4)[0]
+        check("negative route cache only records successful fallbacks and respects strict/env-disable",
+              r.returncode != 0 and len(cache_after_fail) == 0
+              and r2.returncode == 0 and len(cache_after_fail) == 0 and len(route_cache_files(work_dir)) == 1
+              and any("guard.c" in gpu_arg_names(c) for c in gpu2)
+              and rec2.get("route") == "msvc_fallback"
+              and rec2.get("reason") == "gpu2exe_unsupported_simd"
+              and not rec2.get("route_cache_hit")
+              and r3.returncode != 0 and len(gpu3) == 1 and len(cl3) == 0
+              and rec3.get("route") == "failed"
+              and rec3.get("reason") == "gpu2exe_unsupported_simd"
+              and r4.returncode == 0 and len(gpu4) == 1 and len(cl4) == 1
+              and any("guard.c" in gpu_arg_names(c) for c in gpu4)
+              and rec4.get("route") == "msvc_fallback"
+              and not rec4.get("route_cache_hit"),
+              (r.returncode, cache_after_fail, r2.returncode, r3.returncode, r4.returncode,
+               gpu2, gpu3, cl3, gpu4, cl4, rec2, rec3, rec4, route_cache_files(work_dir)))
+
+        # 47f. C++ direct path skips preprocessing/frontend/gpu2exe on cached SIMD hit.
+        work = make_work(base, "route_cache_cpp")
+        work_dir = work / "work"
+        work_dir.mkdir()
+        (work / "thing.cpp").write_text("int thing_fn() { return 4; }\n", encoding="utf-8")
+        cfg_cpp = {"gpu2exe": {"simd_names": ["tu.c"]}}
+        state1 = base / "route_cache_cpp1.jsonl"
+        out1 = work / "thing1.obj"
+        r = h.compile(work, state1, ["/nologo", "/c", "/Fo" + str(out1), "/std:c++20", "thing.cpp"],
+                      cfg_cpp, driver_opts=["--work-dir", str(work_dir)])
+        cl1 = h.calls("cl")
+        front1 = h.calls("front")
+        gpu1 = h.calls("gpu2exe")
+        rec1 = h.read_state(state1)[0]
+        out2 = work / "thing2.obj"
+        state2 = base / "route_cache_cpp2.jsonl"
+        r2 = h.compile(work, state2, ["/nologo", "/c", "/Fo" + str(out2), "/std:c++20", "thing.cpp"],
+                       cfg_cpp, driver_opts=["--work-dir", str(work_dir)])
+        cl2 = h.calls("cl")
+        front2 = h.calls("front")
+        gpu2 = h.calls("gpu2exe")
+        rec2 = h.read_state(state2)[0]
+        check("negative route cache C++ hit skips preprocess, frontend and gpu2exe",
+              r.returncode == 0 and r2.returncode == 0 and out1.is_file() and out2.is_file()
+              and len(cl1) == 2 and len(front1) == 1 and len(gpu1) == 1
+              and rec1.get("route") == "msvc_fallback"
+              and rec1.get("reason") == "gpu2exe_unsupported_simd"
+              and len(cl2) == 1 and len(front2) == 0 and len(gpu2) == 0
+              and rec2.get("route") == "msvc_fallback"
+              and rec2.get("reason") == "gpu2exe_unsupported_simd"
+              and rec2.get("route_cache_hit") is True,
+              (r.returncode, r2.returncode, r.stderr, r2.stderr, cl1, front1, gpu1,
+               cl2, front2, gpu2, rec1, rec2))
 
     failed = 0
     for name, ok, detail in results:

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "coff.h"
+#include "route_cache.h"
 #include "state.h"
 #include "util.h"
 
@@ -54,6 +55,8 @@ struct Item {
     JsonValue record;
     double started = 0.0;
     bool cached_hit = false;
+    std::string route_cache_reason;
+    bool route_cache_hit = false;
 
     std::string tmp_dir;
     std::string pre;
@@ -253,6 +256,8 @@ public:
         base_flags_ = cl_info_.flags;
         show_includes_ = cl_info_.show_includes;
         cache_enabled_ = cache_ != nullptr && cache_->enabled();
+        route_cache_ = std::make_unique<NegativeRouteCache>(opts_, tools_, normalized_flags_,
+                                                            show_includes_);
         long long avail_start = available_memory_mb();
         mem_budget_ = avail_start < 0 ? -1 : std::max(512LL, static_cast<long long>(avail_start * 0.85));
 
@@ -311,6 +316,18 @@ public:
             }
         }
 
+        if (opts_.fallback && tools_.cl.has_value()) {
+            for (auto& item : items_) {
+                if (item->cached_hit || is_cpu_o2(item->source, opts_.cpu_o2)) continue;
+                try {
+                    item->route_cache_reason =
+                        route_cache_->lookup(item->source, item->kind);
+                } catch (...) {
+                    item->route_cache_reason.clear();
+                }
+            }
+        }
+
         profile_log("cache_prefetch_done");
         pool_ = std::make_unique<ThreadPool>(jobs_);
         pch_verbose_ = opts_.verbose;
@@ -337,7 +354,13 @@ public:
                     item->mode = "c";
                     item->gpu_src = item->source;
                     item->extra_flags = translate_gpu_c_flags(base_flags_);
-                    if (!tools_.gpu2exe.has_value()) {
+                    std::string cached_reason = item->route_cache_reason;
+                    if (!cached_reason.empty()) {
+                        item->route_cache_hit = true;
+                        submit_cpu([this, item, cached_reason]() {
+                            run_fallback_and_finalize(item, cached_reason, "", 0.0);
+                        });
+                    } else if (!tools_.gpu2exe.has_value()) {
                         submit_cpu([this, item]() {
                             run_fallback_and_finalize(item, "gpu2exe_missing",
                                                       toolchain_exe_name() + " not found", 0.0);
@@ -624,6 +647,9 @@ private:
                                    const std::string& log, double gpu2exe_seconds) {
         apply_pch_record_fields(item);
         JsonValue& record = item->record;
+        if (item->route_cache_hit) {
+            record.set("route_cache_hit", JsonValue::make_bool(true));
+        }
         const std::string& source = item->source;
         const std::string& obj_abs = item->obj_abs;
         double started = item->started;
@@ -698,6 +724,7 @@ private:
                             {"front", JsonValue::make_number(round3(front_s))},
                             {"gpu2exe", JsonValue::make_number(round3(gpu_s))},
                             {"cl", JsonValue::make_number(cl_seconds)}}));
+            if (route_cache_) route_cache_->record(item->source, item->kind, reason);
             cache_store_item(item);
             append_record(state_file_, record);
             cleanup_item(item);
@@ -999,6 +1026,12 @@ private:
         const std::string& source = item->source;
         JsonValue& record = item->record;
         double started = item->started;
+        std::string cached_reason = item->route_cache_reason;
+        if (!cached_reason.empty()) {
+            item->route_cache_hit = true;
+            run_fallback_and_finalize(item, cached_reason, "", 0.0);
+            return;
+        }
         ensure_item_paths(item);
         item->started = started;
         std::string gpu_fail_reason;
@@ -1214,20 +1247,35 @@ private:
     std::set<size_t> match_failed_items(const std::vector<std::shared_ptr<Item>>& items,
                                         const std::string& log) {
         std::set<size_t> matched;
-        const std::string prefix = "gpu2exe: error: ";
+        const char* prefixes[] = {"gpu2exe: error: ", "gpu2exe: error:", "gpu2exe: "};
         for (const std::string& raw_line : split_lines(log)) {
             std::string ln = lower_ascii(replace_all(raw_line, "\\", "/"));
-            size_t pos = ln.find(prefix);
-            if (pos == std::string::npos) continue;
-            std::string rest = ln.substr(pos + prefix.size());
+            std::string rest;
+            for (const char* prefix : prefixes) {
+                size_t pos = ln.find(prefix);
+                if (pos != std::string::npos) {
+                    rest = lstrip_chars(ln.substr(pos + std::string(prefix).size()),
+                                        " \t\r\n\f\v");
+                    break;
+                }
+            }
+            if (rest.empty()) continue;
+            if (!rest.empty() && rest[0] == '"') rest = rest.substr(1);
             for (size_t i = 0; i < items.size(); ++i) {
-                std::string raw_cand = replace_all(items[i]->gpu_src, "\\", "/");
-                std::string norm_cand = lower_ascii(raw_cand);
+                std::string norm_cand = lower_ascii(replace_all(items[i]->gpu_src, "\\", "/"));
                 std::string abs_cand =
                     lower_ascii(replace_all(absolute_path(items[i]->gpu_src), "\\", "/"));
                 bool hit = false;
-                if (!norm_cand.empty() && starts_with(rest, norm_cand + ":")) hit = true;
-                if (!abs_cand.empty() && starts_with(rest, abs_cand + ":")) hit = true;
+                for (const std::string& cand : {norm_cand, abs_cand}) {
+                    if (cand.empty()) continue;
+                    for (const char* delim : {":", "(", "\""}) {
+                        if (starts_with(rest, cand + delim)) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if (hit) break;
+                }
                 if (hit) {
                     matched.insert(i);
                     break;
@@ -1929,6 +1977,7 @@ private:
     Tools tools_;
     std::string root_;
     ObjCacheHook* cache_ = nullptr;
+    std::unique_ptr<NegativeRouteCache> route_cache_;
     CachedPchEmitter default_pch_emitter_;
     PchEmitter* pch_emitter_ = nullptr;
 

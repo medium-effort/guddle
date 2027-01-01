@@ -127,7 +127,8 @@ def clean_env(extra=None):
                 "GPU2EXE_STATE_FILE", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS", "GPU2EXE_GUARD_HELD",
                 "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
                 "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_OBJ_CACHE_DIR",
-                "GPU2EXE_DRIVER_PROFILE", "GPU2EXE_DRIVER_PROFILE_PCH", "GPU2EXE_DRIVER",
+                "GPU2EXE_ROUTE_CACHE", "GPU2EXE_DRIVER_PROFILE",
+                "GPU2EXE_DRIVER_PROFILE_PCH", "GPU2EXE_DRIVER",
                 "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME", "GPU2EXE_RT_LIB_NAME",
                 "GPU2EXE_ROOT"):
         env.pop(key, None)
@@ -1334,6 +1335,510 @@ if __name__ == "__main__":
         check("timeout record reason gpu2exe_timeout",
               bool(trecords) and trecords[-1].get("reason") == "gpu2exe_timeout"
               and trecords[-1].get("route") == "failed", trecords)
+
+        # --- 7. Persistent negative route cache (perf/simd-batch-failure 562a4a9). ---
+        def route_cache_files(case_work):
+            root = case_work / "gpu2exe_route_cache"
+            if not root.is_dir():
+                return []
+            return sorted(p for p in root.iterdir() if p.is_file() and p.suffix == ".json")
+
+        def route_cache_tmp_files(case_work):
+            root = case_work / "gpu2exe_route_cache"
+            if not root.is_dir():
+                return []
+            return sorted(p.name for p in root.iterdir()
+                          if p.is_file() and p.name.endswith(".tmp"))
+
+        def gpu_source_names(calls):
+            names = []
+            for call in calls:
+                if call.get("tool") != "gpu2exe":
+                    continue
+                for arg in call.get("argv", []):
+                    if pathlib.Path(arg).suffix.lower() in (".c", ".cpp", ".cc", ".cxx"):
+                        names.append(pathlib.Path(arg).name.lower())
+            return names
+
+        def tool_count(calls, tool):
+            return sum(1 for call in calls if call.get("tool") == tool)
+
+        def read_json_file(path):
+            return json.loads(path.read_text(encoding="utf-8"))
+
+        def unlink_quiet(path):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+        def sorted_records(records):
+            return sorted([normalize_record(r) for r in records],
+                          key=lambda r: json.dumps(r, sort_keys=True))
+
+        def sorted_calls(calls, work_dir=None):
+            norm = normalize_calls(calls)
+            if work_dir is not None:
+                prefix = str(work_dir)
+                for rec in norm:
+                    if "argv" in rec:
+                        rec["argv"] = [arg.replace(prefix, "<WORK>") for arg in rec["argv"]]
+            return sorted(norm, key=lambda r: json.dumps(r, sort_keys=True))
+
+        # 7a. Single-source cold/warm, cross-driver cache compatibility, entry parity.
+        rs_case = base / "route_single"
+        (rs_case / "src").mkdir(parents=True)
+        rc_source_text = "int simd_fn(void) { return 1; }\n"
+        (rs_case / "src" / "sim.c").write_text(rc_source_text, encoding="utf-8")
+        rc_cfg = {"gpu2exe": {"simd_names": ["sim.c"]}}
+        rc_args = ["/nologo", "/c", "/Foout\\sim.obj", "src/sim.c"]
+        rs_work = rs_case / "work"
+        rs_state = rs_case / "state.jsonl"
+
+        nv_cold = h.compile("native", rs_case, rs_state, rc_args, config=rc_cfg,
+                            work_dir=rs_work)
+        nv_files = route_cache_files(rs_work)
+        nv_entry = read_json_file(nv_files[0]) if len(nv_files) == 1 else {}
+        check("route cache native cold single-source records SIMD fallback",
+              nv_cold[0].returncode == 0 and (rs_case / "out" / "sim.obj").is_file()
+              and tool_count(nv_cold[1], "gpu2exe") == 1
+              and tool_count(nv_cold[1], "cl") == 1
+              and len(nv_files) == 1 and not route_cache_tmp_files(rs_work)
+              and len(nv_cold[2]) == 1
+              and nv_cold[2][0].get("route") == "msvc_fallback"
+              and nv_cold[2][0].get("reason") == "gpu2exe_unsupported_simd"
+              and "route_cache_hit" not in nv_cold[2][0]
+              and nv_entry.get("version") == 1
+              and nv_entry.get("key") == nv_files[0].stem
+              and nv_entry.get("reason") == "gpu2exe_unsupported_simd"
+              and nv_entry.get("kind") == "c"
+              and isinstance(nv_entry.get("flags"), list)
+              and len(str(nv_entry.get("tool_fingerprint", ""))) == 64
+              and len(str(nv_entry.get("source_sha256", ""))) == 64
+              and isinstance(nv_entry.get("created_ns"), int),
+              (nv_cold[0].returncode, nv_cold[0].stderr, nv_cold[1], nv_cold[2], nv_files))
+
+        unlink_quiet(rs_state)
+        shutil.rmtree(rs_case / "out", ignore_errors=True)
+        py_warm = h.compile("python", rs_case, rs_state, rc_args, config=rc_cfg,
+                            work_dir=rs_work)
+        check("route cache python oracle warm reads native entry",
+              py_warm[0].returncode == 0 and (rs_case / "out" / "sim.obj").is_file()
+              and tool_count(py_warm[1], "gpu2exe") == 0
+              and tool_count(py_warm[1], "cl") == 1
+              and len(py_warm[2]) == 1
+              and py_warm[2][0].get("route") == "msvc_fallback"
+              and py_warm[2][0].get("reason") == "gpu2exe_unsupported_simd"
+              and py_warm[2][0].get("route_cache_hit") is True,
+              (py_warm[0].returncode, py_warm[0].stderr, py_warm[1], py_warm[2]))
+
+        unlink_quiet(rs_state)
+        shutil.rmtree(rs_case / "out", ignore_errors=True)
+        nv_warm = h.compile("native", rs_case, rs_state, rc_args, config=rc_cfg,
+                            work_dir=rs_work)
+        check("route cache native warm skips GPU and still runs cl fallback",
+              nv_warm[0].returncode == 0 and (rs_case / "out" / "sim.obj").is_file()
+              and tool_count(nv_warm[1], "gpu2exe") == 0
+              and tool_count(nv_warm[1], "cl") == 1
+              and len(nv_warm[2]) == 1
+              and nv_warm[2][0].get("route") == "msvc_fallback"
+              and nv_warm[2][0].get("reason") == "gpu2exe_unsupported_simd"
+              and nv_warm[2][0].get("route_cache_hit") is True,
+              (nv_warm[0].returncode, nv_warm[0].stderr, nv_warm[1], nv_warm[2]))
+        check("route cache warm record parity native vs python",
+              sorted_records(nv_warm[2]) == sorted_records(py_warm[2])
+              and sorted_calls(nv_warm[1]) == sorted_calls(py_warm[1]),
+              (sorted_records(nv_warm[2]), sorted_records(py_warm[2]),
+               sorted_calls(nv_warm[1]), sorted_calls(py_warm[1])))
+
+        py_work = rs_case / "work_py"
+        py_work.mkdir(parents=True, exist_ok=True)
+        py_state = rs_case / "state_py.jsonl"
+        shutil.rmtree(rs_case / "out", ignore_errors=True)
+        py_cold = h.compile("python", rs_case, py_state, rc_args, config=rc_cfg,
+                            work_dir=py_work)
+        py_files = route_cache_files(py_work)
+        py_entry = read_json_file(py_files[0]) if len(py_files) == 1 else {}
+        nv_cmp = {k: v for k, v in nv_entry.items() if k != "created_ns"}
+        py_cmp = {k: v for k, v in py_entry.items() if k != "created_ns"}
+        check("route cache native entry matches python oracle fields",
+              py_cold[0].returncode == 0 and tool_count(py_cold[1], "gpu2exe") == 1
+              and tool_count(py_cold[1], "cl") == 1 and len(py_files) == 1
+              and nv_cmp == py_cmp,
+              (nv_cmp, py_cmp, py_cold[0].stderr))
+
+        unlink_quiet(py_state)
+        shutil.rmtree(rs_case / "out", ignore_errors=True)
+        nv_from_py = h.compile("native", rs_case, py_state, rc_args, config=rc_cfg,
+                               work_dir=py_work)
+        check("route cache native warm reads python entry",
+              nv_from_py[0].returncode == 0 and (rs_case / "out" / "sim.obj").is_file()
+              and tool_count(nv_from_py[1], "gpu2exe") == 0
+              and tool_count(nv_from_py[1], "cl") == 1
+              and len(nv_from_py[2]) == 1
+              and nv_from_py[2][0].get("route_cache_hit") is True
+              and nv_from_py[2][0].get("route") == "msvc_fallback"
+              and nv_from_py[2][0].get("reason") == "gpu2exe_unsupported_simd",
+              (nv_from_py[0].returncode, nv_from_py[0].stderr, nv_from_py[1], nv_from_py[2]))
+
+        # 7b. Key invalidation: flags, source content, INCLUDE, mode flags, tool hash.
+        flag_args = rc_args[:-1] + ["/DSIMD=2", "src/sim.c"]
+        nv_flag = h.compile("native", rs_case, rs_case / "state_flag.jsonl", flag_args,
+                            config=rc_cfg, work_dir=rs_work)
+        check("route cache flag change invalidates entry",
+              nv_flag[0].returncode == 0 and tool_count(nv_flag[1], "gpu2exe") == 1
+              and tool_count(nv_flag[1], "cl") == 1
+              and len(route_cache_files(rs_work)) == 2
+              and "route_cache_hit" not in nv_flag[2][0]
+              and nv_flag[2][0].get("reason") == "gpu2exe_unsupported_simd",
+              (nv_flag[0].returncode, nv_flag[0].stderr, nv_flag[1], nv_flag[2],
+               len(route_cache_files(rs_work))))
+
+        (rs_case / "src" / "sim.c").write_text("int simd_changed(void) { return 7; }\n",
+                                              encoding="utf-8")
+        nv_src = h.compile("native", rs_case, rs_case / "state_src.jsonl", rc_args,
+                           config=rc_cfg, work_dir=rs_work)
+        check("route cache source content change invalidates entry",
+              nv_src[0].returncode == 0 and tool_count(nv_src[1], "gpu2exe") == 1
+              and tool_count(nv_src[1], "cl") == 1
+              and len(route_cache_files(rs_work)) == 3
+              and "route_cache_hit" not in nv_src[2][0]
+              and nv_src[2][0].get("reason") == "gpu2exe_unsupported_simd",
+              (nv_src[0].returncode, nv_src[1], nv_src[2], len(route_cache_files(rs_work))))
+        (rs_case / "src" / "sim.c").write_text(rc_source_text, encoding="utf-8")
+
+        include_env = {"INCLUDE": str(rs_case / "fake_include")}
+        nv_inc = h.compile("native", rs_case, rs_case / "state_inc.jsonl", rc_args,
+                           config=rc_cfg, work_dir=rs_work, env_extra=include_env)
+        nv_inc_warm = h.compile("native", rs_case, rs_case / "state_inc2.jsonl", rc_args,
+                                config=rc_cfg, work_dir=rs_work, env_extra=include_env)
+        check("route cache INCLUDE env participates in entry key",
+              nv_inc[0].returncode == 0 and tool_count(nv_inc[1], "gpu2exe") == 1
+              and "route_cache_hit" not in nv_inc[2][0]
+              and len(route_cache_files(rs_work)) == 4
+              and nv_inc_warm[0].returncode == 0
+              and tool_count(nv_inc_warm[1], "gpu2exe") == 0
+              and tool_count(nv_inc_warm[1], "cl") == 1
+              and nv_inc_warm[2][0].get("route_cache_hit") is True,
+              (nv_inc[0].returncode, nv_inc[1], nv_inc[2], nv_inc_warm[1], nv_inc_warm[2],
+               len(route_cache_files(rs_work))))
+
+        nv_mode = h.compile("native", rs_case, rs_case / "state_mode.jsonl", rc_args,
+                            config=rc_cfg, driver_opts=["--direct-ir"], work_dir=rs_work)
+        check("route cache mode flags participate in entry key",
+              nv_mode[0].returncode == 0 and tool_count(nv_mode[1], "gpu2exe") == 1
+              and tool_count(nv_mode[1], "cl") == 1
+              and "route_cache_hit" not in nv_mode[2][0]
+              and len(route_cache_files(rs_work)) == 5,
+              (nv_mode[0].returncode, nv_mode[1], nv_mode[2], len(route_cache_files(rs_work))))
+
+        gpu_tool = h.tools / "gpu2exe.py"
+        gpu_tool_bytes = gpu_tool.read_bytes()
+        try:
+            gpu_tool.write_bytes(gpu_tool_bytes + b"\n# route cache fingerprint change\n")
+            nv_tool = h.compile("native", rs_case, rs_case / "state_tool.jsonl", rc_args,
+                                config=rc_cfg, work_dir=rs_work)
+        finally:
+            gpu_tool.write_bytes(gpu_tool_bytes)
+        nv_tool_warm = h.compile("native", rs_case, rs_case / "state_tool2.jsonl", rc_args,
+                                 config=rc_cfg, work_dir=rs_work)
+        check("route cache tool binary hash participates in fingerprint",
+              nv_tool[0].returncode == 0 and tool_count(nv_tool[1], "gpu2exe") == 1
+              and "route_cache_hit" not in nv_tool[2][0]
+              and len(route_cache_files(rs_work)) == 6
+              and nv_tool_warm[0].returncode == 0
+              and tool_count(nv_tool_warm[1], "gpu2exe") == 0
+              and nv_tool_warm[2][0].get("route_cache_hit") is True
+              and not route_cache_tmp_files(rs_work),
+              (nv_tool[0].returncode, nv_tool[1], nv_tool[2], nv_tool_warm[1], nv_tool_warm[2],
+               len(route_cache_files(rs_work))))
+
+        # 7c. Multi-source batch cold/warm parity, crossing driver-written caches.
+        rb_case = base / "route_batch"
+        (rb_case / "src").mkdir(parents=True)
+        for fname in ("bad_simd1.c", "good_a.c", "bad_simd2.c", "good_b.c"):
+            (rb_case / "src" / fname).write_text(
+                "int %s_fn(void) { return 1; }\n" % fname[:-2], encoding="utf-8")
+        rb_cfg = {"gpu2exe": {"simd_names": ["bad_simd1.c", "bad_simd2.c"]}}
+        rb_args = ["/nologo", "/c", "/Foout\\", "src/bad_simd1.c", "src/good_a.c",
+                   "src/bad_simd2.c", "src/good_b.c"]
+        rb_opts = ["--jobs", "2"]
+        rb_work_py = rb_case / "work_py"
+        rb_work_nv = rb_case / "work_nv"
+        rb_work_py.mkdir(parents=True, exist_ok=True)
+        rb_work_nv.mkdir(parents=True, exist_ok=True)
+
+        def bad_gpu_attempts(calls):
+            return [n for n in gpu_source_names(calls)
+                    if n in ("bad_simd1.c", "bad_simd2.c")]
+
+        py_cold_b = h.compile("python", rb_case, rb_case / "py_cold.jsonl", rb_args,
+                              config=rb_cfg, driver_opts=rb_opts, work_dir=rb_work_py)
+        py_cold_recs = {r["tu"]: r for r in py_cold_b[2]}
+        check("route cache python cold batch records SIMD fallbacks",
+              py_cold_b[0].returncode == 0
+              and len(bad_gpu_attempts(py_cold_b[1])) >= 2
+              and tool_count(py_cold_b[1], "cl") == 2
+              and len(route_cache_files(rb_work_py)) == 2
+              and py_cold_recs.get("src/bad_simd1.c", {}).get("route") == "msvc_fallback"
+              and py_cold_recs.get("src/bad_simd1.c", {}).get("reason")
+              == "gpu2exe_unsupported_simd"
+              and "route_cache_hit" not in py_cold_recs.get("src/bad_simd1.c", {})
+              and py_cold_recs.get("src/good_a.c", {}).get("route") == "gpu_c"
+              and py_cold_recs.get("src/good_b.c", {}).get("route") == "gpu_c",
+              (py_cold_b[0].returncode, py_cold_b[0].stderr, py_cold_b[1],
+               py_cold_b[2], route_cache_files(rb_work_py)))
+
+        unlink_quiet(rb_case / "py_cold.jsonl")
+        shutil.rmtree(rb_case / "out", ignore_errors=True)
+        nv_warm_b = h.compile("native", rb_case, rb_case / "nv_warm_shared.jsonl", rb_args,
+                              config=rb_cfg, driver_opts=rb_opts, work_dir=rb_work_py)
+        nv_warm_recs = {r["tu"]: r for r in nv_warm_b[2]}
+        check("route cache native batch warm skips cached SIMD GPU attempts",
+              nv_warm_b[0].returncode == 0
+              and not bad_gpu_attempts(nv_warm_b[1])
+              and tool_count(nv_warm_b[1], "gpu2exe") >= 1
+              and tool_count(nv_warm_b[1], "cl") == 2
+              and all((rb_case / "out" / (n + ".obj")).is_file()
+                      for n in ("bad_simd1", "good_a", "bad_simd2", "good_b"))
+              and nv_warm_recs.get("src/bad_simd1.c", {}).get("route") == "msvc_fallback"
+              and nv_warm_recs.get("src/bad_simd1.c", {}).get("reason")
+              == "gpu2exe_unsupported_simd"
+              and nv_warm_recs.get("src/bad_simd1.c", {}).get("route_cache_hit") is True
+              and nv_warm_recs.get("src/bad_simd2.c", {}).get("route_cache_hit") is True
+              and nv_warm_recs.get("src/good_a.c", {}).get("route") == "gpu_c"
+              and nv_warm_recs.get("src/good_b.c", {}).get("route") == "gpu_c"
+              and len(route_cache_files(rb_work_py)) == 2,
+              (nv_warm_b[0].returncode, nv_warm_b[0].stderr, nv_warm_b[1],
+               nv_warm_b[2], route_cache_files(rb_work_py)))
+
+        shutil.rmtree(rb_case / "out", ignore_errors=True)
+        py_warm_b = h.compile("python", rb_case, rb_case / "py_warm_shared.jsonl", rb_args,
+                              config=rb_cfg, driver_opts=rb_opts, work_dir=rb_work_py)
+        check("route cache batch warm record parity native vs python",
+              sorted_records(nv_warm_b[2]) == sorted_records(py_warm_b[2])
+              and not bad_gpu_attempts(py_warm_b[1])
+              and tool_count(py_warm_b[1], "cl") == 2,
+              (sorted_records(nv_warm_b[2]), sorted_records(py_warm_b[2]),
+               py_warm_b[1]))
+        check("route cache batch python summary keeps fallback reasons",
+              subprocess.run([PY, str(PY_DRIVER), "--summary", "--state-file",
+                              str(rb_case / "py_warm_shared.jsonl")],
+                             env=clean_env({"GPU2EXE_DRIVER": "python"}), capture_output=True,
+                             text=True, errors="replace", timeout=60).stdout.find(
+                                 "fallback reasons: gpu2exe_unsupported_simd=2") >= 0,
+              "missing fallback reasons line")
+
+        nv_cold_b = h.compile("native", rb_case, rb_case / "nv_cold.jsonl", rb_args,
+                              config=rb_cfg, driver_opts=rb_opts, work_dir=rb_work_nv)
+        nv_cold_recs = {r["tu"]: r for r in nv_cold_b[2]}
+        check("route cache native cold batch records SIMD fallbacks",
+              nv_cold_b[0].returncode == 0
+              and len(bad_gpu_attempts(nv_cold_b[1])) >= 2
+              and tool_count(nv_cold_b[1], "cl") == 2
+              and len(route_cache_files(rb_work_nv)) == 2
+              and nv_cold_recs.get("src/bad_simd1.c", {}).get("route") == "msvc_fallback"
+              and nv_cold_recs.get("src/bad_simd1.c", {}).get("reason")
+              == "gpu2exe_unsupported_simd"
+              and "route_cache_hit" not in nv_cold_recs.get("src/bad_simd1.c", {})
+              and nv_cold_recs.get("src/good_a.c", {}).get("route") == "gpu_c",
+              (nv_cold_b[0].returncode, nv_cold_b[0].stderr, nv_cold_b[1],
+               nv_cold_b[2], route_cache_files(rb_work_nv)))
+        check("route cache batch cold parity native vs python",
+              sorted_records(nv_cold_b[2]) == sorted_records(py_cold_b[2])
+              and sorted_calls(nv_cold_b[1], rb_work_nv)
+              == sorted_calls(py_cold_b[1], rb_work_py),
+              (sorted_records(nv_cold_b[2]), sorted_records(py_cold_b[2]),
+               sorted_calls(nv_cold_b[1], rb_work_nv),
+               sorted_calls(py_cold_b[1], rb_work_py)))
+
+        (rb_case / "src" / "bad_simd1.c").write_text(
+            "int bad_simd1_changed(void) { return 7; }\n", encoding="utf-8")
+        shutil.rmtree(rb_case / "out", ignore_errors=True)
+        nv_inv_b = h.compile("native", rb_case, rb_case / "nv_inv.jsonl", rb_args,
+                             config=rb_cfg, driver_opts=rb_opts, work_dir=rb_work_nv)
+        nv_inv_recs = {r["tu"]: r for r in nv_inv_b[2]}
+        check("route cache batch source change invalidates only that TU",
+              nv_inv_b[0].returncode == 0
+              and any("bad_simd1.c" in gpu_source_names([c]) for c in nv_inv_b[1]
+                      if c.get("tool") == "gpu2exe")
+              and not any("bad_simd2.c" in gpu_source_names([c]) for c in nv_inv_b[1]
+                          if c.get("tool") == "gpu2exe")
+              and "route_cache_hit" not in nv_inv_recs.get("src/bad_simd1.c", {})
+              and nv_inv_recs.get("src/bad_simd2.c", {}).get("route_cache_hit") is True
+              and len(route_cache_files(rb_work_nv)) >= 3,
+              (nv_inv_b[0].returncode, nv_inv_b[1], nv_inv_b[2],
+               route_cache_files(rb_work_nv)))
+
+        # 7d. Header-only GPU error (no source path) learns after batch isolation.
+        rh_case = base / "route_header_only"
+        (rh_case / "src").mkdir(parents=True)
+        for fname in ("bad_h1.c", "good_h.c", "bad_h2.c"):
+            (rh_case / "src" / fname).write_text(
+                "int %s_fn(void) { return 2; }\n" % fname[:-2], encoding="utf-8")
+        rh_cfg = {"gpu2exe": {"simd_names": ["bad_h1.c", "bad_h2.c"],
+                              "simd_header_only": True}}
+        rh_args = ["/nologo", "/c", "/Foout\\", "src/bad_h1.c", "src/good_h.c",
+                   "src/bad_h2.c"]
+        rh_py_work = rh_case / "work_py"
+        rh_nv_work = rh_case / "work_nv"
+        rh_py_work.mkdir(parents=True, exist_ok=True)
+        rh_nv_work.mkdir(parents=True, exist_ok=True)
+        py_h_cold = h.compile("python", rh_case, rh_case / "py_h_cold.jsonl", rh_args,
+                              config=rh_cfg, driver_opts=["--jobs", "2"], work_dir=rh_py_work)
+        unlink_quiet(rh_case / "py_h_cold.jsonl")
+        shutil.rmtree(rh_case / "out", ignore_errors=True)
+        nv_h_cold = h.compile("native", rh_case, rh_case / "nv_h_cold.jsonl", rh_args,
+                              config=rh_cfg, driver_opts=["--jobs", "2"], work_dir=rh_nv_work)
+        check("route cache header-only batch cold parity native vs python",
+              py_h_cold[0].returncode == nv_h_cold[0].returncode == 0
+              and len(route_cache_files(rh_py_work)) == 2
+              and len(route_cache_files(rh_nv_work)) == 2
+              and sorted_records(nv_h_cold[2]) == sorted_records(py_h_cold[2])
+              and sorted_calls(nv_h_cold[1], rh_nv_work)
+              == sorted_calls(py_h_cold[1], rh_py_work),
+              (sorted_records(nv_h_cold[2]), sorted_records(py_h_cold[2]),
+               sorted_calls(nv_h_cold[1], rh_nv_work),
+               sorted_calls(py_h_cold[1], rh_py_work)))
+        shutil.rmtree(rh_case / "out", ignore_errors=True)
+        nv_h_warm = h.compile("native", rh_case, rh_case / "nv_h_warm.jsonl", rh_args,
+                              config=rh_cfg, driver_opts=["--jobs", "2"], work_dir=rh_nv_work)
+        check("route cache header-only batch warm skips cached SIMD TUs",
+              nv_h_warm[0].returncode == 0
+              and not [n for n in gpu_source_names(nv_h_warm[1])
+                       if n in ("bad_h1.c", "bad_h2.c")]
+              and tool_count(nv_h_warm[1], "cl") == 2
+              and len(nv_h_warm[2]) == 3,
+              (nv_h_warm[0].returncode, nv_h_warm[0].stderr, nv_h_warm[1], nv_h_warm[2]))
+        nv_h_warm_recs = {r["tu"]: r for r in nv_h_warm[2]}
+        check("route cache header-only batch warm records hits for both SIMD TUs",
+              nv_h_warm[0].returncode == 0
+              and nv_h_warm_recs.get("src/bad_h1.c", {}).get("route_cache_hit") is True
+              and nv_h_warm_recs.get("src/bad_h2.c", {}).get("route_cache_hit") is True
+              and nv_h_warm_recs.get("src/good_h.c", {}).get("route") == "gpu_c",
+              (nv_h_warm[0].returncode, nv_h_warm[0].stderr, nv_h_warm[1], nv_h_warm[2]))
+
+        # 7e. C++ direct path cache hit skips preprocess/frontend/gpu2exe.
+        rcpp_case = base / "route_cpp"
+        (rcpp_case / "src").mkdir(parents=True)
+        (rcpp_case / "src" / "thing.cpp").write_text("int thing_fn() { return 4; }\n",
+                                                      encoding="utf-8")
+        rcpp_cfg = {"gpu2exe": {"simd_names": ["tu.c"]}}
+        rcpp_args = ["/nologo", "/c", "/Foout\\thing.obj", "/std:c++20", "src/thing.cpp"]
+        rcpp_work_py = rcpp_case / "work_py"
+        rcpp_work_nv = rcpp_case / "work_nv"
+        rcpp_work_py.mkdir(parents=True, exist_ok=True)
+        rcpp_work_nv.mkdir(parents=True, exist_ok=True)
+        py_cpp_cold = h.compile("python", rcpp_case, rcpp_case / "py_cpp_cold.jsonl",
+                                rcpp_args, config=rcpp_cfg, work_dir=rcpp_work_py)
+        unlink_quiet(rcpp_case / "py_cpp_cold.jsonl")
+        shutil.rmtree(rcpp_case / "out", ignore_errors=True)
+        nv_cpp_cold = h.compile("native", rcpp_case, rcpp_case / "nv_cpp_cold.jsonl",
+                                rcpp_args, config=rcpp_cfg, work_dir=rcpp_work_nv)
+        check("route cache C++ cold path parity native vs python",
+              py_cpp_cold[0].returncode == nv_cpp_cold[0].returncode == 0
+              and len(route_cache_files(rcpp_work_py)) == 1
+              and len(route_cache_files(rcpp_work_nv)) == 1
+              and sorted_records(nv_cpp_cold[2]) == sorted_records(py_cpp_cold[2])
+              and sorted_calls(nv_cpp_cold[1], rcpp_work_nv)
+              == sorted_calls(py_cpp_cold[1], rcpp_work_py),
+              (sorted_records(nv_cpp_cold[2]), sorted_records(py_cpp_cold[2]),
+               sorted_calls(nv_cpp_cold[1], rcpp_work_nv),
+               sorted_calls(py_cpp_cold[1], rcpp_work_py)))
+        shutil.rmtree(rcpp_case / "out", ignore_errors=True)
+        nv_cpp_warm = h.compile("native", rcpp_case, rcpp_case / "nv_cpp_warm.jsonl",
+                                rcpp_args, config=rcpp_cfg, work_dir=rcpp_work_py)
+        check("route cache C++ hit skips preprocess, frontend and gpu2exe",
+              nv_cpp_warm[0].returncode == 0 and tool_count(nv_cpp_warm[1], "cl") == 1
+              and tool_count(nv_cpp_warm[1], "front") == 0
+              and tool_count(nv_cpp_warm[1], "gpu2exe") == 0
+              and len(nv_cpp_warm[2]) == 1
+              and nv_cpp_warm[2][0].get("route") == "msvc_fallback"
+              and nv_cpp_warm[2][0].get("reason") == "gpu2exe_unsupported_simd"
+              and nv_cpp_warm[2][0].get("route_cache_hit") is True,
+              (nv_cpp_warm[0].returncode, nv_cpp_warm[0].stderr, nv_cpp_warm[1],
+               nv_cpp_warm[2]))
+        shutil.rmtree(rcpp_case / "out", ignore_errors=True)
+        py_cpp_warm = h.compile("python", rcpp_case, rcpp_case / "py_cpp_warm.jsonl",
+                                rcpp_args, config=rcpp_cfg, work_dir=rcpp_work_nv)
+        check("route cache C++ warm parity cross driver",
+              py_cpp_warm[0].returncode == 0 and tool_count(py_cpp_warm[1], "cl") == 1
+              and tool_count(py_cpp_warm[1], "front") == 0
+              and tool_count(py_cpp_warm[1], "gpu2exe") == 0
+              and sorted_records(py_cpp_warm[2]) == sorted_records(nv_cpp_warm[2])
+              and sorted_calls(py_cpp_warm[1], rcpp_work_nv)
+              == sorted_calls(nv_cpp_warm[1], rcpp_work_py),
+              (py_cpp_warm[0].returncode, py_cpp_warm[0].stderr, py_cpp_warm[1],
+               py_cpp_warm[2], sorted_records(nv_cpp_warm[2]),
+               sorted_calls(py_cpp_warm[1], rcpp_work_nv),
+               sorted_calls(nv_cpp_warm[1], rcpp_work_py)))
+
+        # 7f. Failed fallback is not cached; strict and GPU2EXE_ROUTE_CACHE=0 bypass.
+        rg_case = base / "route_guards"
+        (rg_case / "src").mkdir(parents=True)
+        (rg_case / "src" / "guard.c").write_text("int guard_fn(void) { return 3; }\n",
+                                                 encoding="utf-8")
+        rg_work = rg_case / "work"
+        rg_args = ["/nologo", "/c", "/Foout\\guard.obj", "src/guard.c"]
+        rg_bad_cfg = {"gpu2exe": {"simd_names": ["guard.c"]}, "cl": {"mode": "fail_parse"}}
+        rg_ok_cfg = {"gpu2exe": {"simd_names": ["guard.c"]}}
+        rg_fail = h.compile("native", rg_case, rg_case / "g_fail.jsonl", rg_args,
+                            config=rg_bad_cfg, work_dir=rg_work)
+        check("route cache failed cl fallback is not recorded",
+              rg_fail[0].returncode != 0 and len(route_cache_files(rg_work)) == 0
+              and tool_count(rg_fail[1], "gpu2exe") == 1
+              and tool_count(rg_fail[1], "cl") == 1,
+              (rg_fail[0].returncode, rg_fail[0].stderr, rg_fail[1], rg_fail[2],
+               route_cache_files(rg_work)))
+        rg_ok = h.compile("native", rg_case, rg_case / "g_ok.jsonl", rg_args,
+                          config=rg_ok_cfg, work_dir=rg_work)
+        rg_strict = h.compile("native", rg_case, rg_case / "g_strict.jsonl", rg_args,
+                              config=rg_ok_cfg, driver_opts=["--strict"], work_dir=rg_work)
+        rg_disabled = h.compile("native", rg_case, rg_case / "g_disabled.jsonl", rg_args,
+                                config=rg_ok_cfg, work_dir=rg_work,
+                                env_extra={"GPU2EXE_ROUTE_CACHE": "0"})
+        check("route cache guard behaviors (record, strict ignore, env disable)",
+              rg_ok[0].returncode == 0 and len(route_cache_files(rg_work)) == 1
+              and tool_count(rg_ok[1], "gpu2exe") == 1
+              and "route_cache_hit" not in rg_ok[2][0]
+              and rg_strict[0].returncode != 0 and tool_count(rg_strict[1], "gpu2exe") == 1
+              and tool_count(rg_strict[1], "cl") == 0
+              and rg_strict[2][0].get("route") == "failed"
+              and rg_strict[2][0].get("reason") == "gpu2exe_unsupported_simd"
+              and rg_disabled[0].returncode == 0
+              and tool_count(rg_disabled[1], "gpu2exe") == 1
+              and tool_count(rg_disabled[1], "cl") == 1
+              and rg_disabled[2][0].get("route") == "msvc_fallback"
+              and "route_cache_hit" not in rg_disabled[2][0],
+              (rg_ok[0].returncode, rg_strict[0].returncode, rg_disabled[0].returncode,
+               rg_ok[1], rg_strict[1], rg_disabled[1], rg_ok[2], rg_strict[2],
+               rg_disabled[2], route_cache_files(rg_work)))
+        rg_off_work = rg_case / "work_off"
+        rg_off = h.compile("native", rg_case, rg_case / "g_off.jsonl", rg_args,
+                           config=rg_ok_cfg, work_dir=rg_off_work,
+                           env_extra={"GPU2EXE_ROUTE_CACHE": "0"})
+        check("route cache GPU2EXE_ROUTE_CACHE=0 disables recording",
+              rg_off[0].returncode == 0
+              and not (rg_off_work / "gpu2exe_route_cache").exists()
+              and tool_count(rg_off[1], "gpu2exe") == 1
+              and tool_count(rg_off[1], "cl") == 1
+              and "route_cache_hit" not in rg_off[2][0],
+              (rg_off[0].returncode, rg_off[1], rg_off[2],
+               list(rg_off_work.iterdir()) if rg_off_work.is_dir() else []))
+        py_strict = h.compile("python", rg_case, rg_case / "py_strict.jsonl", rg_args,
+                              config=rg_ok_cfg, driver_opts=["--strict"], work_dir=rg_work)
+        py_disabled = h.compile("python", rg_case, rg_case / "py_disabled.jsonl", rg_args,
+                                config=rg_ok_cfg, work_dir=rg_work,
+                                env_extra={"GPU2EXE_ROUTE_CACHE": "0"})
+        check("route cache strict/env-disable parity native vs python",
+              sorted_records(py_strict[2]) == sorted_records(rg_strict[2])
+              and sorted_calls(py_strict[1]) == sorted_calls(rg_strict[1])
+              and sorted_records(py_disabled[2]) == sorted_records(rg_disabled[2])
+              and sorted_calls(py_disabled[1]) == sorted_calls(rg_disabled[1]),
+              (sorted_records(py_strict[2]), sorted_records(rg_strict[2]),
+               sorted_records(py_disabled[2]), sorted_records(rg_disabled[2]),
+               sorted_calls(py_strict[1]), sorted_calls(rg_strict[1]),
+               sorted_calls(py_disabled[1]), sorted_calls(rg_disabled[1])))
 
     failed = [r for r in results if not r[1]]
     for name, ok, detail in results:

@@ -8,6 +8,7 @@
 #include <system_error>
 
 #include "coff.h"
+#include "route_cache.h"
 #include "util.h"
 
 namespace drv {
@@ -145,6 +146,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
         normalize_cl_flags(base_flags, opts.normalize_abi);
     std::string state_file = resolve_state_file(opts);
     bool cache_enabled = cache != nullptr && cache->enabled();
+    NegativeRouteCache route_cache(opts, tools, normalized_flags, show_includes);
 
     std::string obj_parent = dirname(obj_abs);
     if (!obj_parent.empty()) create_dirs(obj_parent);
@@ -279,10 +281,17 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
     double front_seconds = 0.0;
     double gpu2exe_seconds = 0.0;
     std::string pre_summary;
+    if (opts.fallback && cl_path.has_value()) {
+        std::string cached_reason = route_cache.lookup(source, kind);
+        if (!cached_reason.empty()) {
+            gpu_fail_reason = cached_reason;
+            record.set("route_cache_hit", JsonValue::make_bool(true));
+        }
+    }
 
     bool need_preprocess =
         kind == "cpp" || (kind == "c" && (show_includes || cache_enabled));
-    if (need_preprocess) {
+    if (gpu_fail_reason.empty() && need_preprocess) {
         if (!cl_path.has_value()) {
             gpu_fail_reason = "preprocess_cl_missing";
             gpu_fail_log = "cl.exe not found for preprocessing";
@@ -634,6 +643,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                                  {"front", JsonValue::make_number(round3(front_seconds))},
                                  {"gpu2exe", JsonValue::make_number(round3(gpu2exe_seconds))},
                                  {"cl", JsonValue::make_number(cl_seconds)}}));
+        route_cache.record(source, kind, fail_reason);
         append_record(state_file, record);
         return {true, "", 0};
     }

@@ -155,6 +155,8 @@ Existing Python driver env names (same precedence):
 - Temp: `TMPDIR`, `TEMP`, `TMP`
 - Object cache: `GPU2EXE_OBJ_CACHE`, `GPU2EXE_OBJ_CACHE_LIMIT_MB`,
   `GPU2EXE_OBJ_CACHE_LIMIT_BYTES`, `GPU2EXE_OBJ_CACHE_DIR`
+- Negative route cache: `GPU2EXE_ROUTE_CACHE` (`0`/`false`/`off`/`no` disables
+  lookup and recording; enabled by default)
 
 Native-only shims (documented; not used by callers in production):
 
@@ -173,7 +175,8 @@ Native-only shims (documented; not used by callers in production):
 | `process.h/.cpp` | manifest-role/sibling tool discovery, `.py` command shaping, CreateProcessW + pipes + job object + timeout, output forwarding, GPU guard mutex | `resolve_tool`, `tool_command`, `build_tools`, `run_tool`, `gpu_guard_context`, `run_gpu_tool` |
 | `state.h/.cpp` | sorted/ASCII JSON writer, minimal JSON parser, locked JSONL append/reset/load, summary printer | `append_record`, `reset_state`, `load_records`, `print_summary` |
 | `coff.h/.cpp` | COFF header sanity check | `coff_check` |
-| `compile.h/.cpp` | single-TU pipeline (CPU-O2, GPU C, C++, direct-IR, gpu-front fallback, gpu2exe fallback/msvc fallback) plus object-cache hook | `compile_tu` |
+| `route_cache.h/.cpp` | persistent negative route cache for deterministic `gpu2exe_unsupported_simd` failures under `<work_dir>/gpu2exe_route_cache` with Python-compatible key/entry JSON and atomic replace | `NegativeRouteCache` |
+| `compile.h/.cpp` | single-TU pipeline (CPU-O2, GPU C, C++, direct-IR, gpu-front fallback, gpu2exe fallback/msvc fallback) plus object-cache hook and route-cache lookup/record | `compile_tu` |
 | `main.cpp` | entry point, `GPU2EXE_DRIVER=python` delegation, help, summary/reset modes, pass-through, source loop | `main` |
 | `selftest.cpp` | internal parity dump CLI for tests (arg/TU/PCH/COFF) | n/a |
 | `build.ps1` | host-only cl build of `<stem>_driver.exe` and `<stem>_driver_selftest.exe` (`-BuildDir`, `-Stem`, `-Force`; incremental up-to-date check) | `cxx/build.ps1 -HostOnly` pattern |
@@ -201,6 +204,19 @@ Implemented after main 6e272e9 landed (new files, covered by parity tests):
 - `obj_cache.h/.cpp` honors `--obj-cache-dir` then `GPU2EXE_OBJ_CACHE_DIR` then
   `--work-dir`/temp root, using the directory directly when its basename starts with
   `gpu2exe_obj_cache`.
+- `route_cache.h/.cpp`: ports `NegativeRouteCache` from main + `562a4a9`
+  (`perf/simd-batch-failure`). Only deterministic `gpu2exe_unsupported_simd`
+  reasons are recorded after a successful cl fallback (never after a failed
+  fallback, strict/no-fallback runs, or when `GPU2EXE_ROUTE_CACHE=0`). The key
+  hashes source content, normalized flags, kind, mode bits (`pch`, `gpu_front`,
+  `direct_ir`, `normalize_abi`, `show_includes`, `cpu_o2` and sorted `cpu_o2` list),
+  `INCLUDE` env and the `gpu2exe`/`front`/`front_gpu` tool path + content hashes.
+  Lookup touches entry mtime and validates version/key/reason/source hash; entries
+  are written via temp file + `MoveFileExW` replace. Single-source and parallel
+  paths share the cache; parallel precomputes lookups before dispatch, skips GPU
+  attempts for hits, still runs normal cl /c fallback, and records
+  `route_cache_hit=true`. Batch failure matching accepts `gpu2exe: error:` variants,
+  quotes, absolute/relative paths and `:`, `(`, `"` delimiters like Python.
 
 Still open: measure real-tool multi-TU cold/warm with the native driver after 8d560a4
 and compare with the Python driver.
@@ -242,6 +258,9 @@ and compare with the Python driver.
 - Warm cache (after rebase) adds `cache_hit` to the base record and emits
   `route="cached_obj"`, `status="CACHE_HIT"`, `reason="object_cache"`, `cache_hit=true`;
   the hook owns this record update in native.
+- Negative route cache hits emit `route="msvc_fallback"`, `status="MSVC_FALLBACK"`,
+  the cached `reason` (`gpu2exe_unsupported_simd`) and `route_cache_hit=true`; cold
+  fallback records omit `route_cache_hit`.
 - PCH record fields: `pch_used`, `pch_prefix_len`, `pch_cache_hit`, `pch_anchor`,
   `pch_fallback` / `pch_cache_hit` semantics identical.
 - `--summary` ports `load_records` (last record per key; key = `key` or `tu` or index),
@@ -297,6 +316,11 @@ both drivers' eviction skips non-directory entries.
    object, returns `timed_out` and `gpu2exe_timeout`, and completes promptly; stdout/stderr
    forwarding is checked.
 5. Warm cache option parsing (`--no-obj-cache`, limits) in selftest.
+6. Negative route cache parity with the Python oracle (`GPU2EXE_DRIVER=python`):
+   single-source cold/warm and cross-driver cache reads, key invalidation (flags,
+   source content, `INCLUDE`, mode flags, tool binary hash), batch cold/warm and
+   header-only failure learning, C++ cache hit skipping preprocess/frontend/gpu2exe,
+   failed-fallback non-recording, strict bypass and `GPU2EXE_ROUTE_CACHE=0`.
 
 Run (after timing token): `driver\build.ps1`, then
 `python tests\win64\test_native_driver.py`.

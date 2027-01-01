@@ -122,6 +122,8 @@ Driver tool discovery order (each role independently):
 
 Set `GPU2EXE_DRIVER=python` to run the Python reference driver for parity/bisect; the default is the native hybrid compiler driver (`GPU2EXE_DRIVER=native` may also be set explicitly).
 
+A persistent negative route cache is enabled by default under `<work_dir>\gpu2exe_route_cache`. Deterministic `gpu2exe_unsupported_simd` rejections are recorded only after a successful `cl.exe` fallback, keyed by source content, normalized flags, mode flags, `INCLUDE` and `gpu2exe`/`front`/`front_gpu` tool path plus binary hashes. A later matching TU skips repeated GPU attempts, still runs the normal `cl /c` fallback and records `route_cache_hit=true`; strict/no-fallback ignores the cache and `GPU2EXE_ROUTE_CACHE=0` disables it.
+
 ## 8. Using gpu2exe directly
 
 Common CLI options:

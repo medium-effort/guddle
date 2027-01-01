@@ -55,6 +55,13 @@ Cache hits copy the cached object, record route cached_obj with
 cache_hit=true, and skip cl preprocessing, frontend and gpu2exe.
 --obj-cache-limit-mb sets the LRU budget (default 2048 MB).
 
+Persistent negative route cache (enabled by default; disable with
+GPU2EXE_ROUTE_CACHE=0): deterministic gpu2exe_unsupported_simd rejections are
+recorded under <work_dir>/gpu2exe_route_cache keyed by source content,
+normalized flags, mode and toolchain fingerprints. A later matching TU is
+routed straight to the normal cl.exe fallback, skipping repeated GPU attempts
+while still compiling the original source with MSVC.
+
 Optional heterogeneous CPU+GPU work-stealing (--work-steal or --cpu-steal,
 default off): when multi-source --jobs workers are idle, they can claim
 large/heavy GPU-pending TUs from the shared queue and compile them with cl.exe
@@ -858,6 +865,155 @@ class ObjectCache:
                 break
             shutil.rmtree(path, ignore_errors=True)
             total -= size
+
+
+NEG_ROUTE_CACHE_VERSION = 1
+NEG_ROUTE_CACHE_DIR_NAME = "gpu2exe_route_cache"
+NEG_ROUTE_CACHEABLE_REASONS = ("gpu2exe_unsupported_simd",)
+
+
+def _route_cache_enabled(opts):
+    if not opts.get("route_cache", True):
+        return False
+    env = os.environ.get("GPU2EXE_ROUTE_CACHE")
+    if env is not None and env.strip().lower() in ("0", "false", "off", "no"):
+        return False
+    return True
+
+
+class NegativeRouteCache:
+    """Content-keyed cache for deterministic GPU route rejections.
+
+    Only reasons in NEG_ROUTE_CACHEABLE_REASONS are stored. Entries live under
+    <work_dir>/gpu2exe_route_cache; a hit still runs the normal cl.exe fallback
+    so correctness never depends on the cache.
+    """
+
+    def __init__(self, opts, tools, normalized_flags, env, show_includes=False):
+        self.opts = opts
+        self.tools = tools or {}
+        self.flags = tuple(normalized_flags or ())
+        self.env = env or {}
+        self.show_includes = bool(show_includes)
+        self.enabled = _route_cache_enabled(opts)
+        base = opts.get("work_dir") or tempfile.gettempdir()
+        self.root = os.path.join(base, NEG_ROUTE_CACHE_DIR_NAME)
+        self.tool_fingerprint = ""
+        if self.enabled:
+            fp = hashlib.sha256()
+            for label in ("gpu2exe", "front", "front_gpu"):
+                path = self.tools.get(label)
+                fp.update(label.encode("ascii"))
+                fp.update(b"=")
+                if path:
+                    fp.update(os.path.normcase(os.path.abspath(path)).encode("utf-8", "replace"))
+                fp.update(b"|")
+                fp.update(_cached_binary_hash(path).encode("ascii"))
+                fp.update(b"\0")
+            self.tool_fingerprint = fp.hexdigest()
+
+    def _entry_key(self, source, kind):
+        source_sha = _hash_file(source)
+        source_abs = os.path.normcase(os.path.abspath(source))
+        h = hashlib.sha256()
+        h.update(("v%d\0" % NEG_ROUTE_CACHE_VERSION).encode("ascii"))
+        h.update(source_abs.encode("utf-8", "replace"))
+        h.update(b"\0")
+        h.update(source_sha.encode("ascii"))
+        h.update(b"\0")
+        h.update((kind or "").encode("ascii"))
+        h.update(b"\0")
+        for flag in self.flags:
+            h.update(flag.encode("utf-8", "replace"))
+            h.update(b"\0")
+        mode = (
+            "pch=%d\ngpu_front=%d\ndirect_ir=%d\nnormalize_abi=%d\nshow_includes=%d\ncpu_o2=%d\n"
+            % (
+                int(bool(self.opts.get("pch"))),
+                int(bool(self.opts.get("gpu_front"))),
+                int(bool(self.opts.get("direct_ir"))),
+                int(bool(self.opts.get("normalize_abi", True))),
+                int(self.show_includes),
+                int(is_cpu_o2(source, self.opts.get("cpu_o2") or [])),
+            )
+        ).encode("ascii")
+        h.update(mode)
+        h.update(("cpu_o2_list=" + "|".join(sorted(self.opts.get("cpu_o2") or []))).encode(
+            "utf-8", "replace"))
+        h.update(b"\0include=")
+        h.update((self.env.get("INCLUDE") or "").encode("utf-8", "replace"))
+        h.update(b"\0tools=")
+        h.update(self.tool_fingerprint.encode("ascii"))
+        return h.hexdigest(), source_sha
+
+    def key(self, source, kind):
+        return self._entry_key(source, kind)[0]
+
+    def _path_for(self, key):
+        return os.path.join(self.root, key + ".json")
+
+    def lookup(self, source, kind):
+        if not self.enabled:
+            return ""
+        key, source_sha = self._entry_key(source, kind)
+        path = self._path_for(key)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                entry = json.load(handle)
+            if not isinstance(entry, dict):
+                return ""
+            if entry.get("version") != NEG_ROUTE_CACHE_VERSION or entry.get("key") != key:
+                return ""
+            reason = entry.get("reason")
+            if reason not in NEG_ROUTE_CACHEABLE_REASONS:
+                return ""
+            if entry.get("source_sha256") != source_sha:
+                return ""
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+            return str(reason)
+        except (OSError, ValueError, TypeError):
+            return ""
+
+    def record(self, source, kind, reason):
+        if not self.enabled or reason not in NEG_ROUTE_CACHEABLE_REASONS:
+            return False
+        key, source_sha = self._entry_key(source, kind)
+        entry = {
+            "version": NEG_ROUTE_CACHE_VERSION,
+            "key": key,
+            "reason": reason,
+            "source": os.path.abspath(source),
+            "source_sha256": source_sha,
+            "flags": list(self.flags),
+            "kind": kind,
+            "tool_fingerprint": self.tool_fingerprint,
+            "created_ns": time.time_ns(),
+        }
+        try:
+            with _OBJ_CACHE_LOCK:
+                os.makedirs(self.root, exist_ok=True)
+                path = self._path_for(key)
+                tmp = os.path.join(
+                    self.root,
+                    ".%s.%d.%d.tmp" % (key[:16], os.getpid(), threading.get_ident()),
+                )
+                try:
+                    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                        json.dump(entry, handle, ensure_ascii=True, sort_keys=True,
+                                  separators=(",", ":"))
+                    os.replace(tmp, path)
+                finally:
+                    try:
+                        if os.path.exists(tmp):
+                            os.unlink(tmp)
+                    except OSError:
+                        pass
+            return True
+        except OSError:
+            return False
 
 
 def _obj_cache_hit_record(item, hit, elapsed, show_includes):
@@ -1832,6 +1988,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
     front_gpu_path = tools.get("front_gpu")
     normalized_flags = normalize_cl_flags(base_flags, opts["normalize_abi"])
     object_cache = ObjectCache(opts, tools, normalized_flags, env, show_includes)
+    route_cache = NegativeRouteCache(opts, tools, normalized_flags, env, show_includes)
 
     os.makedirs(os.path.dirname(obj_abs) or ".", exist_ok=True)
     try:
@@ -1971,6 +2128,11 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
     front_seconds = 0.0
     gpu2exe_seconds = 0.0
     pre_summary = ""
+    if opts["fallback"] and cl_path is not None:
+        cached_reason = route_cache.lookup(source, kind)
+        if cached_reason:
+            gpu_fail_reason = cached_reason
+            record["route_cache_hit"] = True
     try:
         pre_path = os.path.join(tmp_dir, "tu.i")
         c_path = os.path.join(tmp_dir, "tu.c")
@@ -1978,7 +2140,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
         gpu_obj = os.path.join(tmp_dir, "tu.gpu.obj")
 
         need_preprocess = kind == "cpp" or (kind == "c" and (show_includes or object_cache.enabled))
-        if need_preprocess:
+        if not gpu_fail_reason and need_preprocess:
             if cl_path is None:
                 gpu_fail_reason = "preprocess_cl_missing"
                 gpu_fail_log = "cl.exe not found for preprocessing"
@@ -2276,6 +2438,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                     },
                 }
             )
+            route_cache.record(source, kind, gpu_fail_reason or "gpu2exe_failed")
             store_cached_object(pre_path, pre_summary)
             append_record(resolve_state_file(opts), record)
             return True, "", 0
@@ -2398,6 +2561,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
     front_path = tools["front"]
     front_gpu_path = tools.get("front_gpu")
     object_cache = ObjectCache(opts, tools, normalized_flags, env, show_includes)
+    route_cache = NegativeRouteCache(opts, tools, normalized_flags, env, show_includes)
 
     cond = threading.Condition()
     state = {"cpu": 0, "gpu": 0, "stop": False}
@@ -2564,6 +2728,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
     def run_fallback_and_finalize(item, reason, log, gpu2exe_seconds):
         record = item["record"]
         record.update(pch_record_fields(item))
+        if item.get("route_cache_hit"):
+            record["route_cache_hit"] = True
         source = item["source"]
         obj_abs = item["obj_abs"]
         started = item["started"]
@@ -2629,6 +2795,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     "gpu2exe": round(gpu_s, 3), "cl": cl_seconds,
                 },
             })
+            route_cache.record(source, item.get("kind"), reason)
             cache_store_item(item)
             append_record(state_file, record)
             cleanup_item(item)
@@ -2875,6 +3042,11 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         source = item["source"]
         record = item["record"]
         started = item["started"]
+        cached_reason = item.get("route_cache_reason") or ""
+        if cached_reason:
+            item["route_cache_hit"] = True
+            run_fallback_and_finalize(item, cached_reason, "", 0.0)
+            return
         tmp_dir, pre_path, c_path, bundle_path, gpu_obj = ensure_item_paths(item)
         item["started"] = started
         gpu_fail_reason = ""
@@ -3051,18 +3223,29 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
     def match_failed_items(items, log):
         matched = set()
         lines = [ln.replace("\\", "/").lower() for ln in log.splitlines()]
-        prefix = "gpu2exe: error: "
+        prefixes = ("gpu2exe: error: ", "gpu2exe: error:", "gpu2exe: ")
         for ln in lines:
-            pos = ln.find(prefix)
-            if pos < 0:
+            rest = ""
+            for prefix in prefixes:
+                pos = ln.find(prefix)
+                if pos >= 0:
+                    rest = ln[pos + len(prefix):].lstrip()
+                    break
+            if not rest:
                 continue
-            rest = ln[pos + len(prefix):]
+            if rest.startswith('"'):
+                rest = rest[1:]
             for i, it in enumerate(items):
                 candidates = {
                     str(it["gpu_src"]).replace("\\", "/").lower(),
                     os.path.abspath(it["gpu_src"]).replace("\\", "/").lower(),
                 }
-                if any(rest.startswith(cand + ":") for cand in candidates if cand):
+                if any(
+                    rest.startswith(cand + delimiter)
+                    for cand in candidates
+                    if cand
+                    for delimiter in (":", "(", '"')
+                ):
                     matched.add(i)
                     break
         return matched
@@ -3343,6 +3526,15 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             append_record(state_file, record)
             item["cached_hit"] = True
 
+    if opts["fallback"] and cl_path is not None:
+        for item in items:
+            if item.get("cached_hit") or is_cpu_o2(item["source"], opts["cpu_o2"]):
+                continue
+            try:
+                item["route_cache_reason"] = route_cache.lookup(item["source"], item["kind"])
+            except Exception:
+                item["route_cache_reason"] = ""
+
     pool = ThreadPoolExecutor(max_workers=jobs)
     pch_tmp_root = None
     pch_verbose = bool(opts.get("verbose"))
@@ -3566,7 +3758,11 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                 item["mode"] = "c"
                 item["gpu_src"] = source
                 item["extra_flags"] = tuple(translate_gpu_c_flags(base_flags))
-                if gpu_path is None:
+                cached_reason = item.get("route_cache_reason") or ""
+                if cached_reason:
+                    item["route_cache_hit"] = True
+                    submit_cpu(run_fallback_and_finalize, item, cached_reason, "", 0.0)
+                elif gpu_path is None:
                     submit_cpu(run_fallback_and_finalize, item, "gpu2exe_missing",
                                "%s not found" % toolchain_paths.exe_name(), 0.0)
                 else:
