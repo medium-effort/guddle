@@ -172,7 +172,7 @@ if (-not $PSBoundParameters.ContainsKey('Jobs') -and $freeGb -gt 0 -and $freeGb 
     $Jobs = 1
 }
 
-$common = $target + $nvccCompat + @("-std=c++17", "-I../build",
+$common = $target + $nvccCompat + @("-std=c++17", "-I$build",
             "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",
             "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
             "-diag-suppress=177,550")
@@ -255,8 +255,8 @@ foreach ($u in $units) {
     }
     if ($List) { Write-Host "  to build:   $($u.name)"; continue }
     if (Test-Path $stamp) { Remove-Item $stamp } # comes back when this unit is done
-    # Only the file name, not its path: it ends up in error messages, and nobody else needs the folders of this computer.
-    $nvArgs = @($common + $u.flags + @("-c", (Split-Path -Leaf $cu), "-o", "`"$obj`""))
+    # Keep the source path as given so a stable substituted drive keeps nvcc cache keys identical across worktrees.
+    $nvArgs = @($common + $u.flags + @("-c", "`"$cu`"", "-o", "`"$obj`""))
     Write-Host "  compiling:  $($u.name)"
     $launcher = $nvcc
     $launchArgs = $nvArgs

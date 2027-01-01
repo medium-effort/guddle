@@ -80,7 +80,7 @@ if ($HostOnly) {
     try {
         if ($sccache) {
             $obj = Join-Path $root "build\$Name.obj"
-            & $sccache $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -c "$Name.cu" -o "$obj"
+            & $sccache $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -c "$PSScriptRoot\$Name.cu" -o "$obj"
             $code = $LASTEXITCODE
             if ($code -eq 0) {
                 & $nvcc @nvccCompat @target "$obj" -o "$root\build\$Name.exe"
