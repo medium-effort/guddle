@@ -25,6 +25,7 @@ bool env_is_truthy(const char* name);
 
 struct FileStat {
     bool ok = false;
+    bool is_dir = false;
     long long size = 0;
     long long mtime_ns = 0;
 };
@@ -36,6 +37,9 @@ long long time_ns();
 
 std::string utf8_from_wide(const std::wstring& w);
 std::wstring wide_from_utf8(const std::string& s);
+// Win32 API path with a \\?\ (or \\?\UNC\) prefix for absolute paths so paths
+// beyond MAX_PATH still work for cache entries and manifests.
+std::wstring wide_path(const std::string& utf8_path);
 
 // Filesystem helpers (UTF-8 strings in/out, std::filesystem::u8path underneath).
 std::filesystem::path upath(const std::string& utf8);

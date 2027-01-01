@@ -217,8 +217,8 @@ private:
             remove_file(tmp);
             return;
         }
-        std::wstring wtmp = wide_from_utf8(tmp);
-        std::wstring wdst = wide_from_utf8(sidecar_path_);
+        std::wstring wtmp = wide_path(tmp);
+        std::wstring wdst = wide_path(sidecar_path_);
         if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             remove_file(tmp);
         }
@@ -502,8 +502,8 @@ bool ObjectCacheHook::restore(const Hit& hit, const std::string& obj_abs) {
         remove_file(tmp);
         return false;
     }
-    std::wstring wtmp = wide_from_utf8(tmp);
-    std::wstring wobj = wide_from_utf8(obj_abs);
+    std::wstring wtmp = wide_path(tmp);
+    std::wstring wobj = wide_path(obj_abs);
     if (!MoveFileExW(wtmp.c_str(), wobj.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         remove_file(tmp);
         return false;
@@ -596,21 +596,23 @@ void ObjectCacheHook::store(const std::string& source, const std::string& kind,
     unsigned long long seq = g_temp_seq.fetch_add(1);
     std::string suffix = std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) + "." +
                          std::to_string(seq);
-    std::string tmp_obj = join_path(entry_dir, ".object." + suffix + ".tmp");
-    std::string tmp_manifest = join_path(entry_dir, ".manifest." + suffix + ".tmp");
+    // Keep temp names short: the cache entry directory already includes a 64-char
+    // content key, and paths near MAX_PATH (260) must still fit during publish.
+    std::string tmp_obj = join_path(entry_dir, ".o" + suffix + ".tmp");
+    std::string tmp_manifest = join_path(entry_dir, ".m" + suffix + ".tmp");
     bool ok = true;
     if (!copy_file_bytes(obj_abs, tmp_obj)) ok = false;
     if (ok) {
-        std::wstring wtmp = wide_from_utf8(tmp_obj);
-        std::wstring wobj = wide_from_utf8(object_path);
+        std::wstring wtmp = wide_path(tmp_obj);
+        std::wstring wobj = wide_path(object_path);
         if (!MoveFileExW(wtmp.c_str(), wobj.c_str(), MOVEFILE_REPLACE_EXISTING)) ok = false;
     }
     if (ok) {
         if (!write_file_bytes(tmp_manifest, manifest.dump(true))) {
             ok = false;
         } else {
-            std::wstring wtmp = wide_from_utf8(tmp_manifest);
-            std::wstring wman = wide_from_utf8(join_path(entry_dir, kObjCacheManifest));
+            std::wstring wtmp = wide_path(tmp_manifest);
+            std::wstring wman = wide_path(join_path(entry_dir, kObjCacheManifest));
             if (!MoveFileExW(wtmp.c_str(), wman.c_str(), MOVEFILE_REPLACE_EXISTING)) ok = false;
         }
     }

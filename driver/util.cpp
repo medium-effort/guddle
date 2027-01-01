@@ -6,11 +6,13 @@
 #include <windows.h>
 #include <bcrypt.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <fstream>
 #include <system_error>
 
@@ -120,7 +122,7 @@ std::string getenv_str(const char* name) {
 FileStat stat_file(const std::string& path) {
     FileStat out;
     if (path.empty()) return out;
-    std::wstring wpath = wide_from_utf8(path);
+    std::wstring wpath = wide_path(path);
     WIN32_FILE_ATTRIBUTE_DATA data;
     ZeroMemory(&data, sizeof(data));
     if (!GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &data)) return out;
@@ -130,31 +132,55 @@ FileStat stat_file(const std::string& path) {
                              << 32) |
                             static_cast<unsigned long long>(data.ftLastWriteTime.dwLowDateTime);
     out.ok = true;
+    out.is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     out.size = static_cast<long long>(size);
     out.mtime_ns = (static_cast<long long>(ft) - 116444736000000000LL) * 100LL;
     return out;
 }
 
+static HANDLE open_read_handle(const std::string& path) {
+    return CreateFileW(wide_path(path).c_str(), GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+static HANDLE open_write_handle(const std::string& path) {
+    return CreateFileW(wide_path(path).c_str(), GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
 bool copy_file_bytes(const std::string& src, const std::string& dst) {
-    std::ifstream in(upath(src), std::ios::binary);
-    if (!in) return false;
-    std::ofstream out(upath(dst), std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    std::vector<char> buf(1 << 16);
-    while (in) {
-        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-        std::streamsize got = in.gcount();
-        if (got > 0) out.write(buf.data(), got);
+    HANDLE in = open_read_handle(src);
+    if (in == INVALID_HANDLE_VALUE) return false;
+    HANDLE out = open_write_handle(dst);
+    if (out == INVALID_HANDLE_VALUE) {
+        CloseHandle(in);
+        return false;
     }
-    if (!in.eof() && in.fail()) return false;
-    out.flush();
-    return static_cast<bool>(out);
+    std::vector<char> buf(1 << 16);
+    bool ok = true;
+    while (true) {
+        DWORD got = 0;
+        if (!ReadFile(in, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)) {
+            ok = false;
+            break;
+        }
+        if (got == 0) break;
+        DWORD written = 0;
+        if (!WriteFile(out, buf.data(), got, &written, nullptr) || written != got) {
+            ok = false;
+            break;
+        }
+    }
+    CloseHandle(out);
+    CloseHandle(in);
+    return ok;
 }
 
 bool touch_dir_mtime(const std::string& path) {
     if (path.empty()) return false;
-    std::wstring wpath = wide_from_utf8(path);
-    HANDLE h = CreateFileW(wpath.c_str(), FILE_WRITE_ATTRIBUTES,
+    HANDLE h = CreateFileW(wide_path(path).c_str(), FILE_WRITE_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -204,6 +230,25 @@ std::wstring wide_from_utf8(const std::string& s) {
     return out;
 }
 
+std::wstring wide_path(const std::string& utf8_path) {
+    if (utf8_path.empty()) return std::wstring();
+    std::string norm = utf8_path;
+    for (char& c : norm) {
+        if (c == '/') c = '\\';
+    }
+    if (starts_with(norm, "\\\\?\\") || starts_with(norm, "\\\\.\\")) {
+        return wide_from_utf8(norm);
+    }
+    bool drive_abs = norm.size() >= 3 &&
+                     std::isalpha(static_cast<unsigned char>(norm[0])) && norm[1] == ':' &&
+                     (norm[2] == '\\' || norm[2] == '/');
+    if (drive_abs) return wide_from_utf8("\\\\?\\" + norm);
+    if (starts_with(norm, "\\\\")) {
+        return wide_from_utf8("\\\\?\\UNC\\" + norm.substr(2));
+    }
+    return wide_from_utf8(norm);
+}
+
 fs::path upath(const std::string& utf8) {
     return fs::u8path(utf8);
 }
@@ -214,83 +259,159 @@ std::string path_utf8(const fs::path& p) {
 
 bool file_exists(const std::string& path) {
     if (path.empty()) return false;
-    std::error_code ec;
-    return fs::is_regular_file(upath(path), ec) && !ec;
+    FileStat st = stat_file(path);
+    return st.ok && !st.is_dir;
 }
 
 bool dir_exists(const std::string& path) {
     if (path.empty()) return false;
-    std::error_code ec;
-    return fs::is_directory(upath(path), ec) && !ec;
+    FileStat st = stat_file(path);
+    return st.ok && st.is_dir;
 }
 
 long long file_size(const std::string& path) {
-    std::error_code ec;
-    auto sz = fs::file_size(upath(path), ec);
-    if (ec) return -1;
-    return static_cast<long long>(sz);
+    FileStat st = stat_file(path);
+    if (!st.ok) return -1;
+    return st.size;
 }
 
 std::optional<std::string> read_file_bytes(const std::string& path) {
-    std::ifstream f(upath(path), std::ios::binary);
-    if (!f) return std::nullopt;
+    HANDLE h = open_read_handle(path);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
     std::string out;
-    char buf[1 << 16];
-    while (f) {
-        f.read(buf, sizeof(buf));
-        std::streamsize got = f.gcount();
-        if (got > 0) out.append(buf, static_cast<size_t>(got));
+    std::vector<char> buf(1 << 16);
+    bool ok = true;
+    while (true) {
+        DWORD got = 0;
+        if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)) {
+            ok = false;
+            break;
+        }
+        if (got == 0) break;
+        out.append(buf.data(), static_cast<size_t>(got));
     }
-    if (!f.eof() && f.fail()) return std::nullopt;
+    CloseHandle(h);
+    if (!ok) return std::nullopt;
     return out;
 }
 
 std::optional<std::string> read_prefix_bytes(const std::string& path, uint64_t limit,
                                              uint64_t offset) {
-    std::ifstream f(upath(path), std::ios::binary);
-    if (!f) return std::nullopt;
+    HANDLE h = open_read_handle(path);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
     if (offset > 0) {
-        f.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-        if (!f) return std::nullopt;
+        LARGE_INTEGER pos;
+        pos.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
+            CloseHandle(h);
+            return std::nullopt;
+        }
     }
     std::string out;
     uint64_t remaining = limit;
-    char buf[1 << 16];
+    std::vector<char> buf(1 << 16);
+    bool ok = true;
     while (remaining > 0) {
-        size_t want = static_cast<size_t>(remaining < sizeof(buf) ? remaining : sizeof(buf));
-        f.read(buf, static_cast<std::streamsize>(want));
-        std::streamsize got = f.gcount();
-        if (got <= 0) break;
-        out.append(buf, static_cast<size_t>(got));
+        DWORD want = static_cast<DWORD>(
+            remaining < static_cast<uint64_t>(buf.size()) ? remaining
+                                                          : static_cast<uint64_t>(buf.size()));
+        DWORD got = 0;
+        if (!ReadFile(h, buf.data(), want, &got, nullptr)) {
+            ok = false;
+            break;
+        }
+        if (got == 0) break;
+        out.append(buf.data(), static_cast<size_t>(got));
         remaining -= static_cast<uint64_t>(got);
     }
+    CloseHandle(h);
+    if (!ok) return std::nullopt;
     return out;
 }
 
 bool write_file_bytes(const std::string& path, const std::string& data) {
-    std::ofstream f(upath(path), std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    if (!data.empty()) f.write(data.data(), static_cast<std::streamsize>(data.size()));
-    return static_cast<bool>(f);
+    HANDLE h = open_write_handle(path);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    size_t offset = 0;
+    while (offset < data.size()) {
+        DWORD chunk = static_cast<DWORD>(
+            std::min<size_t>(data.size() - offset, static_cast<size_t>(1 << 20)));
+        DWORD written = 0;
+        if (!WriteFile(h, data.data() + offset, chunk, &written, nullptr) || written != chunk) {
+            ok = false;
+            break;
+        }
+        offset += written;
+    }
+    CloseHandle(h);
+    return ok;
 }
 
 bool remove_file(const std::string& path) {
-    std::error_code ec;
-    return fs::remove(upath(path), ec) && !ec;
+    if (path.empty()) return false;
+    return DeleteFileW(wide_path(path).c_str()) != 0;
 }
 
 bool create_dirs(const std::string& path) {
     if (path.empty()) return true;
-    std::error_code ec;
-    fs::create_directories(upath(path), ec);
-    return !ec || dir_exists(path);
+    if (dir_exists(path)) return true;
+    std::string norm = path;
+    for (char& c : norm) {
+        if (c == '/') c = '\\';
+    }
+    bool drive_abs = norm.size() >= 3 &&
+                     std::isalpha(static_cast<unsigned char>(norm[0])) && norm[1] == ':' &&
+                     norm[2] == '\\';
+    if (!drive_abs) {
+        std::error_code ec;
+        fs::create_directories(upath(path), ec);
+        return !ec || dir_exists(path);
+    }
+    while (norm.size() > 3 && norm.back() == '\\') norm.pop_back();
+    size_t pos = 3;
+    while (pos <= norm.size()) {
+        size_t next = norm.find('\\', pos);
+        std::string prefix = (next == std::string::npos) ? norm : norm.substr(0, next);
+        if (!prefix.empty() && !dir_exists(prefix)) {
+            CreateDirectoryW(wide_path(prefix).c_str(), nullptr);
+        }
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    return dir_exists(path);
+}
+
+static bool remove_tree_wide(const std::wstring& wpath) {
+    DWORD attr = GetFileAttributesW(wpath.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return true;
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (attr & FILE_ATTRIBUTE_READONLY) {
+            SetFileAttributesW(wpath.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
+        }
+        return DeleteFileW(wpath.c_str()) != 0;
+    }
+    std::wstring pattern = wpath + L"\\*";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring child = wpath + L"\\" + fd.cFileName;
+            remove_tree_wide(child);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (!RemoveDirectoryW(wpath.c_str())) {
+        SetFileAttributesW(wpath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        return RemoveDirectoryW(wpath.c_str()) != 0;
+    }
+    return true;
 }
 
 bool remove_tree(const std::string& path) {
     if (path.empty()) return true;
-    std::error_code ec;
-    fs::remove_all(upath(path), ec);
-    return !ec;
+    return remove_tree_wide(wide_path(path));
 }
 
 std::string current_dir() {

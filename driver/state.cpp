@@ -498,7 +498,7 @@ static bool with_state_lock(const std::string& state_file,
     std::string parent = dirname(state_file);
     if (!parent.empty()) create_dirs(parent);
     std::string lock_path = state_file + ".lock";
-    std::wstring wlock = wide_from_utf8(lock_path);
+    std::wstring wlock = wide_path(lock_path);
     HANDLE lock_handle = CreateFileW(wlock.c_str(), GENERIC_READ | GENERIC_WRITE,
                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -525,7 +525,7 @@ static bool with_state_lock(const std::string& state_file,
 void append_record(const std::string& state_file, const JsonValue& record) {
     std::string line = record.dump(false) + "\n";
     with_state_lock(state_file, [&]() -> bool {
-        std::wstring wstate = wide_from_utf8(state_file);
+        std::wstring wstate = wide_path(state_file);
         HANDLE state_handle =
             CreateFileW(wstate.c_str(), FILE_APPEND_DATA,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -540,7 +540,7 @@ void append_record(const std::string& state_file, const JsonValue& record) {
 
 bool reset_state(const std::string& state_file) {
     return with_state_lock(state_file, [&]() -> bool {
-        std::wstring wpath = wide_from_utf8(state_file);
+        std::wstring wpath = wide_path(state_file);
         HANDLE h = CreateFileW(wpath.c_str(), GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

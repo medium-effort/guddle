@@ -150,6 +150,21 @@ def read_last_record(state_path):
         return {}
 
 
+def read_records(state_path):
+    if not pathlib.Path(state_path).is_file():
+        return []
+    out = []
+    for ln in pathlib.Path(state_path).read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            pass
+    return out
+
+
 def child_sum(record):
     seconds = record.get("seconds") or {}
     total = 0.0
@@ -443,6 +458,188 @@ class Bench:
         source.write_text('#include "dep.hpp"\nint foo(int x) { return x + DEP_VALUE; }\n',
                           encoding="utf-8")
 
+    def run_multi_driver(self, driver, scenario, cl_args, state, driver_opts, tools,
+                         env_extra=None):
+        try:
+            pathlib.Path(state).unlink()
+        except OSError:
+            pass
+        cmd = self.driver_cmd(driver, scenario, None, None, state, driver_opts, cl_args,
+                              tools=tools)
+        env = self.env(scenario, extra=env_extra)
+        start = time.perf_counter()
+        proc = subprocess.run(cmd, cwd=str(scenario), env=env, capture_output=True, text=True,
+                              errors="replace", timeout=240)
+        wall = time.perf_counter() - start
+        return {
+            "rc": proc.returncode,
+            "wall": wall,
+            "records": read_records(state),
+            "stderr": proc.stderr[-400:],
+        }
+
+    def multi_trial_series(self, driver, scenario, cl_args, state, driver_opts, tools, trials,
+                           expect_routes=None):
+        rows = []
+        for _ in range(trials):
+            res = self.run_multi_driver(driver, scenario, cl_args, state, driver_opts, tools)
+            recs = res["records"]
+            error = ""
+            if res["rc"] != 0:
+                error = res["stderr"]
+            for rec in recs:
+                route = rec.get("route", "")
+                if expect_routes and route not in expect_routes:
+                    error += " unexpected route " + str(route)
+            rows.append({
+                "rc": res["rc"],
+                "wall": res["wall"],
+                "records": recs,
+                "error": error,
+            })
+        return rows
+
+    def summarize_multi_rows(self, rows):
+        good = [r for r in rows if r["rc"] == 0]
+        all_recs = [rec for r in good for rec in r["records"]]
+        walls = [r["wall"] for r in good]
+        rec_totals = [float((rec.get("seconds") or {}).get("total", 0.0)) for rec in all_recs]
+        child_totals = [child_sum(rec) for rec in all_recs]
+        orch = [max(0.0, t - c) for t, c in zip(rec_totals, child_totals)]
+        startup = []
+        for r in good:
+            rt = [float((rec.get("seconds") or {}).get("total", 0.0)) for rec in r["records"]]
+            startup.append(max(0.0, r["wall"] - (max(rt) if rt else 0.0)))
+        out = {
+            "invocations": len(rows),
+            "ok": len(good),
+            "total_records": len(all_recs),
+            "routes": sorted(set(rec.get("route", "") for rec in all_recs)),
+            "wall_s": stats(walls),
+            "record_total_s": stats(rec_totals),
+            "child_s": stats(child_totals),
+            "startup_teardown_s": stats(startup),
+            "compile_overhead_s": stats(orch),
+        }
+        errors = sorted(set(r.get("error", "") for r in rows if r.get("error")))
+        if errors:
+            out["errors"] = errors[:3]
+        return out
+
+    def write_multi_sources(self, scenario, count, pch_clusters=False):
+        src_dir = scenario / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        header_a = ("struct ClusterA { int x; int y; };\n"
+                    "extern int cluster_a_value;\n"
+                    "int cluster_a_helper(int v);\n")
+        header_b = ("struct ClusterB { double d; };\n"
+                    "extern int cluster_b_value;\n"
+                    "long cluster_b_helper(long v);\n")
+        if pch_clusters:
+            (src_dir / "cluster_a.hpp").write_text(header_a, encoding="utf-8")
+            (src_dir / "cluster_b.hpp").write_text(header_b, encoding="utf-8")
+        else:
+            (src_dir / "dep.hpp").write_text("#define DEP_VALUE 7\n", encoding="utf-8")
+        files = []
+        for i in range(count):
+            name = "tu%d.cpp" % i
+            if pch_clusters:
+                header = "cluster_a.hpp" if i % 2 == 0 else "cluster_b.hpp"
+                text = '#include "%s"\nint tu%d(int x) { return x + %d; }\n' % (header, i, i + 1)
+            else:
+                text = ('#include "dep.hpp"\nint tu%d(int x) { return x + DEP_VALUE + %d; }\n'
+                        % (i, i))
+            (src_dir / name).write_text(text, encoding="utf-8")
+            files.append("src/" + name)
+        return files
+
+    def run_real_multi(self, tools):
+        trials = max(1, min(self.args.real_trials, self.args.trials))
+        count = max(2, self.args.real_tus)
+        drivers = ["python"]
+        if pathlib.Path(self.args.native_driver).is_file():
+            drivers.append("native")
+        for driver in drivers:
+            # Multi-TU cold path, cache disabled.
+            scenario, _, _ = self.make_scenario("real_multi_cold_" + driver)
+            sources = self.write_multi_sources(scenario, count, False)
+            state = scenario / "state.jsonl"
+            out_dir = scenario / "out"
+            out_dir.mkdir(exist_ok=True)
+            cl_args = ["/nologo", "/c", "/Fo" + str(out_dir) + "\\", "/std:c++20", "/EHsc",
+                       "/MD"] + sources
+            rows = self.multi_trial_series(
+                driver, scenario, cl_args, state,
+                ["--direct-ir", "--jobs", "2", "--no-obj-cache"], tools, trials,
+                expect_routes={"gpu_direct_ir"})
+            self.results["scenarios"][driver + "_multi_cpp_direct_ir_real_cold_no_cache"] = \
+                self.summarize_multi_rows(rows)
+
+            # Multi-TU warm object cache (first miss populates, following runs hit).
+            scenario, _, _ = self.make_scenario("real_multi_warm_" + driver)
+            sources = self.write_multi_sources(scenario, count, False)
+            state = scenario / "state.jsonl"
+            out_dir = scenario / "out"
+            out_dir.mkdir(exist_ok=True)
+            cl_args = ["/nologo", "/c", "/Fo" + str(out_dir) + "\\", "/std:c++20", "/EHsc",
+                       "/MD"] + sources
+            first = self.run_multi_driver(driver, scenario, cl_args, state,
+                                          ["--direct-ir", "--jobs", "2"], tools)
+            rows = self.multi_trial_series(
+                driver, scenario, cl_args, state, ["--direct-ir", "--jobs", "2"], tools,
+                trials, expect_routes={"cached_obj"})
+            warm = self.summarize_multi_rows(rows)
+            warm["first_miss"] = {
+                "rc": first["rc"],
+                "wall": round(first["wall"], 4),
+                "routes": sorted(set(r.get("route", "") for r in first["records"])),
+                "records": len(first["records"]),
+            }
+            self.results["scenarios"][driver + "_multi_cpp_direct_ir_real_warm_cache"] = warm
+
+            # Multi-TU PCH with two header clusters: cold runs clear the PCH cache each
+            # time (exercises staged parallel emit), warm runs reuse snapshots.
+            scenario, _, _ = self.make_scenario("real_multi_pch_" + driver)
+            sources = self.write_multi_sources(scenario, count, True)
+            state = scenario / "state.jsonl"
+            out_dir = scenario / "out"
+            out_dir.mkdir(exist_ok=True)
+            cl_args = ["/nologo", "/c", "/Fo" + str(out_dir) + "\\", "/std:c++20", "/EHsc",
+                       "/MD"] + sources
+            pch_cold_rows = []
+            for _ in range(trials):
+                shutil.rmtree(scenario / "work" / "gpu2exe_pch_cache", ignore_errors=True)
+                res = self.run_multi_driver(driver, scenario, cl_args, state,
+                                            ["--pch", "--jobs", "2", "--no-obj-cache"], tools)
+                recs = res["records"]
+                error = res["stderr"] if res["rc"] != 0 else ""
+                for rec in recs:
+                    if rec.get("route") not in ("gpu_cpp",):
+                        error += " unexpected route " + str(rec.get("route"))
+                pch_cold_rows.append({"rc": res["rc"], "wall": res["wall"], "records": recs,
+                                      "error": error})
+            pch_cold = self.summarize_multi_rows(pch_cold_rows)
+            if pch_cold_rows and pch_cold_rows[-1]["records"]:
+                last_recs = pch_cold_rows[-1]["records"]
+                pch_cold["all_pch_used"] = all(r.get("pch_used") for r in last_recs)
+                pch_cold["all_pch_cache_hit"] = all(r.get("pch_cache_hit") for r in last_recs)
+                pch_cold["pch_anchor_count"] = len(set(r.get("pch_anchor") for r in last_recs))
+            self.results["scenarios"][driver + "_multi_cpp_pch_real_cold"] = pch_cold
+
+            rows = self.multi_trial_series(
+                driver, scenario, cl_args, state, ["--pch", "--jobs", "2", "--no-obj-cache"],
+                tools, trials, expect_routes={"gpu_cpp"})
+            pch_warm = self.summarize_multi_rows(rows)
+            if rows and rows[0]["records"]:
+                recs = rows[0]["records"]
+                pch_warm["all_pch_used"] = all(r.get("pch_used") for r in recs)
+                pch_warm["all_pch_cache_hit"] = all(r.get("pch_cache_hit") for r in recs)
+                pch_warm["sample_pch_fields"] = {
+                    k: recs[0].get(k) for k in ("pch_used", "pch_cache_hit", "pch_prefix_len",
+                                                "pch_anchor") if k in recs[0]
+                }
+            self.results["scenarios"][driver + "_multi_cpp_pch_real_warm_cache"] = pch_warm
+
     def run_real(self, tools):
         trials = max(1, min(self.args.real_trials, self.args.trials))
         drivers = ["python"]
@@ -498,6 +695,7 @@ class Bench:
             if missing or not tools["cl"].is_file():
                 raise RuntimeError("real tools missing: %r" % {k: str(v) for k, v in tools.items()})
             self.run_real(tools)
+            self.run_real_multi(tools)
             self.micro()
             native = pathlib.Path(self.args.native_driver)
             self.results["env"] = {
@@ -507,6 +705,7 @@ class Bench:
                 "platform": sys.platform,
                 "real": True,
                 "real_build_dir_name": build.name,
+                "real_tus": self.args.real_tus,
                 "native_driver_present": native.is_file(),
             }
             return self.results
@@ -671,6 +870,7 @@ def main():
     parser.add_argument("--real-build-dir", default=str(ROOT / "build"))
     parser.add_argument("--real-cl", default="")
     parser.add_argument("--real-trials", type=int, default=5)
+    parser.add_argument("--real-tus", type=int, default=4)
     args = parser.parse_args()
     args.python_driver = pathlib.Path(args.python_driver).resolve()
     args.native_driver = pathlib.Path(args.native_driver)

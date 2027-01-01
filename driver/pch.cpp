@@ -574,8 +574,8 @@ PchBuildOutcome CachedPchEmitter::emit(const std::string& prefix_bytes,
             have_result = true;
             bool good = pch_cache_file_valid(tmp_pch);
             if (result.rc == 0 && !result.timed_out && good) {
-                std::wstring wtmp = wide_from_utf8(tmp_pch);
-                std::wstring wdst = wide_from_utf8(cache_path);
+                std::wstring wtmp = wide_path(tmp_pch);
+                std::wstring wdst = wide_path(cache_path);
                 bool published =
                     MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
                 if (!published) {

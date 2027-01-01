@@ -1,15 +1,14 @@
-# Driver overhead measurements (2027-01-02, main 6e272e9)
-
-Note: these results were captured before main 8d560a4 (staged parallel PCH emit and
-`--obj-cache-dir`). The native driver has since been rebased onto 8d560a4 with the
-staged 4-worker PCH emit ported; the multi-TU real-tool cold/warm comparison is queued
-for the next timing token.
+# Driver overhead measurements (2027-01-02, main e81788e)
 
 Tool: `scripts/measure_driver_overhead.py` (wrapped by `scripts/measure_driver_overhead.ps1`,
-which holds `scripts/perf_guard.ps1`). 12 trials per scenario, fake gpu2exe/front/cl
-tools (Python scripts), one SCons-style driver process per translation unit. Guard
-released after the run. Full JSON kept at `build/driver_overhead_result.json`
+which holds `scripts/perf_guard.ps1`). The fake-tool section below is from main 6e272e9
+(12 trials per scenario); the real-tool section was rerun on main e81788e after the
+staged parallel PCH emit and `--obj-cache-dir` ports. Full JSON kept at
+`build/driver_overhead_result.json` and `build/driver_overhead_real_multi_result.json`
 (gitignored).
+
+Fake tools: 12 trials per scenario, Python script tools, one SCons-style driver process
+per translation unit. Guard released after each run.
 
 Formula per invocation: `wall = startup_teardown + record.seconds.total`,
 `record.seconds.total = child_seconds + compile_overhead`. Values below are medians
@@ -66,32 +65,41 @@ Microbenchmarks (median):
 5. Tests are isolated with fake tools. Real-tool single-TU cold/warm runs (and the
    native hook) are the next timing step once the hook is implemented.
 
-## Real-tool single-TU measurement (main 6e272e9, after ObjCacheHook wiring)
+## Real-tool measurement (main e81788e, 3 trials, medians)
 
-`scripts\measure_driver_overhead.ps1 -Real -Trials 5 -RealTrials 5 -RealBuildDir <primary build>`
+`scripts\measure_driver_overhead.ps1 -Real -Trials 3 -RealTrials 3 -RealBuildDir <primary build>`
 under `perf_guard.ps1`, using the primary `build\gpu2exe.exe`, `build\front.cpu.exe`,
-`build\front.exe`, and real `cl.exe` on a tiny C++ direct-IR TU with one included header.
-Medians:
+`build\front.exe`, and real `cl.exe`. Single-TU scenario: one C++ direct-IR TU with a
+header. Multi-TU scenarios: 4 C++ TUs with `--jobs 2` (shared header for object cache;
+two 2-TU header clusters for `--pch`).
 
-| Scenario (per-TU process) | Python wall | Python rec.total | Native wall | Native rec.total |
-|---|---:|---:|---:|---:|
-| Cold C++ direct-IR (`--no-obj-cache`) | 0.639s | 0.457s | 0.516s | 0.453s |
-| Warm object-cache hit | 0.321s | 0.085s | 0.106s | 0.001s |
+| Scenario (wall seconds, median) | Python | Native | Native result |
+|---|---:|---:|---|
+| Single TU cold (`--no-obj-cache`) | 0.689 | 0.538 | same route gpu_direct_ir; range 0.48-1.27 |
+| Single TU warm object cache | 0.280 | 0.103 | cached_obj, cache work 0.001s vs Python 0.07s |
+| Multi (4 TU, jobs 2) cold (`--no-obj-cache`) | 1.587 | 1.571 | gpu_direct_ir x4; tool-time dominated |
+| Multi (4 TU, jobs 2) warm object cache | 0.423 | 0.130 | cached_obj x4; ~0.29s saved |
+| Multi (4 TU, jobs 2) PCH cold | 1.318 | 1.666 | all 4 pch_used, 2 anchors, cache_hit=false |
+| Multi (4 TU, jobs 2) PCH warm cache | 1.308 | 1.383 | all 4 pch_used and pch_cache_hit=true |
 
-- Cold: driver startup/teardown drops from 0.175s (Python) to 0.057s (native) with real
-  tools; child compile time is unchanged (~0.45s).
-- Warm hit: Python spends ~0.233s in startup/imports and ~0.085s in cache lookup
-  (re-hashing the 24 MB tool fingerprint and header deps in each fresh process). Native
-  with the stat-keyed `.tool_hash_cache.json` sidecar takes ~0.106s wall total (about
-  0.001s cache work inside the record), a ~0.21s/TU saving. The sidecar stores SHA-256
-  values keyed by `(normcase path, size, mtime_ns)` under
-  `<work_dir>/gpu2exe_obj_cache/.tool_hash_cache.json`; if the stat matches, the hash and
-  cache key are identical to the Python driver's full re-hash.
-- Cross-compatibility is covered by the fake-tool parity tests: Python-created cache
-  entries are restored by native, native-created entries (same key directory, manifest
-  fields except `created_ns`, object bytes) are restored by Python.
+- Warm object-cache hits: Python spends ~0.22-0.25s in startup/imports and ~0.04-0.07s
+  re-hashing the ~24 MB tool fingerprint and dependency headers per fresh process. Native
+  with the stat-keyed `.tool_hash_cache.json` sidecar takes ~0.10-0.13s wall total
+  (~0.001-0.006s cache work inside the records), cutting per-invocation warm overhead by
+  roughly 3x for multi-TU runs.
+- PCH: staged parallel emit (up to 4 workers, private attempt directories) produced both
+  cluster snapshots on cold runs and reused cached snapshots on warm runs identically to
+  Python (`pch_prefix_len` 295/297, two anchors). Native cold PCH measured ~0.35s slower
+  in this 3-trial sample while warm PCH was within noise; cold-PCH emit scheduling is the
+  one real-tool path worth profiling next.
+- Long-path fix: a temp directory path near MAX_PATH (241-char cache entry directory)
+  exposed that Win32 temp names exceeded 260 chars and left empty cache entries. Native
+  now uses short `.o`/`.m` temp names plus `\\?\` long-path prefixes (`wide_path`) for
+  stat/open/copy/move/delete/state/cache/PCH paths.
+- Cross-compatibility is covered by the fake-tool parity suite: Python-created cache and
+  PCH entries are restored by native, native-created entries are restored by Python.
 
-Full JSON: `build/driver_overhead_real_result.json` (gitignored).
+Full JSON: `build/driver_overhead_real_multi_result.json` (gitignored).
 
 ## Reproduce
 
