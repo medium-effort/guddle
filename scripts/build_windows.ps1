@@ -48,6 +48,7 @@ param(
     [string]$BuildDir = "build",
     [string[]]$Only,
     [string]$ExeName = "gpu2exe",
+    [string]$Version = "0.1.1",
     [switch]$NoGlobalGuard,
     [switch]$List,
     [switch]$NoCard
@@ -146,7 +147,7 @@ try {
 } catch { $freeGb = 0 }
 if ($freeGb -gt 0 -and $freeGb -lt 16 -and $Jobs -gt 1) { $Jobs = 1 }
 
-$common = $target + $nvccCompat + @("-std=c++17",
+$common = $target + $nvccCompat + @("-std=c++17", "-I../build",
             "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",
             "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
             "-diag-suppress=177,550")
@@ -271,4 +272,5 @@ foreach ($f in Get-ChildItem (Join-Path $root "runtime") -Filter *.c) {
 Push-Location $build # the library remembers the path of each file it is given
 try { & lib.exe /nologo "/out:${ExeName}_rt.lib" @rtObjs; $code = $LASTEXITCODE } finally { Pop-Location }
 if ($code -ne 0) { throw "lib.exe failed" }
+& python (Join-Path $PSScriptRoot "write_build_manifest.py") --build-dir $BuildDir --version $Version --arch ($Arch -join '/') --cuda "12.8" --msvc $env:VCToolsVersion
 Write-Host "Built $exe"

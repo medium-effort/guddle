@@ -19,7 +19,10 @@ if (-not $HostOnly -and -not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
         "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "-Name", $Name)
     if ($Arch -and $Arch.Count) { $guardArgs += @("-Arch", ($Arch -join ",")) }
     & python @guardArgs
-    exit $LASTEXITCODE
+    if ($HostOnly) {
+    & python (Join-Path $root "scripts\write_build_manifest.py") --build-dir "build" --version "0.1.1" --arch "host" --cuda "none" --msvc $env:VCToolsVersion
+}
+exit $LASTEXITCODE
 }
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUDE) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -67,5 +70,8 @@ if ($HostOnly) {
     Push-Location $PSScriptRoot # only the file name: the program should not contain the folders of this computer
     try { & $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$Name.cu"; $code = $LASTEXITCODE } finally { Pop-Location }
     exit $code
+}
+if ($HostOnly) {
+    & python (Join-Path $root "scripts\write_build_manifest.py") --build-dir "build" --version "0.1.1" --arch "host" --cuda "none" --msvc $env:VCToolsVersion
 }
 exit $LASTEXITCODE

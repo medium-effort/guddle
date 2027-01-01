@@ -130,7 +130,33 @@ static inline void make_obj_names(
     }
 }
 
-#define GPU2EXE_VERSION "0.1.1"
+#if __has_include("build_info.h")
+#include "build_info.h"
+#endif
+#ifndef TOOL_VERSION
+#define TOOL_VERSION "0.1.1"
+#endif
+#ifndef TOOL_BUILD_COMMIT
+#define TOOL_BUILD_COMMIT "unknown"
+#endif
+#ifndef TOOL_BUILD_DIRTY
+#define TOOL_BUILD_DIRTY 0
+#endif
+#ifndef TOOL_BUILD_TIME
+#define TOOL_BUILD_TIME "unknown"
+#endif
+#ifndef TOOL_BUILD_CUDA
+#define TOOL_BUILD_CUDA "unknown"
+#endif
+#ifndef TOOL_BUILD_MSVC
+#define TOOL_BUILD_MSVC "unknown"
+#endif
+#ifndef TOOL_BUILD_ARCH
+#define TOOL_BUILD_ARCH "unknown"
+#endif
+#ifndef GPU2EXE_VERSION
+#define GPU2EXE_VERSION TOOL_VERSION
+#endif
 
 static void print_usage(FILE* fp) {
     fprintf(fp,
@@ -171,7 +197,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
-        if (a == "--version") { printf("gpu2exe " GPU2EXE_VERSION "\n"); exit(0); }
+        if (a == "--version") {
+            std::filesystem::path self(argv[0]);
+            printf("%s %s (commit %s%s, built %s)\n", self.stem().string().c_str(), GPU2EXE_VERSION,
+                   TOOL_BUILD_COMMIT, TOOL_BUILD_DIRTY ? "-dirty" : "", TOOL_BUILD_TIME);
+            self_install::print_running_exe_hash_status();
+            exit(0);
+        }
         if (a == "-E" || a == "-S" || a == "-M" || a == "-MM" || a == "-m32") {
             fprintf(stderr, "gpu2exe: error: option %s is not supported\n", a.c_str());
             exit(1);
@@ -1405,6 +1437,12 @@ int main(int argc, char** argv) {
 #if ENABLE_SELF_INSTALL
     if (int install_rc = self_install::maybe_run(argc, argv, print_usage); install_rc >= 0) return install_rc;
 #endif
+    if (argc >= 2 && std::string(argv[1]) == "--verify-install") {
+        std::wstring prefix;
+        if (argc >= 4 && std::string(argv[2]) == "--prefix") prefix = self_install::to_wide(argv[3]);
+        else prefix = self_install::default_install_prefix();
+        return self_install::verify_install(prefix, self_install::current_exe_stem());
+    }
     if (argc == 2) { // no CUDA needed, except in the background process itself
         const std::string a = argv[1];
         if (a == "--server-run") {
@@ -1416,7 +1454,12 @@ int main(int argc, char** argv) {
             printf("gpu2exe stays ready in the background. It stops after 15 idle minutes, or with --server-stop.\n");
             return 0;
         }
-        if (a == "--info") return host_info::print(GPU2EXE_VERSION);
+        if (a == "--info") {
+            printf("Build           commit %s%s, built %s, cuda %s, msvc %s, arch %s\n", TOOL_BUILD_COMMIT,
+                   TOOL_BUILD_DIRTY ? "-dirty" : "", TOOL_BUILD_TIME, TOOL_BUILD_CUDA, TOOL_BUILD_MSVC, TOOL_BUILD_ARCH);
+            self_install::print_running_exe_hash_status();
+            return host_info::print(GPU2EXE_VERSION);
+        }
         if (a == "--server-stop") return host_server::stop() ? 0 : 1;
     }
 

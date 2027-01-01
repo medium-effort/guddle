@@ -15,6 +15,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <regex>
+#include <regex>
 #include <set>
 #include <string>
 #include <system_error>
@@ -28,6 +30,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <wincrypt.h>
 #include <shellapi.h>
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -500,6 +503,8 @@ static bool has_suffix_ci(const std::wstring& s, const std::wstring& suffix) {
                                 suffix.c_str(), (int)suffix.size(), TRUE) == CSTR_EQUAL;
 }
 
+inline int verify_install(const std::wstring& prefix, const std::wstring& stem);
+
 static int cmd_install(const std::vector<std::wstring>& args, const std::wstring& exe_path, const std::wstring& stem) {
     Options opt;
     std::wstring err;
@@ -688,8 +693,29 @@ static int cmd_install(const std::vector<std::wstring>& args, const std::wstring
         if (!copy_named(driver_src, L"compiler_driver.py", false)) return 1;
     }
 
+    if (!copy_named(src_dir / L"build-manifest.json", L"build-manifest.json", true)) return 1;
+
+    // Remove stale files recorded by a previous install manifest but not present in this install.
+    {
+        Manifest old_manifest;
+        std::wstring old_err;
+        if (read_manifest(dst_dir, old_manifest, old_err)) {
+            std::set<std::wstring> new_files(manifest.files.begin(), manifest.files.end());
+            for (const auto& rel : old_manifest.files) {
+                if (new_files.count(rel)) continue;
+                std::error_code ec;
+                fs::remove(dst_dir / fs::path(rel), ec);
+            }
+        }
+    }
+
     if (!write_manifest(dst_dir, stem, manifest, err)) {
         print_err(L"error: " + err + L"\n");
+        return 1;
+    }
+
+    if (verify_install(dst_dir.wstring(), stem) != 0) {
+        print_err(L"error: installed artifact verification failed\n");
         return 1;
     }
 
@@ -849,6 +875,117 @@ static int cmd_uninstall(const std::vector<std::wstring>& args, const std::wstri
     }
     return 0;
 }
+
+static std::string sha256_file_hex(const fs::path& p) {
+    HCRYPTPROV prov = 0;
+    HCRYPTHASH hash = 0;
+    if (!CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return std::string();
+    if (!CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash)) { CryptReleaseContext(prov, 0); return std::string(); }
+    std::ifstream f(p, std::ios::binary);
+    char buf[65536];
+    for (;;) {
+        f.read(buf, sizeof(buf));
+        const std::streamsize n = f.gcount();
+        if (n > 0) {
+            if (!CryptHashData(hash, (const BYTE*)buf, (DWORD)n, 0)) {
+                CryptDestroyHash(hash); CryptReleaseContext(prov, 0); return std::string();
+            }
+        }
+        if (f.eof()) break;
+        if (f.fail() && !f.eof()) { CryptDestroyHash(hash); CryptReleaseContext(prov, 0); return std::string(); }
+    }
+    BYTE out[32];
+    DWORD len = 32;
+    if (!CryptGetHashParam(hash, HP_HASHVAL, out, &len, 0)) { CryptDestroyHash(hash); CryptReleaseContext(prov, 0); return std::string(); }
+    CryptDestroyHash(hash);
+    CryptReleaseContext(prov, 0);
+    static const char* hex = "0123456789abcdef";
+    std::string s;
+    s.reserve(64);
+    for (DWORD i = 0; i < len; i++) { s.push_back(hex[out[i] >> 4]); s.push_back(hex[out[i] & 15]); }
+    return s;
+}
+
+static std::string manifest_hash_for(const fs::path& manifest, const std::string& name) {
+    std::ifstream f(manifest, std::ios::binary);
+    if (!f) return std::string();
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const std::regex re("\"" + name + "\"\\s*:\\s*\\{[^}]*\"sha256\"\\s*:\\s*\"([0-9a-fA-F]+)\"");
+    std::smatch m;
+    if (std::regex_search(content, m, re) && m.size() >= 2) return m.str(1);
+    return std::string();
+}
+
+inline void print_running_exe_hash_status() {
+    std::wstring exe_path;
+    if (!module_exe_path(exe_path)) return;
+    const fs::path manifest = fs::path(exe_path).parent_path() / L"build-manifest.json";
+    if (!path_is_file(manifest)) return;
+    const std::string name = wide_to_utf8(fs::path(exe_path).filename().wstring());
+    const std::string expected = manifest_hash_for(manifest, name);
+    if (expected.empty()) return;
+    const std::string actual = sha256_file_hex(fs::path(exe_path));
+    if (actual == expected) print_msg(L"  build-manifest: sha256 matches (" + utf8_to_wide(expected.substr(0, 12)) + L"...)\n");
+    else print_msg(L"  build-manifest: SHA256 MISMATCH for " + utf8_to_wide(name) + L"\n");
+}
+
+inline int verify_install(const std::wstring& prefix, const std::wstring& stem) {
+    const fs::path root(prefix);
+    const fs::path manifest = root / L"build-manifest.json";
+    if (!path_is_file(manifest)) {
+        print_msg(L"verify-install: no build-manifest.json in " + prefix + L"\n");
+        return 1;
+    }
+    std::vector<std::wstring> candidates;
+    // The executable's own name is discovered at runtime.
+    std::wstring exe_name;
+    if (module_exe_path(exe_name)) candidates.push_back(fs::path(exe_name).filename().wstring());
+    // Runtime libraries and optional artifacts.
+    std::error_code ec;
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::wstring name = it->path().filename().wstring();
+        if (has_suffix_ci(name, L"_rt.lib")) candidates.push_back(name);
+    }
+    for (const wchar_t* name : { L"front.exe", L"front.cpu.exe", L"compiler_driver.py", L"build-manifest.json" }) {
+        candidates.push_back(name);
+    }
+    std::set<std::wstring> seen;
+    int failures = 0, checked = 0;
+    for (const auto& name : candidates) {
+        if (seen.count(name)) continue;
+        seen.insert(name);
+        const std::string utf8_name = wide_to_utf8(name);
+        const std::string expected = manifest_hash_for(manifest, utf8_name);
+        if (expected.empty()) continue;
+        const fs::path p = root / name;
+        const std::string actual = path_is_file(p) ? sha256_file_hex(p) : std::string();
+        checked++;
+        if (actual == expected) print_msg(L"  OK   " + name + L"\n");
+        else { print_msg(L"  FAIL " + name + L"\n"); failures++; }
+    }
+    for (const wchar_t* d : { L"include", L"mingw" }) {
+        if (path_is_dir(root / d)) print_msg(std::wstring(L"  OK   ") + d + L"\\\n");
+        else { print_msg(std::wstring(L"  FAIL ") + d + L"\\\n"); failures++; checked++; }
+    }
+    print_msg(L"verify-install: " + std::to_wstring(checked - failures) + L"/" + std::to_wstring(checked) +
+              L" passed for " + stem + L"\n");
+    return failures == 0 ? 0 : 1;
+}
+
+inline std::wstring current_exe_stem() {
+    std::wstring p;
+    if (!module_exe_path(p)) return L"gpu2exe";
+    return exe_stem(p);
+}
+
+inline std::wstring default_install_prefix() {
+    const std::wstring stem = current_exe_stem();
+    std::wstring def;
+    if (default_install_dir(stem, def)) return def;
+    return fallback_default_dir(stem);
+}
+
+inline std::wstring to_wide(const std::string& s) { return utf8_to_wide(s); }
 
 static int run_command(const std::wstring& cmd, const std::vector<std::wstring>& rest, const std::wstring& exe_path) {
     const std::wstring stem = exe_stem(exe_path);

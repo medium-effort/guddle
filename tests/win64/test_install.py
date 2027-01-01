@@ -64,6 +64,7 @@ def make_bundle(base, name, full=True, repo_layout=False, driver="compiler_drive
                 (scripts / driver).write_text("print('repo driver')\n", encoding="utf-8")
         else:
             (bin_dir / "compiler_driver.py").write_text("print('flat driver')\n", encoding="utf-8")
+        (bin_dir / "build-manifest.json").write_text("{}", encoding="utf-8")
     return exe
 
 
@@ -101,7 +102,8 @@ def check_full_install(t, results, before_path):
     prefix = t / "installed app"
     rc, out = run(exe, "install", "--prefix", str(prefix), "--no-path")
     expected = ["mytool.exe", "front.exe", "front.cpu.exe", "brand_rt.lib", "compiler_driver.py",
-                "include/top.h", "include/sub/nested.h", "mingw/include/stdio.h", "install-manifest.txt"]
+                "build-manifest.json", "include/top.h", "include/sub/nested.h", "mingw/include/stdio.h",
+                "install-manifest.txt"]
     contents_ok = True
     for rel in expected:
         p = prefix / rel
@@ -116,8 +118,8 @@ def check_full_install(t, results, before_path):
     file_lines = [line for line in lines if line.startswith("file=")]
     manifest_ok = (lines[:1] == ["self-install-manifest 1"] and "stem=mytool" in lines and "dir=include" in lines and
                    "dir=mingw" in lines and "file=include/sub/nested.h" in lines and
-                   "file=mingw/include/stdio.h" in lines and len(file_lines) == len(set(file_lines)) and
-                   len(file_lines) == 8)
+                   "file=mingw/include/stdio.h" in lines and "file=build-manifest.json" in lines and
+                   len(file_lines) == len(set(file_lines)) and len(file_lines) == 9)
     results.append(("full install copies the portable bundle", rc == 0 and contents_ok and manifest_ok and
                     "PATH not changed (--no-path)" in out and read_user_path() == before_path, out[:800]))
 
@@ -128,7 +130,7 @@ def check_full_install(t, results, before_path):
     file_lines2 = [line for line in lines2 if line.startswith("file=")]
     updated = (prefix / "front.exe").read_bytes() == b"front-binary-v2"
     results.append(("reinstall updates files and deduplicates the manifest",
-                    rc2 == 0 and updated and len(file_lines2) == len(set(file_lines2)) == 8 and
+                    rc2 == 0 and updated and len(file_lines2) == len(set(file_lines2)) == 9 and
                     read_user_path() == before_path, out2[:800]))
 
     # Running install from the installed copy itself (source and target are the same folder) succeeds.
@@ -139,7 +141,7 @@ def check_full_install(t, results, before_path):
 
     rc4, out4 = run(exe, "uninstall", "--prefix", str(prefix), "--no-path")
     results.append(("uninstall removes installed files and the folder",
-                    rc4 == 0 and not prefix.exists() and "Removed 8 installed files" in out4 and
+                    rc4 == 0 and not prefix.exists() and "Removed 9 installed files" in out4 and
                     read_user_path() == before_path, out4[:800]))
     rc5, out5 = run(exe, "uninstall", "--prefix", str(prefix), "--no-path")
     results.append(("uninstall on a missing folder is harmless",
