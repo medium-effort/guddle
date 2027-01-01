@@ -134,6 +134,17 @@ if (-not $Arch) {
 }
 
 New-Item -ItemType Directory -Force $build | Out-Null
+
+# Generate build_info.h before compiling so TOOL_BUILD_* macros are available.
+if (-not $Version) { $Version = $env:GPU2EXE_VERSION }
+if (-not $Version) { $Version = "0.1.1" }
+$cudaVer = "unknown"
+try {
+    $nvccOut = & $nvcc --version 2>$null
+    $m = [regex]::Match(($nvccOut -join "`n"), 'release\s+(\d+\.\d+)')
+    if ($m.Success) { $cudaVer = $m.Groups[1].Value }
+} catch { }
+& python (Join-Path $PSScriptRoot "write_build_manifest.py") --build-dir $BuildDir --version $Version --arch ($Arch -join '/') --cuda $cudaVer --msvc $env:VCToolsVersion
 $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 # sm_120 is made from the general code for sm_86. From its own, CUDA 12.8 was still busy with arch_d.cu after 25 minutes; this way takes 3.
 $target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
@@ -272,5 +283,13 @@ foreach ($f in Get-ChildItem (Join-Path $root "runtime") -Filter *.c) {
 Push-Location $build # the library remembers the path of each file it is given
 try { & lib.exe /nologo "/out:${ExeName}_rt.lib" @rtObjs; $code = $LASTEXITCODE } finally { Pop-Location }
 if ($code -ne 0) { throw "lib.exe failed" }
-& python (Join-Path $PSScriptRoot "write_build_manifest.py") --build-dir $BuildDir --version $Version --arch ($Arch -join '/') --cuda "12.8" --msvc $env:VCToolsVersion
+if (-not $Version) { $Version = $env:GPU2EXE_VERSION }
+if (-not $Version) { $Version = "0.1.1" }
+$cudaVer = "unknown"
+try {
+    $nvccOut = & $nvcc --version 2>$null
+    $m = [regex]::Match(($nvccOut -join "`n"), 'release\s+(\d+\.\d+)')
+    if ($m.Success) { $cudaVer = $m.Groups[1].Value }
+} catch { }
+& python (Join-Path $PSScriptRoot "write_build_manifest.py") --build-dir $BuildDir --version $Version --arch ($Arch -join '/') --cuda $cudaVer --msvc $env:VCToolsVersion
 Write-Host "Built $exe"
