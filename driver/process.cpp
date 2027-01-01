@@ -340,7 +340,10 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
     if (job) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
         ZeroMemory(&info, sizeof(info));
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // Allow gpu2exe to break away its auto-started resident server from this
+        // per-tool job; otherwise closing the job kills the server after each call.
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info)) ||
             !AssignProcessToJobObject(job, pi.hProcess)) {
             CloseHandle(job);
