@@ -33,6 +33,48 @@ SELFTEST = ROOT / "build" / "gpu2exe_driver_selftest.exe"
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from test_hybrid_driver import FAKE_TOOL  # noqa: E402
 
+# The shared fake tool logs concurrent tool calls through a lock-file helper with
+# an unlocked fallback. Replace its append_log with a non-blocking retry lock and
+# a single O_APPEND write so parallel parity runs cannot lose or tear log lines.
+_APPEND_START = FAKE_TOOL.index("def append_log(")
+_MAIN_START = FAKE_TOOL.index("def main():")
+_ROBUST_APPEND_LOG = r'''def append_log(log_path, record):
+    import msvcrt
+    import time
+    line = (json.dumps(record) + "\n").encode("utf-8")
+    lock_path = log_path + ".lock"
+    deadline = time.time() + 30.0
+    lock_handle = open(lock_path, "a+b")
+    try:
+        lock_handle.seek(0, os.SEEK_END)
+        if lock_handle.tell() == 0:
+            lock_handle.write(b"\0")
+            lock_handle.flush()
+        while True:
+            lock_handle.seek(0)
+            try:
+                msvcrt.locking(lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise
+                time.sleep(0.005)
+        try:
+            fd = os.open(log_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o666)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+        finally:
+            lock_handle.seek(0)
+            msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        lock_handle.close()
+
+
+'''
+FAKE_TOOL = FAKE_TOOL[:_APPEND_START] + _ROBUST_APPEND_LOG + FAKE_TOOL[_MAIN_START:]
+
 sys.path.insert(0, str(ROOT / "scripts"))
 import compiler_driver as cd  # noqa: E402
 
@@ -84,7 +126,8 @@ def clean_env(extra=None):
                 "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE", "GPU2EXE_STATE_FILE",
                 "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS", "GPU2EXE_GUARD_HELD",
                 "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
-                "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_OBJ_CACHE_DIR"):
+                "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_OBJ_CACHE_DIR",
+                "GPU2EXE_DRIVER_PROFILE", "GPU2EXE_DRIVER_PROFILE_PCH"):
         env.pop(key, None)
     if extra:
         env.update(extra)
@@ -104,7 +147,7 @@ class Harness:
         self.tmp.mkdir()
 
     def clear(self):
-        for p in (self.log,):
+        for p in (self.log, pathlib.Path(str(self.log) + ".lock")):
             try:
                 p.unlink()
             except OSError:

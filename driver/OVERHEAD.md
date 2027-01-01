@@ -91,7 +91,8 @@ two 2-TU header clusters for `--pch`).
   cluster snapshots on cold runs and reused cached snapshots on warm runs identically to
   Python (`pch_prefix_len` 295/297, two anchors). Native cold PCH measured ~0.35s slower
   in this 3-trial sample while warm PCH was within noise; cold-PCH emit scheduling is the
-  one real-tool path worth profiling next.
+  one real-tool path worth profiling next (see `driver/PCH_COLD_ANALYSIS.md` and the
+  env-gated `GPU2EXE_DRIVER_PROFILE_PCH=1` phase timings).
 - Long-path fix: a temp directory path near MAX_PATH (241-char cache entry directory)
   exposed that Win32 temp names exceeded 260 chars and left empty cache entries. Native
   now uses short `.o`/`.m` temp names plus `\\?\` long-path prefixes (`wide_path`) for

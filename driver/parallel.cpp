@@ -239,6 +239,10 @@ public:
           pch_emitter_(pch_emitter ? pch_emitter : &default_pch_emitter_) {}
 
     int run() {
+        profile_enabled_ = env_is_truthy("GPU2EXE_DRIVER_PROFILE") ||
+                           env_is_truthy("GPU2EXE_DRIVER_PROFILE_PCH");
+        profile_start_ = perf_counter();
+        profile_log("run_start");
         jobs_ = std::max(1, opts_.jobs);
         batch_limit_ = std::max(1, opts_.gpu_batch_size);
         state_file_ = resolve_state_file(opts_);
@@ -270,6 +274,7 @@ public:
             item->source_bytes = safe_file_size(source);
             items_.push_back(item);
         }
+        profile_log("items_built count=" + std::to_string(items_.size()));
 
         if (cache_enabled_) {
             for (auto& item : items_) {
@@ -306,9 +311,11 @@ public:
             }
         }
 
+        profile_log("cache_prefetch_done");
         pool_ = std::make_unique<ThreadPool>(jobs_);
         pch_verbose_ = opts_.verbose;
         setup_pch();
+        profile_log("pch_setup_done");
 
         if (opts_.work_steal && tools_.cl.has_value()) {
             steal_thread_running_ = true;
@@ -359,7 +366,9 @@ public:
             cleanup();
             throw;
         }
+        profile_log("workers_idle rc=" + std::to_string(overall_rc_.load()));
         cleanup();
+        profile_log("cleanup_done");
         return overall_rc_.load();
     }
 
@@ -419,6 +428,20 @@ private:
         std::fwrite(message.data(), 1, message.size(), stderr);
         std::fputc('\n', stderr);
         std::fflush(stderr);
+    }
+
+    void profile_log(const std::string& message) {
+        if (!profile_enabled_) return;
+        std::lock_guard<std::mutex> lock(print_mu_);
+        std::fprintf(stderr, "gpu2exe-driver-profile: t=%.4f %s\n",
+                     perf_counter() - profile_start_, message.c_str());
+        std::fflush(stderr);
+    }
+
+    static std::string fmt_seconds(double value) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.3f", value);
+        return std::string(buf);
     }
 
     void lock_write_stderr(const std::string& log) {
@@ -1249,7 +1272,11 @@ private:
         cmd.push_back(out.dir);
         for (const auto& it : items) cmd.push_back(it->gpu_src);
         for (const std::string& flag : items[0]->extra_flags) cmd.push_back(flag);
+        double batch_start = perf_counter();
         out.result = run_gpu_tool(*tools_.gpu2exe, cmd, *opts_.gpu_timeout, opts_.guard, root_);
+        profile_log("gpu_batch items=" + std::to_string(items.size()) +
+                    " seconds=" + fmt_seconds(perf_counter() - batch_start) +
+                    " rc=" + std::to_string(out.result.rc));
         return out;
     }
 
@@ -1634,6 +1661,7 @@ private:
                 item->pre_summary = result.log;
             }
         };
+        profile_log("pch_prepass_start candidates=" + std::to_string(candidates.size()));
         std::vector<std::future<void>> futs;
         for (const auto& it : candidates) {
             futs.push_back(pool_->submit([this, it, &pch_preprocess_task]() {
@@ -1659,6 +1687,7 @@ private:
             }
             good = std::move(filtered);
         }
+        profile_log("pch_prepass_done good=" + std::to_string(good.size()));
         if (good.size() < 2) {
             log_pch_skip("only " + std::to_string(good.size()) + " of " +
                          std::to_string(candidates.size()) +
@@ -1715,6 +1744,8 @@ private:
             for (const auto& m : matches) optimistic.erase(m.first);
         }
 
+        profile_log("pch_stage_done plans=" + std::to_string(plans.size()) +
+                    " requests=" + std::to_string(requests.size()));
         // Emit staged snapshots concurrently with a local worker pool (bounded by jobs,
         // 4 workers, and the memory budget); replay below stays deterministic.
         std::map<size_t, PchAttempt> attempts;
@@ -1732,8 +1763,12 @@ private:
                 emit_workers = static_cast<int>(std::min<long long>(emit_workers, cap));
             }
             emit_workers = std::max(1, emit_workers);
+            profile_log("pch_emit_start workers=" + std::to_string(emit_workers) +
+                        " requests=" + std::to_string(requests.size()) +
+                        " mem_budget_mb=" + std::to_string(mem_budget_));
             auto emit_one = [&](const PchRequest& request) {
                 PchAttempt attempt;
+                double emit_start = perf_counter();
                 try {
                     MemorySlot slot(*this, request.reserve_mb);
                     PchBuildOutcome outcome = pch_emitter_->emit(
@@ -1743,6 +1778,9 @@ private:
                 } catch (...) {
                     attempt.path.clear();
                 }
+                profile_log("pch_emit plan=" + std::to_string(request.plan_idx) +
+                            " seconds=" + fmt_seconds(perf_counter() - emit_start) +
+                            " ok=" + (attempt.path.empty() ? "0" : "1"));
                 return attempt;
             };
             try {
@@ -1785,6 +1823,7 @@ private:
                 // Executor construction/teardown failure: missing requests replay serially.
             }
         }
+        profile_log("pch_emit_phase_done attempts=" + std::to_string(attempts.size()));
 
         auto log_snapshot_unavailable = [&](const PchPlan& plan) {
             log_pch_skip("snapshot unavailable (common=" + std::to_string(plan.common) +
@@ -1859,6 +1898,7 @@ private:
                              static_cast<unsigned long long>(plan.common), plan.prefix.size());
             }
         }
+        profile_log("pch_replay_done groups=" + std::to_string(groups_used));
         if (groups_used == 0) {
             log_pch_skip("no PCH snapshot could be built (prefix=0 bytes)");
         }
@@ -1924,6 +1964,8 @@ private:
     std::vector<std::shared_ptr<Item>> items_;
     std::string pch_tmp_root_;
     bool pch_verbose_ = false;
+    bool profile_enabled_ = false;
+    double profile_start_ = 0.0;
 };
 
 }  // namespace
