@@ -1,6 +1,6 @@
 // Finds the functions that may use volatile memory.
 //
-// The parser does not keep `volatile` in its types. The optimizer has to know about it, because it may only reuse a
+// `_Atomic` counts as volatile here. The parser does not keep `volatile` in its types. The optimizer has to know about it, because it may only reuse a
 // value from memory if nothing else can change that memory. So this goes by names: every name that a declaration
 // with `volatile` introduces is remembered, and so is every name declared with a typedef of that kind. A function
 // that uses the word itself or such a typedef gets FJ_VOLATILE. If it only uses other names of that kind, the
@@ -10,6 +10,8 @@
 #include "optimize.hpp"
 
 namespace {
+
+__device__ __forceinline__ bool is_volatile_word(uint8_t k) { return k == TK_VOLATILE || k == TK_ATOMIC; }
 
 constexpr uint32_t NAME_BITS = 1u << 18, NAME_WORDS = NAME_BITS / 32u, FAR = 4096u;
 
@@ -77,7 +79,7 @@ __device__ bool follow(const TokenStreamSoA& ts, uint32_t t, Names& names) {
         if (k == TK_LPAREN) { depth++; continue; }
         if (k != TK_IDENT) continue;
         const uint8_t next = q + 1u < n ? kind[q + 1u] : (uint8_t)TK_EOF;
-        if (next == TK_IDENT || next == TK_STAR || next == TK_CONST || next == TK_VOLATILE || next == TK_RESTRICT) continue; // a type
+        if (next == TK_IDENT || next == TK_STAR || next == TK_CONST || is_volatile_word(next) || next == TK_RESTRICT) continue; // a type
         const uint64_t h = ts.d_val[q];
         add(names.all, h);
         if (type && add(names.types, h)) names.changed = 1u;
@@ -102,7 +104,7 @@ __global__ void k_volatile_names(const TokenStreamSoA ts, const uint8_t* __restr
     for (uint32_t t = blockIdx.x * blockDim.x + threadIdx.x; t < ts.total_tokens; t += gridDim.x * blockDim.x) {
         const uint8_t k = ts.d_kind[t];
         if (local[t]) continue;
-        if (typedefs ? !(k == TK_IDENT && has(names->types, ts.d_val[t])) : k != TK_VOLATILE) continue;
+        if (typedefs ? !(k == TK_IDENT && has(names->types, ts.d_val[t])) : !is_volatile_word(k)) continue;
         if ((t > 0u && ts.d_kind[t - 1u] == TK_ASM) || (t > 1u && ts.d_kind[t - 2u] == TK_ASM)) continue;
         if (!follow(ts, t, *names)) names->give_up = 1u;
     }
@@ -125,13 +127,13 @@ __global__ void k_volatile_functions(const TokenStreamSoA ts, const TokenStreamS
                 if (k == TK_EOF || (inside == 0u && (k == TK_SEMI || k == TK_RBRACE || k == TK_LBRACE))) break;
                 if (k == TK_RPAREN) inside++;
                 if (k == TK_LPAREN && inside) inside--;
-                all = k == TK_VOLATILE || (k == TK_IDENT && has(names->types, s.d_val[q])) || ++steps > FAR;
+                all = is_volatile_word(k) || (k == TK_IDENT && has(names->types, s.d_val[q])) || ++steps > FAR;
             }
         }
         for (uint32_t q = first + lane; q < end && !all; q += 32u) {
             const uint8_t k = kind[q];
             if (s.d_flags[q] & TF_VOLATILE) s.d_flags[q] &= (uint16_t)~TF_VOLATILE; // from the previous files
-            if (k == TK_VOLATILE) all = kind[q - 1u] != TK_ASM;
+            if (is_volatile_word(k)) all = kind[q - 1u] != TK_ASM;
             if (k == TK_TYPEOF || k == TK_AUTO_TYPE) copies_type = true;
             if (k != TK_IDENT || !has(names->all, s.d_val[q])) continue;
             some = true;

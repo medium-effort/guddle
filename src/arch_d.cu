@@ -2238,7 +2238,7 @@ __device__ __forceinline__ bool par_is_possible_decl_start(
         case TK_FLOAT_KW: case TK_INLINE: case TK_INT_KW: case TK_LONG:
         case TK_REGISTER: case TK_RESTRICT: case TK_SHORT: case TK_SIGNED:
         case TK_STATIC: case TK_STRUCT: case TK_TYPEDEF: case TK_UNION:
-        case TK_UNSIGNED: case TK_VOID: case TK_VOLATILE:
+        case TK_UNSIGNED: case TK_VOID: case TK_VOLATILE: case TK_ATOMIC:
         case TK_ATTRIBUTE: case TK_EXTENSION: case TK_TYPEOF:
         case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD:
         case TK_BUILTIN_VA_LIST: case TK_AUTO_TYPE:
@@ -2247,7 +2247,7 @@ __device__ __forceinline__ bool par_is_possible_decl_start(
             if (p + 1u < be) {
                 uint8_t k1 = __ldg(kinds + p + 1u);
                 if (k1 == TK_IDENT || k1 == TK_STAR || k1 == TK_CONST ||
-                    k1 == TK_VOLATILE || k1 == TK_RESTRICT || k1 == TK_ATTRIBUTE) {
+                    k1 == TK_VOLATILE || k1 == TK_ATOMIC || k1 == TK_RESTRICT || k1 == TK_ATTRIBUTE) {
                     return true;
                 }
             }
@@ -3639,6 +3639,8 @@ static const char* full_table_name(const TuEnv& e) {
 
 static const char* function_error_text(int32_t code) {
     switch (code) {
+        case FN_ERR_TABLE_FULL:     return "too many variables, typedefs, or `case`, `break` or `continue` statements";
+        case FN_ERR_TOO_DEEP:       return "the code is nested too deeply";
         case FN_ERR_COMPUTED_GOTO:  return "computed goto (`goto *p`, `&&label`) is not supported";
         case FN_ERR_TOO_MANY_GOTOS: return "too many goto, label or return statements";
         case FN_ERR_UNDEFINED_LABEL: return "goto to a label that does not exist";
@@ -3712,6 +3714,8 @@ static void check_function_errors(const FuncJob* d_jobs, uint32_t n, const TuEnv
     CUDA_CHECK(cudaMemcpy(envs.data(), d_envs, sizeof(TuEnv) * num_tus, cudaMemcpyDeviceToHost));
     for (uint32_t t = 0; t < num_tus; t++) {
         const uint32_t bad = envs[t].bad_init_tok;
+        if (bad == INIT_TOO_DEEP)
+            compile_fatal_tu(t, "an initializer, constant or struct is nested too deeply, or an array has more than 12 dimensions");
         if (bad) compile_fatal_tu(t, "this name is not declared: " + text_at((bad >> 31) ? pch_ts : ts, (bad & 0x7FFFFFFFu) - 1u, false));
     }
     if (n == 0u) return;

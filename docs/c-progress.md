@@ -58,6 +58,7 @@ Help with any of these is very welcome. See [CONTRIBUTING.md](../CONTRIBUTING.md
 2. **Errors for more invalid C**, such as `p->(x)`, which is accepted now.
 3. **Less time around the GPU.** For SQLite, the GPU works for about 0.29 s of the 0.82 s. The rest is starting CUDA, reading
    files, writing object files and linking.
-4. **Other computers.** Everything here was only tested on one PC, with one graphics card.
+4. **Our own linker**, instead of Microsoft's `link.exe`. A larger project: [the steps](../CONTRIBUTING.md#where-help-is-needed).
+5. **Other computers.** Everything here was only tested on one PC, with one graphics card.
 
 The order can change. A step only counts as done when its tests pass.

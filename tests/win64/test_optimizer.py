@@ -129,6 +129,13 @@ class Func:
                 f"int w; for (w = 0; w < 2; w++) {{ {change} if ({cond}) {{ {use()} break; }} }}")
         return f"{{ {t} *m = {base} + {at % 2}; long long i = {at % 2}; {body} u1 += (unsigned)(m - {base}) + (unsigned)i; }}"
 
+    def maybe(self):
+        """An assignment that may not happen, and then a condition that depends on it."""
+        v, a, b = self.r.choice(list(self.vars)), self.r.randint(0, 9), self.r.randint(0, 9)
+        change = self.pick(f"({self.cond(1)}) {self.pick('&&', '||')} ({v} = {b});", f"({self.cond(1)}) ? ({v} = {b}) : (u0 ^= 1);",
+                           f"({self.cond(1)}) ? ({v} = {a + 1}) : ({v} = {b});", f"h += ({self.cond(1)}) && ({v} = {b}, u1 & 1);")
+        return f"{self.pick(f'{v} = {a}; ', '')}{change} if ({self.pick(v, f'{v} == {b}', f'{v} != {a}')}) u1 += {self.r.randint(3, 99)};"
+
     def rotation(self):
         """A rotation, or something that only looks like one."""
         r = self.r
@@ -211,6 +218,7 @@ class Func:
                 lambda: "ps = &s;", lambda: f"ps = &gs[{r.randint(0, 3)}];", lambda: "bump(&taken, &q.v[2]);", lambda: "*ps = s;",
                 lambda: f"h = mix(h, sump(p, q, ps));", lambda: f"{{ struct P t = p; p.x = t.y; p.y = (int)({self.integer(1)}); }}",
                 lambda: "pt = &taken;", lambda: "pt = &la[3];", lambda: "cp = gb + 4;", lambda: "cp = gb;",
+                self.maybe, self.maybe,
                 lambda: f"{r.choice(list(self.vars))} = {self.call(1)};", lambda: f"u1 = (unsigned){self.call(1)};",
                 lambda: f"ga[u1++ & 15] = {self.const()};", lambda: f"if ((u0 = {self.integer(1)}) != 0) u1 += 3;",
             ])()

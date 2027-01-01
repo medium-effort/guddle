@@ -86,6 +86,67 @@ def check(name, files, expected, unwanted=(), must_fail=None):
     return ok
 
 
+def variables(n):
+    return ("int many(int x) {\n" + "".join(f"int v{i} = x + {i};\n" for i in range(n)) + "for (int k = 0; k < x; k++) {\n" +
+            "".join(f"v{i} += v{(i * 7 + 1) % n} ^ k;\n" for i in range(n)) + "}\nreturn " + " + ".join(f"v{i}" for i in range(n)) + ";\n}\n")
+
+
+def check_same(name, text, times=8):
+    """The optimizer's table has room for 440 variables. Which ones get a place may not depend on which GPU thread comes first."""
+    seen, error = set(), ""
+    with tempfile.TemporaryDirectory() as folder:
+        for _ in range(times):
+            r, out = compile_files(folder, {"a.c": text})
+            if r.returncode != 0:
+                error = f"rc={r.returncode} {r.stderr.strip()[:200]!r}"
+                break
+            data = bytearray(open(os.path.join(out, os.listdir(out)[0]), "rb").read())
+            data[4:8] = bytes(4)  # time of the compilation
+            seen.add(bytes(data))
+    ok = not error and len(seen) == 1
+    print(f"{'ok  ' if ok else 'FAIL'} {name} {error or ('' if ok else f'{len(seen)} different files in {times} compiles')}")
+    return ok
+
+
+def check_full(limits):
+    """Just below a limit the code must compile. Above it there must be an error: leaving something out gives a wrong program."""
+    failed = []
+    with tempfile.TemporaryDirectory() as folder:
+        for name, fits, too_many, text, message in limits:
+            for n, expected in ((fits, None), (too_many, message)):
+                r, _ = compile_files(folder, {"a.c": text(n)})
+                if (r.returncode != 0 or r.stderr) if expected is None else (r.returncode == 0 or expected not in r.stderr):
+                    failed.append(f"{n} x {name}: rc={r.returncode} {r.stderr.strip()[:120]!r}")
+    print(f"{'FAIL' if failed else 'ok  '} full tables give an error {'; '.join(failed)}")
+    return not failed
+
+
+def body(text):
+    return "int f(int x) { int r = x;\n" + text + "\nreturn r; }\n"
+
+
+def nested_structs(n):
+    return ("struct S0 { int a; };\n" + "".join(f"struct S{i} {{ struct S{i - 1} s; int b; }};\n" for i in range(1, n + 1)) +
+            f"struct S{n} g = {'{' * (n + 1)}7{'}' * (n + 1)};\n")
+
+
+DEEP, FULL, INIT = "nested too deeply", "too many variables", "an initializer, constant or struct is nested too deeply"
+LIMITS = [
+    ("if {", 62, 65, lambda n: body("if (x) { r++;" * n + "}" * n), DEEP),
+    ("if {", 62, 200, lambda n: body("if (x) { r++;" * n + "}" * n), DEEP),
+    ("do {", 62, 65, lambda n: body("do { r++;" * n + "} while (0);" * n), DEEP),
+    ("if", 60, 200, lambda n: body("if (x)" * n + "r++;"), DEEP),
+    ("switch", 32, 33, lambda n: body("switch (x) { case 1:" * n + "r++;" + "}" * n), DEEP),
+    ("-", 100, 300, lambda n: body("r = " + "- " * n + "x;"), DEEP),
+    ("break", 1000, 1100, lambda n: body("while (1) {" + "if (x == 5) break;" * n + "}"), FULL),
+    ("continue", 500, 600, lambda n: body("while (r--) {" + "if (x == 5) continue;" * n + "}"), FULL),
+    ("variable", 2000, 2100, lambda n: body("".join(f"int v{i} = x;" for i in range(n))), FULL),
+    ("struct in a struct", 15, 20, nested_structs, INIT),
+    ("array dimension", 12, 13, lambda n: "int a" + "[2]" * n + ";\nint f(void) { return sizeof a; }\n", INIT),
+    ("(1 ? in a constant", 30, 40, lambda n: "enum { E = " + "(1 ? " * n + "1" + " + 1 : 0)" * n + " };\nint a[E];\n", INIT),
+]
+
+
 def main():
     small = "int helper(int);\nint small(int x) { return helper(x) + helper(x + 1); }\n"
     ok = [
@@ -99,6 +160,8 @@ def main():
               {"a.c": ["small"], "b.c": ["last"], "c.c": ["small"]}),
         check("70000 macros are refused", {"a.c": macros(70000)}, {}, must_fail="too many macros"),
         check("200000 functions are refused", {"a.c": functions(200000)}, {}, must_fail="too many"),
+        check_same("700 variables in a function, the same every time", variables(700)),
+        check_full(LIMITS),
     ]
     print(f"{sum(ok)} of {len(ok)} passed")
     return 0 if all(ok) else 1

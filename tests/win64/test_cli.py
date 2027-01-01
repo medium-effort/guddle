@@ -56,6 +56,8 @@ MISTAKES = [
     ("missing_header", '#include "typo.h"\nint main(void) { return 0; }', 'missing_header.c:1: file not found: #include "typo.h"'),
     ("missing_system_header", "int a;\n#include <stdoi.h>\nint main(void) { return 0; }", "missing_system_header.c:2: file not found"),
     ("missing_macro_header", '#define CONFIG "nope.h"\n#include CONFIG\nint main(void) { return 0; }', "missing_macro_header.c: file not found"),
+    ("atomic_size", "#include <stdatomic.h>\n_Atomic struct { int a, b, c; } t;\nint main(void) { __typeof__(t) x = {1}; x = atomic_exchange(&t, x); return x.a; }",
+     "atomic_operations_need_an_object_of_1_2_4_or_8_bytes"),
     ("intrinsics", "#include <emmintrin.h>\nint main(void) { return 0; }", "does not support SSE/AVX"),
     ("error_line", "#if 1\n#error stop here\n#endif\nint main(void) { return 0; }", "error_line.c:2: #error stop here"),
     ("undeclared", "int main(void) { return cuont; }", "in function 'main': this name is not declared: cuont"),
@@ -303,9 +305,16 @@ def run_checks():
             (builds, d, "runtime functions", [str(TESTS / "runtime.c"), "-o", "runtime.exe"], "runtime.exe", [],
              "1 1 0 4 0 -1 1\n1 1\nabc 0 0 1.5 -2.0\nv() f(in) | x y\nv() f(out) l(3) l(5) l() |\n"
              "f(a) v() | -v\n?() ?() ?() |\n"),
+            (builds, d, "inline asm and runtime intrinsics", [str(TESTS / "inline_asm.c"), "-o", "inline_asm.exe"], "inline_asm.exe", [],
+             "inline_asm: ok\n"),
             (builds, d, "volatile", [str(TESTS / "volatile.c"), "-o", "volatile.exe"], "volatile.exe", [], "volatile memory is used as often as written\n"),
             (builds, d, "atomics", [str(TESTS / "atomics.c"), "-o", "atomics.exe"], "atomics.exe", [],
-             "5 13\n13 12\n240 15\n1 9\n0 9\n15 15\n14 14\n0\n"),
+             "5 13\n13 12\n240 15\n1 9\n0 9\n15 15\n14 14\n0\n7 3\n"),
+            (builds, d, "_Atomic and stdatomic.h with threads", [str(TESTS / "atomic_threads.c"), "-o", "atomic_threads.exe"], "atomic_threads.exe", [],
+             "5 7 7\n7 5 5\n250 252 252\n255 0\n255 255\n-128 -128\n-3 -28 -28\n0 0 65535\n105673\n15\n1 0\n"
+             "2.125 2.5 3\n25\n6\n1\n10 30 40\n20 1\n9 9 4 9\n6 11 9\n9 73 65 66\n255 200\n200 44\n-28 -29\n0 4 4\n"
+             "1 4 6\n2.125 1 -1\n32 16 2\n1 2\n200000 200000 -200000 400000 -200000\n200000 64 -3392 100000 200000\n"
+             "200000 200000001400000 15 0 200000 0\n400\n0\n0 1 1 0 3\n"),
             (builds, d, "#include with a macro", ["-DCONFIG=\"wild/config.h\"", "-Iwild", "macro.c"], "macro.exe", [], "7 8\n"),
             (builds, d, "128-bit integers", ["int128.c"], "int128.exe", [], int128, 25),
             (dll, d),

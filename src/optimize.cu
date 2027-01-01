@@ -332,7 +332,19 @@ struct Optimizer {
 
     // ---- Working together ----
 
-    __device__ __forceinline__ static void sync() { if constexpr (W == 32u) __syncwarp(); else __syncthreads(); }
+    // For tests: with -DGPU2EXE_JITTER=<ns>, lanes wait for a random time where their order could matter. Code that
+    // depends on that order then differs between runs much more often.
+    __device__ __forceinline__ static void jitter() {
+#ifdef GPU2EXE_JITTER
+        uint32_t r = ((uint32_t)clock64() ^ (threadIdx.x * 0x9E3779B9u)) * 2654435761u;
+        r ^= r >> 15;
+        if (r & 1u) __nanosleep((r >> 1) % (uint32_t)(GPU2EXE_JITTER));
+#endif
+    }
+    __device__ __forceinline__ static void sync() {
+        if constexpr (W == 32u) __syncwarp(); else __syncthreads();
+        jitter();
+    }
     __device__ __forceinline__ static bool any(bool mine) {
         if constexpr (W == 32u) return __any_sync(0xFFFFFFFFu, mine); else return __syncthreads_or(mine) != 0;
     }
@@ -427,7 +439,10 @@ struct Optimizer {
             }
             done = !any(changed != 0u);
         }
-        if (!done) for (uint32_t i = lane; i < n; i += W) live[i] = ALL_LIVE;
+        if (!done) {
+            for (uint32_t i = lane; i < n; i += W) live[i] = ALL_LIVE;
+            for (uint32_t b = first; b < last; b++) blocks[b].z = ALL_LIVE;
+        }
         sync();
         return done;
     }
@@ -570,15 +585,18 @@ struct Optimizer {
         sync();
     }
 
+    // Directly after find_live(). What the code of other lanes needs comes from its blocks: those lanes are changing
+    // ops and live at the same time.
     __device__ __noinline__ void remove_dead() {
         if (cs < ce) {
-            uint32_t cur = live_at(ce);
+            uint32_t b = block_last, cur = blocks[b].z;
             for (uint32_t i = ce; i-- > cs;) {
+                if (i < blocks[b].x) b--; // the block of operation i; only its last operation can be a jump
                 const IrOp o = ops[i];
                 if (o.op == IR_NOP) { live[i] = cur; continue; }
                 uint32_t out = cur;
-                if (o.op == IR_JMP) out = live_at((uint32_t)o.imm);
-                else if (is_jump(o.op)) out |= live_at((uint32_t)o.imm);
+                if (o.op == IR_JMP) out = blocks[blocks[b].y].z;
+                else if (is_jump(o.op)) out |= blocks[blocks[b].y].z;
                 else if (o.op == IR_RET || o.op == IR_UD2) out = 0u;
                 out &= live[i];
                 live[i] = out;
@@ -1799,12 +1817,13 @@ struct Optimizer {
             if (cur == d) return (int)p;
             if (cur == 0) {
                 if (!insert) return -1;
-                if (ws.count >= HT_MAX) { ws.overflow = 1u; return -1; }
+                jitter();
                 cur = atomicCAS(&tab.disp[p], 0, d);
                 if (cur == 0) { atomicAdd(&ws.count, 1u); return (int)p; }
                 if (cur == d) return (int)p;
             }
         }
+        if (insert) ws.overflow = 1u;
         return -1;
     }
     // Offset and reach of a stack access; false if it is something else
@@ -1959,12 +1978,35 @@ struct Optimizer {
         }
     }
 
-    __device__ __noinline__ void promote_locals(IrFuncMeta& fm, bool only_sort) {
+    // Fills the table with the stack slots from offset `from` on, and how they are used. False: there are too many.
+    // The answer may not depend on which lane comes first, so slots are only counted after all of them had their turn.
+    __device__ __noinline__ bool find_slots(int32_t from, const uint32_t* depth_at) {
         for (uint32_t s = lane; s < HT_CAP; s += W) {
             tab.disp[s] = 0; tab.use[s] = 0; tab.span[s] = 0; tab.acc[s] = 0; tab.reg[s] = 0; tab.lo[s] = UINT32_MAX; tab.hi[s] = 0;
         }
+        if (lane == 0) ws.count = ws.overflow = 0;
+        sync();
+        for (uint32_t i = lane; i < n; i += W) {
+            const IrOp o = ops[i];
+            int32_t at, span;
+            if (o.op == IR_NOP || !stack_access(o, at, span) || at < from) continue;
+            const int s = slot_of(at, true);
+            if (s < 0) continue;
+            if (span) { atomicMax(&tab.span[s], span); continue; }
+            uint32_t* word = (uint32_t*)&tab.acc[s & ~1];
+            atomicOr(word, access_kind(o.op) << ((s & 1) * 16));
+            const uint32_t depth = depth_at[i] < 4u ? depth_at[i] : 4u;
+            atomicAdd(&tab.use[s], 1u << (3u * depth));
+        }
+        sync();
+        const bool good = !ws.overflow && ws.count <= HT_MAX;
+        sync();
+        return good;
+    }
+
+    __device__ __noinline__ void promote_locals(IrFuncMeta& fm, bool only_sort) {
         if (lane == 0) {
-            ws.count = ws.overflow = ws.listed = ws.gpr_mask = ws.num_xmm = ws.promoted = 0;
+            ws.listed = ws.gpr_mask = ws.num_xmm = ws.promoted = 0;
             for (int r = 0; r < 16; r++) ws.fixed_ext[r] = 0;
         }
         sorted = false;
@@ -2000,19 +2042,19 @@ struct Optimizer {
             const IrOp o = ops[i];
             if (o.op == IR_NOP) continue;
             if ((op_rw(o).rd | op_rw(o).wr) & (bit(RSI) | bit(RDI))) strings = 1u;
-            int32_t at, span;
-            if (!stack_access(o, at, span)) continue;
-            const int s = slot_of(at, true);
-            if (s < 0) continue;
-            if (span) { atomicMax(&tab.span[s], span); continue; }
-            uint32_t* word = (uint32_t*)&tab.acc[s & ~1];
-            atomicOr(word, access_kind(o.op) << ((s & 1) * 16));
-            const uint32_t depth = depth_at[i] < 4u ? depth_at[i] : 4u;
-            atomicAdd(&tab.use[s], 1u << (3u * depth));
         }
         const bool uses_strings = any(strings != 0u);
-        sync();
-        for (uint32_t s = lane; s < HT_CAP; s += W) if (tab.disp[s]) tab.list[atomicAdd(&ws.listed, 1u)] = (uint16_t)s;
+        if (!find_slots(INT32_MIN, depth_at)) { // take as many as fit, starting at the top of the stack frame
+            uint32_t fits = 0u, too_far = 1u << 31;
+            while (too_far - fits > 1u) {
+                const uint32_t mid = fits + (too_far - fits) / 2u;
+                if (find_slots(-(int32_t)mid, depth_at)) fits = mid; else too_far = mid;
+            }
+            find_slots(-(int32_t)fits, depth_at);
+            if (lane == 0) ws.overflow = 1u;
+            sync();
+        }
+        for (uint32_t s = lane; s < HT_CAP; s += W) if (tab.disp[s]) { jitter(); tab.list[atomicAdd(&ws.listed, 1u)] = (uint16_t)s; }
         sync();
 
         // Overlapping slots and slots whose address is taken stay in memory.

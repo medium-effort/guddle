@@ -34,6 +34,23 @@ More: [known limits](README.md#known-limits) and [next steps for C](docs/c-progr
 The new C++ front end in `cxx/front` changes every day. Please open an issue before you start something large there, so
 that two people do not build the same thing.
 
+**A larger project: our own linker**
+
+gpu2exe makes the object files itself, but Microsoft's `link.exe` still turns them into a program. A built-in linker could
+make small programs build faster, and would be a first step towards not needing Visual Studio. It is normal C++ for the
+processor, so you do not need to know CUDA. It can grow in steps:
+
+1. Measure how much of the time goes to linking, for a small program and for SQLite.
+2. Link the object files of gpu2exe into an `.exe` that only uses functions from Windows DLLs, such as `kernel32.dll`.
+3. Read `.lib` files, so that programs can use Microsoft's C library as they do now.
+4. Add DLLs (`-shared`), resources and the information that Windows needs to handle crashes and exceptions (`.pdata`, `.xdata`).
+5. Do without Visual Studio. This also needs a replacement for the C library and the `.lib` files that come with it and
+   with the Windows SDK.
+
+Microsoft's linker should stay the default until the new one passes the same tests, and stay available after that for what
+the new one cannot do. The code that finds and starts it is in `src/host_link.cpp`. Please open an issue first, so that we
+can agree on the first step.
+
 ## No NVIDIA graphics card?
 
 You can still work on the C++ front end. It also builds as a normal CPU program, with only Visual Studio and Python:

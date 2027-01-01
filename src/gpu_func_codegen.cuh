@@ -25,6 +25,8 @@ static constexpr uint32_t FC_MAX_LOOPS    = 64;
 static constexpr uint32_t FC_MAX_LABELS   = 512;
 static constexpr uint32_t FC_MAX_GOTOS    = 1024;
 // FuncJob::error_code values for functions that cannot be compiled (see function_error_text)
+static constexpr int32_t FN_ERR_TABLE_FULL     = 99;
+static constexpr int32_t FN_ERR_TOO_DEEP       = 100;
 static constexpr int32_t FN_ERR_COMPUTED_GOTO  = 101;
 static constexpr int32_t FN_ERR_TOO_MANY_GOTOS = 102;
 static constexpr int32_t FN_ERR_UNDEFINED_LABEL = 103;
@@ -37,7 +39,7 @@ static constexpr uint32_t FC_MAX_RETS     = 512;
 struct SwitchCaseRec {
     int64_t  val;
     uint32_t target_pos;  // code offset of case body
-    uint8_t  is_default;
+    uint8_t  is_range;    // from val up to the val of the next record
 };
 
 struct SwitchFrame {
@@ -485,6 +487,8 @@ struct FuncCompilerT {
         err_code = code;
         err_tok = tok | ((pch_ts && cur.ts == pch_ts) ? 0x80000000u : 0u);
     }
+    // A full table or a limit must always end in an error: leaving something out gives a wrong program.
+    __device__ __noinline__ void limit_reached(int32_t code) { if (err_code == 0) err_code = code; }
     __device__ __forceinline__ void need(uint8_t kind) {
         if (!cur.match(kind)) syntax_error(FN_ERR_SYNTAX, cur.pos);
     }
@@ -520,7 +524,7 @@ struct FuncCompilerT {
             lv.known_sym_id = known_sym_id;
             lv.enum_val     = eval;
             local_hash_ptr[b] = (int16_t)idx;
-        }
+        } else limit_reached(FN_ERR_TABLE_FULL);
     }
 
     __device__ inline bool has_cleanup_in(uint32_t target) const {
@@ -559,7 +563,7 @@ struct FuncCompilerT {
             sc->scope_frame_base[scope_depth] = frame_used;
             sc->scope_label_base[scope_depth] = num_labels;
             scope_depth++;
-        }
+        } else limit_reached(FN_ERR_TOO_DEEP);
     }
     __device__ inline void pop_scope(bool run_cleanups = true, bool reclaim_frame = true) {
         if (scope_depth > 0) {
@@ -629,6 +633,11 @@ struct FuncCompilerT {
             k0 == TK_CASE || k0 == TK_DEFAULT || k0 == TK_RETURN || k0 == TK_GOTO || k0 == TK_BREAK ||
             k0 == TK_CONTINUE || k0 == TK_LBRACE || k0 == TK_SEMI || k0 == TK_ASM || k0 == TK_LPAREN ||
             k0 == TK_STAR || k0 == TK_INC || k0 == TK_DEC) return false;
+        if (k0 == TK_EXTENSION) { // `__extension__({ ... });` is no declaration
+            uint32_t n = 1;
+            while (cur.kind(n) == TK_EXTENSION) n++;
+            if (cur.kind(n) == TK_LPAREN) return false;
+        }
         if (k0 == TK_IDENT) {
             uint8_t k1 = cur.kind(1);
             if (k1 == TK_ARROW || k1 == TK_DOT || k1 == TK_LBRACK || k1 == TK_COLON ||
@@ -1115,7 +1124,7 @@ struct FuncCompilerT {
                 cur.kinds[p - 1] == TK_QUEST || cur.kinds[p - 1] == TK_COLON)) {
                 // Could be pointer cast `(int*)` -> check if followed by `)` or `*`
                 if (k == TK_STAR && p + 1 < e && (cur.kinds[p + 1] == TK_RPAREN || cur.kinds[p + 1] == TK_STAR ||
-                    cur.kinds[p + 1] == TK_CONST || cur.kinds[p + 1] == TK_VOLATILE || cur.kinds[p + 1] == TK_RESTRICT)) {
+                    cur.kinds[p + 1] == TK_CONST || cur.kinds[p + 1] == TK_VOLATILE || cur.kinds[p + 1] == TK_ATOMIC || cur.kinds[p + 1] == TK_RESTRICT)) {
                     continue;
                 }
                 return false;
@@ -1483,8 +1492,8 @@ struct FuncCompilerT {
 
     // Skip one balanced C statement (for dead-branch elimination on constant `if (0)` / `if (1)`)!
     __device__ __noinline__ void skip_dead_stmt(int depth = 0) {
-        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return; }
         if (cur.pos >= cur.end) return;
+        if (depth > 128) { limit_reached(FN_ERR_TOO_DEEP); return; }
         uint8_t k = cur.kind();
         if (k == TK_SEMI) { cur.pos++; return; }
         if (k == TK_LBRACE) { cur.skip_balanced(TK_LBRACE, TK_RBRACE); return; }
@@ -1657,6 +1666,73 @@ struct FuncCompilerT {
         if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_mr64(base_reg, disp, RAX); return; }
         if (tk == TY_I32 || tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_mr32(base_reg, disp, RAX); return; }
         emit_store_slow(tid, base_reg, disp, seg);
+    }
+
+    // ---- _Atomic objects ----
+    __device__ __forceinline__ bool is_atomic(const ExprVal& v) const { return v.bit_width == 0 && ty_is_atomic(env->types[v.type_id]); }
+    // Nothing after a write to an _Atomic object may be read before other threads see that write.
+    __device__ __forceinline__ void emit_atomic_fence() {
+        static const uint8_t LOCK_OR_RSP[5] = {0xF0, 0x83, 0x0C, 0x24, 0x00}; // lock or dword ptr [rsp], 0
+        a.raw_bytes(LOCK_OR_RSP, 5);
+    }
+    // `object op= value` as one step that no other thread can interrupt. The address of the object is on the stack,
+    // the value (type rtid) in RAX or XMM0. Leaves the new value, or the old one for `object++`.
+    __device__ __noinline__ void gen_atomic_update(uint32_t tid, uint8_t op, uint32_t rtid, bool old_value) {
+        const TypeRec t = env->types[tid];
+        const TypeRec r = env->types[rtid];
+        const bool lfloat = ty_is_float(t), rfloat = ty_is_float(r);
+        uint8_t code[6], n = 0; // the locked instruction, on [rcx]
+        if (t.size == 2) code[n++] = 0x66;
+        code[n++] = 0xF0;
+        if (t.size == 8) code[n++] = 0x48;
+        code[n++] = 0x0F;
+        if ((op == TK_PLUS || op == TK_MINUS) && !lfloat && !rfloat && t.kind != TY_BOOL && !ty_is_agg(r)) {
+            code[n++] = t.size == 1 ? 0xC0 : 0xC1; // lock xadd [rcx], rax
+            code[n++] = 0x01;
+            const uint32_t step = t.kind == TY_PTR ? env->types[t.base].size : 1u;
+            if (step > 1u) a.imul_rri64(RAX, RAX, (int32_t)step);
+            if (op == TK_MINUS) a.neg64(RAX);
+            a.pop(RCX);
+            if (!old_value) a.mov_rr64(RDX, RAX);
+            a.raw_bytes(code, n);
+            if (!old_value) a.add_rr64(RAX, RDX);
+            emit_cast(TID_I64, tid);
+            return;
+        }
+        code[n++] = t.size == 1 ? 0xB0 : 0xB1; // lock cmpxchg [rcx], rdx
+        code[n++] = 0x11;
+        // On the stack: old value, right side, new value, address
+        a.sub_ri64(RSP, 24);
+        if (rfloat) a.movsd_mx(RSP, 8, XMM0); else a.mov_mr64(RSP, 8, RAX);
+        const uint32_t again = a.pos;
+        a.mov_rm64(RCX, RSP, 24);
+        emit_load(tid, RCX, 0, ADDR_ATOMIC);
+        if (lfloat) { a.movsd_mx(RSP, 0, XMM0); a.movsd_rr(XMM1, XMM0); }
+        else        { a.mov_mr64(RSP, 0, RAX);  a.mov_rr64(RCX, RAX); }
+        if (rfloat) a.movsd_xm(XMM0, RSP, 8); else a.mov_rm64(RAX, RSP, 8);
+        emit_cast(emit_binary_op(op, tid, rtid), tid);
+        if (lfloat) a.movsd_mx(RSP, 16, XMM0); else a.mov_mr64(RSP, 16, RAX);
+        a.mov_rm64(RDX, RSP, 16);
+        a.mov_rm64(RAX, RSP, 0);
+        a.mov_rm64(RCX, RSP, 24);
+        a.raw_bytes(code, n);
+        a.patch_branch(a.jcc_rel32(CC_NE), again); // another thread was faster
+        if (lfloat) a.movsd_xm(XMM0, RSP, old_value ? 0 : 16); else a.mov_rm64(RAX, RSP, old_value ? 0 : 16);
+        a.add_ri64(RSP, 32);
+    }
+    __device__ __forceinline__ static uint8_t op_of_assignment(uint8_t op) {
+        switch (op) {
+            case TK_MUL_ASSIGN: return TK_STAR;
+            case TK_DIV_ASSIGN: return TK_SLASH;
+            case TK_MOD_ASSIGN: return TK_PERCENT;
+            case TK_SUB_ASSIGN: return TK_MINUS;
+            case TK_SHL_ASSIGN: return TK_SHL;
+            case TK_SHR_ASSIGN: return TK_SHR;
+            case TK_AND_ASSIGN: return TK_AMP;
+            case TK_XOR_ASSIGN: return TK_CARET;
+            case TK_OR_ASSIGN:  return TK_PIPE;
+            default:            return TK_PLUS;
+        }
     }
 
     // Extract bitfield after loading storage unit into RAX
@@ -2584,7 +2660,7 @@ struct FuncCompilerT {
 
     // Evaluate lvalue address into RAX (does NOT dereference final object!)
     __device__ __noinline__ ExprVal gen_addr(int depth) {
-        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return {TID_I32, true, 0, 0}; }
+        if (depth > 128) { limit_reached(FN_ERR_TOO_DEEP); return {TID_I32, true, 0, 0}; }
         uint8_t k = cur.kind();
         if (k == TK_STAR) {
             cur.pos++;
@@ -2687,7 +2763,8 @@ struct FuncCompilerT {
                 cur.match(TK_RPAREN);
                 if (cur.kind() == TK_LBRACE) {
                     if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
+                        LocalTypedefTable lt_n = get_ltabs();
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base, &lt_n);
                         tid = tu_make_array(*env, env->types[tid].base, cnt, true);
                     }
                     int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -2770,7 +2847,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ ExprVal gen_primary(int depth) {
-        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return {TID_I32, false, 0, 0}; }
+        if (depth > 128) { limit_reached(FN_ERR_TOO_DEEP); return {TID_I32, false, 0, 0}; }
         uint8_t k = cur.kind();
 
         if (k == TK_INT) {
@@ -3042,7 +3119,8 @@ struct FuncCompilerT {
         if (cur.kind() == TK_RPAREN && cur.kind(1) == TK_LBRACE) {
             cur.pos++; // consume ')'
             if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
+                LocalTypedefTable lt_n = get_ltabs();
+                uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base, &lt_n);
                 tid = tu_make_array(*env, env->types[tid].base, cnt, true);
             }
             int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -3480,7 +3558,7 @@ struct FuncCompilerT {
                 uint32_t ltid = sc->locals[li].type_id;
                 const TypeRec& lt = env->types[ltid];
                 if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
-                    lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
+                    lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt) && !ty_is_atomic(lt)) {
                     if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                     bool is_inc = (cur.kind(1) == TK_INC);
                     int32_t slot = sc->locals[li].rbp_off;
@@ -3627,7 +3705,10 @@ struct FuncCompilerT {
                 cur.pos++; // consume ++/--
                 if (env->types[lv.type_id].size == 16) syntax_error(FN_ERR_INT128, cur.pos);
                 a.push(RAX); // save lvalue address
-                if (ty_is_float(env->types[lv.type_id])) {
+                if (is_atomic(lv)) {
+                    a.mov_ri64(RAX, 1);
+                    gen_atomic_update(lv.type_id, is_inc ? TK_PLUS : TK_MINUS, TID_I32, true);
+                } else if (ty_is_float(env->types[lv.type_id])) {
                     emit_load(lv.type_id, RAX, 0);
                     a.movsd_rr(XMM2, XMM0); // old value
                     emit_float_imm(0x3FF0000000000000ULL, env->types[lv.type_id].kind == TY_F32); // 1.0 in XMM0
@@ -3664,7 +3745,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ ExprVal gen_unary(int depth) {
-        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return {TID_I32, false, 0, 0}; }
+        if (depth > 128) { limit_reached(FN_ERR_TOO_DEEP); return {TID_I32, false, 0, 0}; }
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth + 1); }
 
@@ -3831,7 +3912,7 @@ struct FuncCompilerT {
                         uint32_t ltid = sc->locals[li].type_id;
                         const TypeRec& lt = env->types[ltid];
                         if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
-                            lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
+                            lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt) && !ty_is_atomic(lt)) {
                             if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                             int32_t slot = sc->locals[li].rbp_off;
                             cur.pos += 2;
@@ -3850,7 +3931,10 @@ struct FuncCompilerT {
             ExprVal lv = gen_addr(depth + 1);
             if (env->types[lv.type_id].size == 16) syntax_error(FN_ERR_INT128, cur.pos);
             a.push(RAX);
-            if (ty_is_float(env->types[lv.type_id])) {
+            if (is_atomic(lv)) {
+                a.mov_ri64(RAX, 1);
+                gen_atomic_update(lv.type_id, is_inc ? TK_PLUS : TK_MINUS, TID_I32, false);
+            } else if (ty_is_float(env->types[lv.type_id])) {
                 emit_load(lv.type_id, RAX, 0);
                 a.movsd_rr(XMM2, XMM0);
                 emit_float_imm(0x3FF0000000000000ULL, env->types[lv.type_id].kind == TY_F32);
@@ -5333,7 +5417,7 @@ struct FuncCompilerT {
                     uint32_t ltid = sc->locals[li].type_id;
                     const TypeRec& lt = env->types[ltid];
                     if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
-                        lt.kind != TY_FUNC && lt.kind != TY_VOID) {
+                        lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_atomic(lt)) {
                         if (sc->locals[li].known_kind == 1) const_memo_epoch++;
                         if (sc->locals[li].known_kind != 3 && sc->locals[li].known_kind != 4) sc->locals[li].known_kind = 0;
                         int32_t slot = sc->locals[li].rbp_off;
@@ -5390,19 +5474,7 @@ struct FuncCompilerT {
                         // Compound assignment `x op= rhs` directly on [RBP + slot]!
                         emit_load(ltid, RBP, slot);
                         bool lfloat = ty_is_float(lt);
-                        uint8_t binop = TK_PLUS;
-                        switch (op) {
-                            case TK_MUL_ASSIGN: binop = TK_STAR; break;
-                            case TK_DIV_ASSIGN: binop = TK_SLASH; break;
-                            case TK_MOD_ASSIGN: binop = TK_PERCENT; break;
-                            case TK_ADD_ASSIGN: binop = TK_PLUS; break;
-                            case TK_SUB_ASSIGN: binop = TK_MINUS; break;
-                            case TK_SHL_ASSIGN: binop = TK_SHL; break;
-                            case TK_SHR_ASSIGN: binop = TK_SHR; break;
-                            case TK_AND_ASSIGN: binop = TK_AMP; break;
-                            case TK_XOR_ASSIGN: binop = TK_CARET; break;
-                            case TK_OR_ASSIGN:  binop = TK_PIPE; break;
-                        }
+                        const uint8_t binop = op_of_assignment(op);
                         if (!lfloat && lt.kind != TY_I128 && lt.kind != TY_U128) {
                             uint32_t imm_next = 0, rtid_f = 0, res_tid_f = 0; int64_t rval_f = 0;
                             if (try_peek_imm_leaf(imm_next, rval_f, rtid_f)) {
@@ -5503,11 +5575,18 @@ struct FuncCompilerT {
             a.pop(RCX); // lvalue addr
             if (lv.bit_width > 0) emit_bitfield_store(lv.type_id, RCX, lv.bit_off, lv.bit_width, lv.addr_space);
             else emit_store(lv.type_id, RCX, 0, lv.addr_space);
+            if (is_atomic(lv)) emit_atomic_fence();
             if (ty_is_agg(env->types[lv.type_id])) a.mov_rr64(RAX, RCX);
             return {lv.type_id, false, 0, 0};
         }
 
         // Compound assignment: += -= *= /= %= <<= >>= &= ^= |=
+        const uint8_t binop = op_of_assignment(op);
+        if (is_atomic(lv)) {
+            ExprVal rhs = gen_assign(depth + 1);
+            gen_atomic_update(lv.type_id, binop, ty_decay(*env, rhs.type_id), false);
+            return {lv.type_id, false, 0, 0};
+        }
         // Load current LHS value from [rsp] (addr)
         a.mov_rm64(RAX, RSP, 0);
         emit_load(lv.type_id, RAX, 0, lv.addr_space);
@@ -5523,19 +5602,6 @@ struct FuncCompilerT {
         if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
         else a.pop(RCX);
 
-        uint8_t binop = TK_PLUS;
-        switch (op) {
-            case TK_MUL_ASSIGN: binop = TK_STAR; break;
-            case TK_DIV_ASSIGN: binop = TK_SLASH; break;
-            case TK_MOD_ASSIGN: binop = TK_PERCENT; break;
-            case TK_ADD_ASSIGN: binop = TK_PLUS; break;
-            case TK_SUB_ASSIGN: binop = TK_MINUS; break;
-            case TK_SHL_ASSIGN: binop = TK_SHL; break;
-            case TK_SHR_ASSIGN: binop = TK_SHR; break;
-            case TK_AND_ASSIGN: binop = TK_AMP; break;
-            case TK_XOR_ASSIGN: binop = TK_CARET; break;
-            case TK_OR_ASSIGN:  binop = TK_PIPE; break;
-        }
         uint32_t res_tid = emit_binary_op(binop, lv.type_id, rtid);
         emit_cast(res_tid, lv.type_id);
         a.pop(RCX); // lvalue addr
@@ -5579,8 +5645,36 @@ struct FuncCompilerT {
         }
     }
 
+    // Fills an array or struct without braces of its own. It takes only as many values as it needs.
+    // `have` is the type of the first value if that is already in RAX or XMM0.
+    __device__ __noinline__ void gen_inner_init(uint32_t tid, int32_t off, uint32_t have, int depth) {
+        if (depth > 128) { limit_reached(FN_ERR_TOO_DEEP); return; }
+        const TypeRec& t = env->types[tid];
+        if (have != UINT32_MAX && (!has_members(t) || same_struct(env->types[have], t))) {
+            if (!ty_is_agg(t) || t.kind == TY_I128 || t.kind == TY_U128) emit_cast(have, tid);
+            emit_store(tid, RBP, off);
+            return;
+        }
+        const uint32_t n = init_members(t);
+        for (uint32_t k = 0; k < n; k++) {
+            const bool ready = k == 0 && have != UINT32_MAX;
+            const FieldRec* f = (t.kind == TY_ARRAY) ? nullptr : &env->fields[t.members_start + k];
+            const uint32_t mt = f ? f->type_id : t.base;
+            const int32_t at = off + (int32_t)(f ? f->offset : k * env->types[t.base].size);
+            if (f && f->bit_width > 0) {
+                const uint32_t from = ready ? have : ty_decay(*env, gen_assign(depth + 1).type_id);
+                emit_cast(from, mt);
+                a.lea(RCX, RBP, at, env->types[mt].size ? env->types[mt].size : 8);
+                emit_bitfield_store(mt, RCX, f->bit_offset, f->bit_width);
+            } else if (ready) gen_inner_init(mt, at, have, depth + 1);
+            else gen_local_init(mt, at, true, depth + 1);
+            if (k + 1u == n || !more_values(cur)) break;
+            cur.pos++;
+        }
+    }
+
     __device__ __noinline__ void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
-        if (depth > FC_MAX_DEPTH) { syntax_error(FN_ERR_SYNTAX, cur.pos); return; }
+        if (depth > 128) { limit_reached(FN_ERR_TOO_DEEP); return; }
         // Strip C99 compound literal prefix `(raw_spinlock_t){...}` and parenthesized `((kernel_cap_t){...})`!
         // ONLY when initializing an aggregate/array AND the compound literal is the ENTIRE initializer (no trailing `.field` or binary ops!).
         const TypeRec& t = env->types[tid];
@@ -5604,7 +5698,7 @@ struct FuncCompilerT {
                         uint8_t ak = probe.kind();
                         if (ok_p && (ak == TK_COMMA || ak == TK_RBRACE || ak == TK_SEMI || ak == TK_EOF) &&
                             ctid < env->max_types && env->types[ctid].kind == t.kind &&
-                            (t.kind == TY_ARRAY || env->types[ctid].size == t.size)) {
+                            (t.kind == TY_ARRAY || (env->types[ctid].size == t.size && !starts_with(*env, tid, env->types[ctid])))) {
                             cur.pos = lb_pos;
                             clit_parens = np;
                         }
@@ -5786,34 +5880,25 @@ struct FuncCompilerT {
             return;
         }
 
-        // Scalar or struct copy initialization
+        // One value: a number or a whole struct. Without inner braces it can also be the first value of a struct or array.
+        const bool inner = zero_done && has_members(t);
+        if (inner) {
+            uint32_t p = cur.pos;
+            const uint8_t k0 = cur.kinds[p];
+            if (k0 == TK_STR) while (p + 1u < cur.end && cur.kinds[p + 1u] == TK_STR) p++;
+            const uint8_t k1 = (p + 1u < cur.end) ? cur.kinds[p + 1u] : (uint8_t)TK_EOF;
+            if ((k0 == TK_INT || k0 == TK_FLOAT || k0 == TK_CHAR || k0 == TK_STR) && (k1 == TK_COMMA || k1 == TK_RBRACE)) {
+                gen_inner_init(tid, base_rbp_off, UINT32_MAX, depth + 1);
+                return;
+            }
+        }
         ExprVal ev = gen_assign(depth + 1);
         uint32_t etid = ty_decay(*env, ev.type_id);
-        if ((t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_ARRAY) &&
-            !ty_is_agg(env->types[etid]) && env->types[etid].kind != TY_ARRAY) {
-            // C brace elision: a scalar initializer for an aggregate initializes its first scalar leaf.
-            uint32_t sub = tid;
-            int32_t off = base_rbp_off;
-            uint8_t bw = 0, bo = 0;
-            for (int guard = 0; guard < 64; guard++) {
-                const TypeRec& st = env->types[sub];
-                if (st.kind == TY_ARRAY) { sub = st.base; continue; }
-                if (st.kind != TY_STRUCT && st.kind != TY_UNION) break;
-                if (st.members_count == 0) return;
-                const FieldRec& f = env->fields[st.members_start];
-                off += (int32_t)f.offset;
-                sub = f.type_id;
-                bw = f.bit_width; bo = f.bit_offset;
-                if (bw > 0) break;
+        if (inner && !same_struct(env->types[etid], t)) {
+            if (!ty_is_agg(env->types[etid]) || starts_with(*env, tid, env->types[etid])) {
+                gen_inner_init(tid, base_rbp_off, etid, depth + 1);
+                return;
             }
-            const TypeRec& lt = env->types[sub];
-            if (lt.kind == TY_STRUCT || lt.kind == TY_UNION || lt.kind == TY_ARRAY) return;
-            emit_cast(etid, sub);
-            if (bw > 0) {
-                a.lea(RCX, RBP, off, env->types[sub].size ? env->types[sub].size : 4);
-                emit_bitfield_store(sub, RCX, bo, bw);
-            } else emit_store(sub, RBP, off);
-            return;
         }
         if (!ty_is_agg(t) || t.kind == TY_I128 || t.kind == TY_U128) emit_cast(etid, tid);
         emit_store(tid, RBP, base_rbp_off);
@@ -6155,7 +6240,7 @@ struct FuncCompilerT {
                     add_local(nh, no, nl, decl_tid, 0, 2);
                     if (num_ltypedefs < 128) {
                         sc->ltypedefs[num_ltypedefs++] = {nh, tag_cur_off(no), nl, decl_tid};
-                    }
+                    } else limit_reached(FN_ERR_TABLE_FULL);
                 } else if (flags & SF_EXTERN || env->types[decl_tid].kind == TY_FUNC) {
                     // Extern local declaration -> ensure global sym exists
                     int32_t sid = tu_find_sym(*env, cur.ts->d_src, env->sym_hash, nh, cur.ts->d_src + no, nl);
@@ -6174,7 +6259,8 @@ struct FuncCompilerT {
                         uint32_t cnt = 0;
                         const TypeRec& bt = env->types[env->types[decl_tid].base];
                         if ((!ty_is_int(bt) && !ty_is_float(bt)) || !try_count_static_int_array_fast(cnt)) {
-                            cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
+                            LocalTypedefTable lt_n = get_ltabs();
+                            cnt = count_init_array_len(cur, *env, env->types[decl_tid].base, &lt_n);
                         }
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
@@ -6280,12 +6366,14 @@ struct FuncCompilerT {
                     // Normal stack local variable
                     bool has_init = cur.match(TK_ASSIGN);
                     if (has_init && env->types[decl_tid].kind == TY_ARRAY && !env->types[decl_tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
+                        LocalTypedefTable lt_n = get_ltabs();
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[decl_tid].base, &lt_n);
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
                     const TypeRec& vt = env->types[decl_tid];
                     uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 8);
                     int32_t slot = alloc_stack(vt.size ? vt.size : 8, al);
+                    if (ty_is_atomic(vt)) dflags |= SF_VOLATILE;
                     if (dflags & SF_VOLATILE) {
                         // Mark volatile slot as address-taken so GPU RegAlloc NEVER promotes it!
                         a.lea(R11, RBP, slot, vt.size ? vt.size : 8);
@@ -7566,6 +7654,8 @@ struct FuncCompilerT {
                         int64_t cv_hi = cv;
                         if (cc.match(TK_ELLIPSIS)) cv_hi = parse_const_expr(cc, *env, 0);
                         cc.match(TK_COLON);
+                        // Depends on the type of the `switch`, which is not known here
+                        if ((sw_val > INT32_MAX && cv < 0) || (sw_val < 0 && cv_hi > INT32_MAX)) { deep_label = true; break; }
                         if (sw_val >= cv && sw_val <= cv_hi && match_pos == UINT32_MAX) match_pos = cc.pos;
                         p = cc.pos;
                         continue;
@@ -7581,7 +7671,7 @@ struct FuncCompilerT {
                 if (!deep_label) {
                 uint32_t pick = (match_pos != UINT32_MAX) ? match_pos : def_pos;
                 uint32_t b_start = num_breaks;
-                if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
+                if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals}; else limit_reached(FN_ERR_TOO_DEEP);
                 if (pick != UINT32_MAX) {
                     TokCursor saved = cur;
                     cur.pos = pick;
@@ -7638,8 +7728,8 @@ struct FuncCompilerT {
 
         if (switch_depth < FC_MAX_SWITCHES) {
             sc->switches[switch_depth++] = {j_disp, c_start, 0, -1, b_start, etid, slot};
-        }
-        if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
+        } else limit_reached(FN_ERR_TOO_DEEP);
+        if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals}; else limit_reached(FN_ERR_TOO_DEEP);
 
         invalidate_mutated_locals(cur.pos, cur.end);
 #ifdef GPUCC_ARCH_D_ONLY
@@ -7673,9 +7763,9 @@ struct FuncCompilerT {
             }
             par_desc->has_outer_loop = has_ol ? 1u : 0u;
             uint32_t d_brk = a.jmp_rel32();
-            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk;
+            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk; else limit_reached(FN_ERR_TABLE_FULL);
             uint32_t d_cnt = a.jmp_rel32();
-            if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
+            if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt; else if (has_ol) limit_reached(FN_ERR_TABLE_FULL);
             uint32_t d_ret = a.jmp_rel32();
             if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
             else err_code = FN_ERR_TOO_MANY_GOTOS;
@@ -7707,13 +7797,25 @@ struct FuncCompilerT {
         if (switch_depth > 0) {
             SwitchFrame sf = sc->switches[--switch_depth];
             a.mov_rm64(RAX, RBP, sf.expr_slot);
+            auto compare = [&](int64_t val) {
+                if (val >= -2147483648LL && val <= 2147483647LL) {
+                    a.cmp_ri64(RAX, (int32_t)val);
+                } else {
+                    a.mov_ri64(RCX, (uint64_t)val);
+                    a.cmp_rr64(RAX, RCX);
+                }
+            };
+            const bool u64 = env->types[etid].size == 8 && env->types[etid].is_unsigned;
             for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
                 const SwitchCaseRec& cr = sc->cases[i];
-                if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
-                    a.cmp_ri64(RAX, (int32_t)cr.val);
-                } else {
-                    a.mov_ri64(RCX, (uint64_t)cr.val);
-                    a.cmp_rr64(RAX, RCX);
+                compare(cr.val);
+                if (cr.is_range) {
+                    uint32_t below = a.jcc_rel32(u64 ? CC_B : CC_L);
+                    compare(sc->cases[++i].val);
+                    uint32_t jm = a.jcc_rel32(u64 ? CC_BE : CC_LE);
+                    a.patch_branch(jm, cr.target_pos);
+                    a.patch_branch(below, a.pos);
+                    continue;
                 }
                 uint32_t jm = a.jcc_rel32(CC_E);
                 a.patch_branch(jm, cr.target_pos);
@@ -7735,8 +7837,8 @@ struct FuncCompilerT {
     // ---- Statement Codegen ----
     __device__ __noinline__ void gen_stmt(int depth) {
         stmt_terminated = false;
-        if (depth > FC_MAX_DEPTH) { if (cur.pos < cur.end) syntax_error(FN_ERR_SYNTAX, cur.pos); return; }
         if (cur.pos >= cur.end) return;
+        if (depth > 128) { limit_reached(FN_ERR_TOO_DEEP); return; }
         while (cur.kind() == TK_EXTENSION) cur.pos++;
         uint8_t k = cur.kind();
 
@@ -7791,9 +7893,9 @@ struct FuncCompilerT {
                         bool has_ol = (loop_depth > 0);
                         par_desc->has_outer_loop = has_ol ? 1u : 0u;
                         uint32_t d_brk = a.jmp_rel32();
-                        if (has_ol && num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk;
+                        if (has_ol && num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk; else if (has_ol) limit_reached(FN_ERR_TABLE_FULL);
                         uint32_t d_cnt = a.jmp_rel32();
-                        if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
+                        if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt; else if (has_ol) limit_reached(FN_ERR_TABLE_FULL);
                         uint32_t d_ret = a.jmp_rel32();
                         if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
                         else err_code = FN_ERR_TOO_MANY_GOTOS;
@@ -7881,14 +7983,24 @@ struct FuncCompilerT {
                     if (cur.match(TK_ELLIPSIS)) {
                         // GNU C case range: `case lo ... hi:` (used in Linux kernel & FFmpeg!)
                         val_hi = parse_const_expr(cur, *env, 0);
-                        if (val_hi - val > 256) val_hi = val + 256;
                     }
                     cur.match(TK_COLON);
                     if (switch_depth > 0) {
-                        for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
-                            sc->cases[num_cases++] = {cv, a.pos, 0};
-                            sc->switches[switch_depth - 1].case_count++;
+                        const TypeRec& st = env->types[sc->switches[switch_depth - 1].expr_tid];
+                        val = case_value(st, val);
+                        val_hi = case_value(st, val_hi);
+                        const bool empty = (st.size == 8 && st.is_unsigned) ? (uint64_t)val_hi < (uint64_t)val : val_hi < val;
+                        const bool wide = !empty && (uint64_t)val_hi - (uint64_t)val > 16u;
+                        const uint32_t n = empty ? 0u : wide ? 2u : (uint32_t)(val_hi - val) + 1u;
+                        if (num_cases + n > FC_MAX_CASES) limit_reached(FN_ERR_TABLE_FULL);
+                        else {
+                            for (uint32_t i = 0; i < n; i++)
+                                sc->cases[num_cases++] = {(wide && i) ? val_hi : val + (int64_t)i, a.pos, (uint8_t)(wide && !i)};
+                            sc->switches[switch_depth - 1].case_count += n;
                         }
+#ifdef GPUCC_ARCH_D_ONLY
+                        if (wide && par_in_chunk) par_chunk_abort = true; // k_par_stitch only compares single values
+#endif
                     }
                     continue;
                 }
@@ -7923,9 +8035,9 @@ struct FuncCompilerT {
                     bool has_ol = (loop_depth > 0);
                     par_desc->has_outer_loop = has_ol ? 1u : 0u;
                     uint32_t d_brk = a.jmp_rel32();
-                    if (has_ol && num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk;
+                    if (has_ol && num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk; else if (has_ol) limit_reached(FN_ERR_TABLE_FULL);
                     uint32_t d_cnt = a.jmp_rel32();
-                    if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
+                    if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt; else if (has_ol) limit_reached(FN_ERR_TABLE_FULL);
                     uint32_t d_ret = a.jmp_rel32();
                     if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
                     else err_code = FN_ERR_TOO_MANY_GOTOS;
@@ -8057,7 +8169,7 @@ struct FuncCompilerT {
                     if (sc->if_jmp_sp < 512) {
                         sc->if_end_jmps[sc->if_jmp_sp++] = j_end;
                         n_end_jmps++;
-                    }
+                    } else limit_reached(FN_ERR_TOO_DEEP);
                     a.patch_branch(j_else, a.pos);
                     if (cur.kind() == TK_IF && (sc->if_jmp_sp < 511
 #ifdef GPUCC_ARCH_D_ONLY
@@ -8100,7 +8212,7 @@ struct FuncCompilerT {
             uint32_t j_exit = emit_branch_cond(ty_decay(*env, cv.type_id), true);
 
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals}; else limit_reached(FN_ERR_TOO_DEEP);
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
@@ -8123,7 +8235,7 @@ struct FuncCompilerT {
             cur.pos++;
             uint32_t loop_top = a.pos;
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals}; else limit_reached(FN_ERR_TOO_DEEP);
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
@@ -8179,7 +8291,7 @@ struct FuncCompilerT {
             cur.match(TK_RPAREN);
 
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals}; else limit_reached(FN_ERR_TOO_DEEP);
             branch_depth++;
             gen_stmt(depth + 1);
             if (loop_depth > 0) loop_depth--;
@@ -8219,7 +8331,7 @@ struct FuncCompilerT {
             if (loop_depth > 0 && has_cleanup_in(sc->loops[loop_depth - 1].local_base)) {
                 emit_cleanups_down_to(sc->loops[loop_depth - 1].local_base);
             }
-            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = a.jmp_rel32();
+            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = a.jmp_rel32(); else limit_reached(FN_ERR_TABLE_FULL);
             stmt_terminated = true;
             return;
         }
@@ -8231,7 +8343,7 @@ struct FuncCompilerT {
                     break;
                 }
             }
-            if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = a.jmp_rel32();
+            if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = a.jmp_rel32(); else limit_reached(FN_ERR_TABLE_FULL);
             stmt_terminated = true;
             return;
         }
@@ -8327,7 +8439,7 @@ struct FuncCompilerT {
             if (li >= 0 && sc->locals[li].kind == 0 && sc->locals[li].known_kind != 3 && sc->locals[li].known_kind != 4) {
                 uint32_t ltid = sc->locals[li].type_id;
                 uint8_t ltk = env->types[ltid].kind;
-                if (ltk == TY_I32 || ltk == TY_U32 || ltk == TY_I64 || ltk == TY_U64) {
+                if ((ltk == TY_I32 || ltk == TY_U32 || ltk == TY_I64 || ltk == TY_U64) && !ty_is_atomic(env->types[ltid])) {
                     if (sc->locals[li].known_kind == 1) const_memo_epoch++;
                     sc->locals[li].known_kind = 0;
                     int32_t slot = sc->locals[li].rbp_off;

@@ -96,12 +96,9 @@ $nvccCompat = @()
 $msvc_major = 0; $msvc_minor = 0
 if ($env:VCToolsVersion -match '^(\d+)\.(\d+)') {
     $msvc_major = [int]$Matches[1]; $msvc_minor = [int]$Matches[2]
-} elseif (Get-Command cl.exe -ErrorAction SilentlyContinue) {
-    $cl_banner = (& cl.exe 2>&1 | Select-Object -First 1 | Out-String)
-    if ($cl_banner -match 'Version\s+(\d+)\.(\d+)') {
-        $cl_major = [int]$Matches[1]; $cl_minor = [int]$Matches[2]
-        if ($cl_major -eq 19) { $msvc_major = 14; $msvc_minor = $cl_minor }
-    }
+} elseif ($cl = Get-Command cl.exe -ErrorAction SilentlyContinue) {
+    # From the file: starting cl.exe prints its version as an error, and that sometimes stops Windows PowerShell.
+    $msvc_major = $cl.Version.Major; $msvc_minor = $cl.Version.Minor
 }
 if ($msvc_major -gt 14 -or ($msvc_major -eq 14 -and $msvc_minor -ge 50)) {
     $nvccCompat += "-allow-unsupported-compiler"
@@ -156,7 +153,10 @@ $freeGb = 0
 try {
     $freeGb = [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB)
 } catch { $freeGb = 0 }
-if ($freeGb -gt 0 -and $freeGb -lt 16 -and $Jobs -gt 1) { $Jobs = 1 }
+if (-not $PSBoundParameters.ContainsKey('Jobs') -and $freeGb -gt 0 -and $freeGb -lt 12 -and $Jobs -gt 1) {
+    Write-Host "  low free RAM (${freeGb} GB): capping -Jobs from $Jobs to 1"
+    $Jobs = 1
+}
 
 $common = $target + $nvccCompat + @("-std=c++17", "-I../build",
             "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DGPU2EXE_ARCH_D_ONLY",

@@ -28,7 +28,7 @@ which ones, without building, and `-Clean` builds everything. To choose the part
 powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only optimize,main"
 ```
 
-`-Arch sm_75,sm_86,sm_120` makes one program for RTX 20 to 50 cards. `scripts/package_release.ps1` does that and packs a zip
+`-Arch sm_61,sm_75,sm_86,sm_120` makes one program for GTX 10 to RTX 50 cards. `scripts/package_release.ps1` does that and packs a zip
 that works without the CUDA Toolkit.
 
 With `-Only`, the other parts stay as they are, even if they are out of date. Run a build without it before the tests.
@@ -94,6 +94,9 @@ Rules that must hold, because every step relies on them:
   program must give the same code every time.
 - Memory that may be `volatile` has the flag `SEG_VOLATILE`: every access stays, and in the same order. `reuse_values`
   leaves out functions where `volatile_names.cu` cannot tell which statements use such memory.
+- `_Atomic` is part of the type (`ADDR_ATOMIC`). Reads count as `volatile`, `=` is followed by a fence, and `++`, `--` and
+  `op=` become one locked instruction (`gen_atomic_update`). The optimizer leaves out functions that write to such an
+  object, as with inline assembly. A struct with `_Atomic` is only `volatile`.
 - Functions with inline assembly are left alone. Functions that call `setjmp` keep their variables in memory.
 
 ## Finding a mistake
@@ -113,6 +116,22 @@ If a program differs:
 
 `GPUCC_TRACE=1` prints how long each stage takes.
 
+If the same program does not give the same code every time, the result depends on which GPU thread comes first. That is
+rare and hard to repeat, so build the optimizer with random pauses, here of at most 20,000 ns. They make it happen often:
+
+```powershell
+$env:NVCC_APPEND_FLAGS = "-DGPU2EXE_JITTER=20000"
+powershell -ExecutionPolicy Bypass -Command "& scripts/build_windows.ps1 -Only optimize"
+Remove-Item Env:NVCC_APPEND_FLAGS
+python tests\win64\test_optimizer.py 1000 20
+```
+
+Then use `GPU2EXE_PASSES` to find the step. The next normal build leaves the pauses out again. They are in `sync()` and
+before the atomic operations of `optimize.cu`; call `jitter()` in other places that you suspect. The idea comes from the
+schedule tester of NVIDIA's [cuda-rust](https://github.com/NVIDIA/cuda-rust/tree/main/cuda-oxide/crates/ptx-schedule).
+This way we found two mistakes: more than 440 variables in a function competed for the places in a table, and
+`remove_dead` read operations that another lane was changing.
+
 If gpu2exe hangs, or stops with "illegal instruction", and every small change of the code makes that disappear:
 
 1. Run `python tests\win64\check_kernels.py`. When a function is so large that ptxas (CUDA 12.8) runs out of the registers
@@ -121,6 +140,10 @@ If gpu2exe hangs, or stops with "illegal instruction", and every small change of
    `forward()` consists of several functions. Adding `__syncwarp()` does not help: ptxas leaves it out.
 2. Set `CUDA_ENABLE_COREDUMP_ON_EXCEPTION=1`, `CUDA_ENABLE_LIGHTWEIGHT_COREDUMP=1` and `CUDA_COREDUMP_FILE` to get a file that
    shows where every warp was. `cuobjdump -sass` shows the code at these addresses.
+
+If a function crashes only when it is called from another `.cu` file: functions in the `.cuh` files must be `static`. nvcc fits
+a function to the calls it sees in one `.cu` file, for example to a pointer that always points to local memory there. Without
+`static`, the linker keeps one copy for all files, and that copy goes wrong when another file passes shared memory.
 
 ## Tests
 
@@ -135,6 +158,7 @@ python tests\win64\test_server.py                                  # background 
 python tests\win64\test_conditions.py                              # random #if conditions
 python tests\win64\test_limits.py                                  # very large input
 python tests\win64\test_optimizer.py                               # random programs, and the same output every time
+python tests\win64\test_initializers.py                            # random initial values, with and without inner braces
 python tests\win64\test_division.py                                # division by constants
 python tests\win64\check_kernels.py                                # a mistake of ptxas, see above
 ```

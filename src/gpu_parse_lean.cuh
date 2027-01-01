@@ -1478,7 +1478,7 @@ struct LeanCompiler {
             a.patch_branch(j_disp, a.pos);
             a.mov_rm64(RAX, RBP, sw_slot);
             for (uint32_t c = 0u; c < nsw_cases; c++) {
-                int64_t cv = wb->sw_cases[c].val;
+                int64_t cv = case_value(env->types[sv.ty.tid], wb->sw_cases[c].val);
                 if (cv >= -2147483648LL && cv <= 2147483647LL) {
                     a.cmp_ri64(RAX, (int32_t)cv);
                 } else {
@@ -1629,7 +1629,7 @@ struct LeanCompiler {
 
 __device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
     return (k == TK_ASM || k == TK_FLOAT || k == TK_STATIC ||
-            k == TK_GENERIC || k == TK_TYPEOF || k == TK_AUTO_TYPE ||
+            k == TK_GENERIC || k == TK_TYPEOF || k == TK_AUTO_TYPE || k == TK_ATOMIC ||
             k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 ||
             k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_CONSTANT_P ||
             k == TK_BUILTIN_CHOOSE_EXPR || k == TK_BUILTIN_OFFSETOF || k == TK_BUILTIN_VA_START ||
