@@ -8,6 +8,12 @@
   maps one stable drive letter to the current worktree, invokes the normal build script
   through that drive, and removes the mapping afterwards. Run builds serially as usual.
 
+  sccache's server also creates compiler temp files in its TMP/TEMP directory. The 14
+  parallel nvcc jobs can exhaust a low-space C: drive (about 232 MiB free was too little),
+  so the wrapper points TMP/TEMP at <repo>\.cache\tmp and restarts sccache with that
+  environment, then restores the previous environment variables. sccache removes its
+  per-compile temp folders; leftovers after a crash can be removed manually.
+
 .PARAMETER Drive
   Free drive letter to map to this worktree, for example S: (default).
 
@@ -24,19 +30,46 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+# Prefer the shared repository root for caches and temp (worktrees live under .agents).
+$repoRoot = $root
+try {
+    $commonGitOut = & git -C $root rev-parse --path-format=absolute --git-common-dir 2>$null
+    $gitRc = $LASTEXITCODE
+    $commonGit = @($commonGitOut) | Select-Object -First 1
+    if ($gitRc -eq 0 -and $commonGit) {
+        $resolvedGit = (Resolve-Path -LiteralPath $commonGit.Trim()).Path
+        $repoRoot = Split-Path -Parent $resolvedGit
+    }
+} catch { }
 $Drive = $Drive.Trim().TrimEnd('\')
 if ($Drive.Length -eq 1) { $Drive += ":" }
 if ($Drive -notmatch '^[A-Za-z]:$') { throw "Invalid drive '$Drive'; use a drive letter such as S:" }
 if (Test-Path "$Drive\") { throw "Drive $Drive is already in use; pass -Drive with a free drive letter" }
+
+$tmpDir = Join-Path $repoRoot ".cache\tmp"
+$cacheDir = Join-Path $repoRoot ".cache\sccache"
+New-Item -ItemType Directory -Force $tmpDir | Out-Null
+$oldTmp = $env:TMP; $oldTemp = $env:TEMP; $oldCacheDir = $env:SCCACHE_DIR; $oldUseSccache = $env:GPU2EXE_SCCACHE
+$env:TMP = $tmpDir
+$env:TEMP = $tmpDir
+if (-not $env:SCCACHE_DIR) { $env:SCCACHE_DIR = $cacheDir }
 if (-not $env:GPU2EXE_SCCACHE) { $env:GPU2EXE_SCCACHE = "1" }
 & cmd /c "subst $Drive `"$root`""
 if ($LASTEXITCODE -ne 0) { throw "subst $Drive failed" }
 $code = 1
 try {
+    # The sccache server reads TMP/TEMP when it starts; restart it so compiler temp goes to D:.
+    & sccache --stop-server 2>$null | Out-Null
+    & sccache --start-server 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "failed to start sccache server" }
     $script = if ($Target -eq "front") { "$Drive\cxx\build.ps1" } else { "$Drive\scripts\build_windows.ps1" }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @args
     $code = $LASTEXITCODE
 } finally {
     & cmd /c "subst $Drive /D" | Out-Null
+    if ($null -eq $oldTmp) { Remove-Item Env:TMP -ErrorAction SilentlyContinue } else { $env:TMP = $oldTmp }
+    if ($null -eq $oldTemp) { Remove-Item Env:TEMP -ErrorAction SilentlyContinue } else { $env:TEMP = $oldTemp }
+    if ($null -eq $oldCacheDir) { Remove-Item Env:SCCACHE_DIR -ErrorAction SilentlyContinue } else { $env:SCCACHE_DIR = $oldCacheDir }
+    if ($null -eq $oldUseSccache) { Remove-Item Env:GPU2EXE_SCCACHE -ErrorAction SilentlyContinue } else { $env:GPU2EXE_SCCACHE = $oldUseSccache }
 }
 exit $code
