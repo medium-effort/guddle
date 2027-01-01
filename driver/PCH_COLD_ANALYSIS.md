@@ -1,7 +1,14 @@
-# Native cold-PCH overhead and parity-flake analysis (main e81788e)
+# Native cold-PCH overhead and parity-flake analysis (main e81788e, profiled on 3c27f60)
 
-Static analysis only (no builds/tests run; Agent 02 held the timing token). Follow-up
-from the e81788e real-tool measurement:
+Status: profile executed on main 3c27f60 with 7 alternating cold 4-TU PCH trials under
+`perf_guard.ps1`. Result: the earlier ~0.35s native slowdown was NOT reproduced; native
+and Python are within noise, staged emit uses 2 workers with overlap in 7/7 trials, and
+GPU batch wave counts match. No performance patch is required; findings are recorded in
+the "Measured profile results" section below.
+
+Original static analysis (main e81788e) follows. Static analysis only (no builds/tests
+run; Agent 02 held the timing token at that time). Follow-up from the e81788e real-tool
+measurement:
 
 - 4-TU PCH cold (`--pch --jobs 2 --no-obj-cache`, two clusters): Python wall median
   1.318s (range 1.20-1.49), Native median 1.666s (range 1.64-2.02).
@@ -94,6 +101,41 @@ The remaining plausible native contributors, in priority order:
 - `workers_idle rc=R`, `cleanup_done`
 
 Default runs produce no extra output, so parity tests and normal builds are unchanged.
+
+### Measured profile results (main 3c27f60, 7 alternating trials, perf_guard held)
+
+Setup: 4 C++ TUs in two 2-TU header clusters, `--pch --jobs 2 --no-obj-cache`, PCH cache
+cleared before every trial, real `gpu2exe.exe`/`front.cpu.exe`/`cl.exe` from the primary
+build, `GPU2EXE_DRIVER_PROFILE_PCH=1` on the native driver. Full JSON:
+`build/pch_profile_result.json` (gitignored). All trials: rc 0, all 4 TUs `pch_used`,
+`pch_cache_hit=0`, two anchors, prefix lengths 277/279, routes `gpu_cpp`.
+
+| Trial | Python wall | Native wall | Native workers | Emit secs (plan 0, plan 1) | Overlap | Native batch waves | Python est. waves |
+|---:|---:|---:|---:|---|---|---|---|
+| 0 | 1.823 | 2.115 | 2 | 0.163, 0.249 | yes | [1, 3] | [1, 3] |
+| 1 | 1.196 | 1.134 | 2 | 0.168, 0.175 | yes | [1, 3] | [1, 3] |
+| 2 | 1.250 | 1.120 | 2 | 0.176, 0.177 | yes | [1, 3] | [1, 3] |
+| 3 | 1.440 | 1.560 | 2 | 0.208, 0.208 | yes | [1, 3] | [1, 3] |
+| 4 | 1.456 | 1.546 | 2 | 0.226, 0.239 | yes | [1, 3] | [1, 3] |
+| 5 | 1.263 | 1.463 | 2 | 0.181, 0.188 | yes | [1, 3] | [1, 3] |
+| 6 | 1.517 | 1.407 | 2 | 0.167, 0.174 | yes | [1, 3] | [2, 2] |
+| mean | 1.421 | 1.478 | 2 | - | 7/7 | - | - |
+| median | 1.440 | 1.463 | 2 | - | 7/7 | - | - |
+
+Native phase breakdown (7 trials): `mem_budget_mb` 4754-4970; `pch_emit_start workers=2
+requests=2` in every trial; emit intervals overlap in all 7; prepass mean 0.201s (median
+0.184s), emit phase mean 0.202s (median 0.188s), replay ~0.000s, PCH setup total mean
+0.412s (median 0.389s); stage/messaging overhead is the remaining ~0.02-0.03s. GPU batch
+profile waves are `[1, 3]` in all 7 native trials; Python record-time clustering is
+`[1, 3]` in 6/7 and `[2, 2]` in 1/7, so the number of batch waves matches in practice.
+The previous native sample (mean 1.776s vs Python 1.337s) is consistent with the high
+variance here (trial 0 native 2.115s, Python range 1.20-1.82s); with alternating 7-trial
+sampling the median delta is +0.02s, within noise. The earlier warm-PCH child-mean
+difference also did not translate into a wall difference (mean delta +0.06s).
+
+Conclusion: no native cold-PCH performance patch is required. Keep the env-gated
+profile instrumentation for future regressions. Keep the hardened fake-log writer in
+`tests/win64/test_native_driver.py` (281/281 passed twice on 3c27f60).
 
 ### Profile plan for the next timing token
 
