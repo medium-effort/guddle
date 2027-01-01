@@ -5,7 +5,9 @@
 #include <vector>
 
 #include "compile.h"
+#include "obj_cache.h"
 #include "options.h"
+#include "parallel.h"
 #include "process.h"
 #include "state.h"
 #include "util.h"
@@ -86,17 +88,18 @@ int wmain(int argc, wchar_t** wargv) {
         std::fprintf(stderr, "gpu2exe-driver: no source files in compiler arguments\n");
         return 2;
     }
+    std::vector<std::string> normalized_flags =
+        normalize_cl_flags(cl_info.flags, opts.normalize_abi);
+    ObjectCacheHook object_cache(opts, tools, normalized_flags, cl_info.show_includes);
     if (cl_info.sources.size() > 1 && (opts.jobs > 1 || opts.pch)) {
-        std::fprintf(stderr,
-                     "gpu2exe-driver: native scaffold: multi-source --jobs/--pch orchestration "
-                     "not ported yet; using sequential single-TU path\n");
+        return compile_many_parallel(cl_info.sources, cl_info, opts, tools, root, &object_cache);
     }
     int overall = 0;
     for (const std::string& source : cl_info.sources) {
         std::string kind = source_kind(source, cl_info);
         std::string obj = output_path_for(source, cl_info.out_spec, cl_info.sources.size());
         CompileOutcome outcome =
-            compile_tu(source, obj, kind, cl_info, opts, tools, root, nullptr);
+            compile_tu(source, obj, kind, cl_info, opts, tools, root, &object_cache);
         if (!outcome.ok) overall = outcome.rc ? outcome.rc : 1;
     }
     return overall;

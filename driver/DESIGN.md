@@ -129,17 +129,25 @@ Native-only shims (documented; not used by callers in production):
 | `selftest.cpp` | internal parity dump CLI for tests (arg/TU/PCH/COFF) | n/a |
 | `build.ps1` | host-only cl build of `build/gpu2exe_driver.exe` and `build/gpu2exe_driver_selftest.exe` | `cxx/build.ps1 -HostOnly` pattern |
 
-Deferred to the next step (after timing token / warm branch rebase):
+Implemented after main 6e272e9 landed (new files, covered by parity tests):
 
-- `compile_many_parallel` port (thread pool, shared GPU queue, batch waves, work-steal /
-  CPU-steal, memory budget slots, PCH parallel emit hardening). The scaffold currently
-  prints a warning and runs the sequential single-TU loop for multi-source
-  `--jobs > 1` or `--pch` invocations; no silent semantic change to routing.
-- PCH snapshot emit (`build_cached_pch` spawn path) and per-TU `--use-pch` fallback in
-  the parallel pipeline.
-- ObjCache implementation (`ObjectCache` from `perf/warm-tu-cache`): compiled into
-  `gpu2exe_driver.exe` only after Agent 03's branch lands; scaffold has an interface
-  (`ObjCacheHook`) with a null default so parity with a0b6c05 holds.
+- `obj_cache.h/.cpp`: `ObjectCacheHook` ports `ObjectCache` (lookup key, manifest schema,
+  dependency resolution/content hashes, object copy + atomic replace, LRU eviction,
+  cache-hit record) and adds a stat-keyed `.tool_hash_cache.json` sidecar so warm hits
+  avoid re-hashing the 24 MB tool binaries and included headers. Key directory names,
+  manifest fields (except `created_ns`), and object bytes are cross-compatible with the
+  Python driver in both directions.
+- `parallel.h/.cpp`: `compile_many_parallel` port with the CPU thread pool, shared GPU
+  queue and batch waves, batch failure matching/retry, memory slots, work-steal /
+  CPU-steal worker, from-IR path, warm-cache prefetch, and PCH prepass + per-TU
+  `--use-pch` fallback. `build.ps1` builds it into both driver executables.
+- `pch.h/.cpp`: `CachedPchEmitter` ports `build_cached_pch` (serial emit, cache key,
+  `GXPCH001` validation, atomic publish). `PchEmitter` is the hook boundary for Agent
+  03's staged parallel emitter (`--pch` plans/matches are prepared in `setup_pch`).
+
+Still open: integrate Agent 03's staged parallel PCH emit (stage eligible plans, emit
+concurrently, deterministic replay) behind `PchEmitter`, then measure real-tool multi-TU
+cold/warm and compare with the Python driver.
 
 ## 6. Windows process, job and timeout handling
 
@@ -207,12 +215,12 @@ struct ObjCacheHook {
 };
 ```
 
-The scaffold builds with `ObjCacheHook* = nullptr`. main 6e272e9 now contains ObjectCache;
-the next step is to port it behind this hook (key inputs: version 1, normcased abs
-source, source sha256, kind, normalized flags, mode bits, sorted cpu_o2 list, INCLUDE env,
-tool fingerprint of front/gpu2exe/cl; manifest `deps` as `[path, mtime_ns, size, sha256]`;
-LRU eviction and `object.obj`/`manifest.json` layout). Until then `--obj-cache*` options
-parse into `Options` and are inert in native.
+`ObjectCacheHook` in `obj_cache.cpp` implements this hook (version 1 key inputs:
+normcased abs source, source sha256, kind, normalized flags, mode bits, sorted cpu_o2
+list, INCLUDE env, tool fingerprint of front/gpu2exe/cl; manifest `deps` as
+`[path, mtime_ns, size, sha256]`; LRU eviction and `object.obj`/`manifest.json` layout).
+The sidecar `.tool_hash_cache.json` is an extra non-directory file inside the cache root;
+both drivers' eviction skips non-directory entries.
 
 ## 10. Parity and fake-tool tests
 

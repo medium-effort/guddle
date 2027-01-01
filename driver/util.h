@@ -20,7 +20,19 @@ std::vector<std::string> split_lines(const std::string& s);
 std::string strip_bytes_ws(const std::string& s);
 
 std::string getenv_str(const char* name);
+std::optional<std::string> getenv_opt(const char* name);
 bool env_is_truthy(const char* name);
+
+struct FileStat {
+    bool ok = false;
+    long long size = 0;
+    long long mtime_ns = 0;
+};
+FileStat stat_file(const std::string& path);
+bool copy_file_bytes(const std::string& src, const std::string& dst);
+bool touch_dir_mtime(const std::string& path);
+bool is_abs_path(const std::string& p);
+long long time_ns();
 
 std::string utf8_from_wide(const std::wstring& w);
 std::wstring wide_from_utf8(const std::string& s);

@@ -61,10 +61,38 @@ Microbenchmarks (median):
 5. Tests are isolated with fake tools. Real-tool single-TU cold/warm runs (and the
    native hook) are the next timing step once the hook is implemented.
 
+## Real-tool single-TU measurement (main 6e272e9, after ObjCacheHook wiring)
+
+`scripts\measure_driver_overhead.ps1 -Real -Trials 5 -RealTrials 5 -RealBuildDir <primary build>`
+under `perf_guard.ps1`, using the primary `build\gpu2exe.exe`, `build\front.cpu.exe`,
+`build\front.exe`, and real `cl.exe` on a tiny C++ direct-IR TU with one included header.
+Medians:
+
+| Scenario (per-TU process) | Python wall | Python rec.total | Native wall | Native rec.total |
+|---|---:|---:|---:|---:|
+| Cold C++ direct-IR (`--no-obj-cache`) | 0.639s | 0.457s | 0.516s | 0.453s |
+| Warm object-cache hit | 0.321s | 0.085s | 0.106s | 0.001s |
+
+- Cold: driver startup/teardown drops from 0.175s (Python) to 0.057s (native) with real
+  tools; child compile time is unchanged (~0.45s).
+- Warm hit: Python spends ~0.233s in startup/imports and ~0.085s in cache lookup
+  (re-hashing the 24 MB tool fingerprint and header deps in each fresh process). Native
+  with the stat-keyed `.tool_hash_cache.json` sidecar takes ~0.106s wall total (about
+  0.001s cache work inside the record), a ~0.21s/TU saving. The sidecar stores SHA-256
+  values keyed by `(normcase path, size, mtime_ns)` under
+  `<work_dir>/gpu2exe_obj_cache/.tool_hash_cache.json`; if the stat matches, the hash and
+  cache key are identical to the Python driver's full re-hash.
+- Cross-compatibility is covered by the fake-tool parity tests: Python-created cache
+  entries are restored by native, native-created entries (same key directory, manifest
+  fields except `created_ns`, object bytes) are restored by Python.
+
+Full JSON: `build/driver_overhead_real_result.json` (gitignored).
+
 ## Reproduce
 
 ```
 driver\build.ps1
 scripts\measure_driver_overhead.ps1 -Trials 12 -Out build\driver_overhead_result.json
+scripts\measure_driver_overhead.ps1 -Real -Trials 5 -RealTrials 5 -RealBuildDir <build dir> -Out build\driver_overhead_real_result.json
 python tests\win64\test_native_driver.py
 ```

@@ -1,11 +1,18 @@
 #include "pch.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <set>
 
+#include "process.h"
 #include "util.h"
 
 namespace drv {
@@ -502,6 +509,121 @@ std::string pch_cache_path(const Options& opts, const std::string& digest) {
     std::string base = opts.work_dir.has_value() ? *opts.work_dir : temp_dir();
     std::string dir = join_path(base, "gpu2exe_pch_cache");
     return join_path(dir, "pch_" + digest.substr(0, 32) + ".pch");
+}
+
+PchBuildOutcome CachedPchEmitter::emit(const std::string& prefix_bytes,
+                                       const std::string& front_path, const Options& opts,
+                                       const std::string& tmp_root, bool verbose, PchMeta& meta) {
+    PchBuildOutcome outcome;
+    std::string skip_reason = pch_prefix_skip_reason(prefix_bytes);
+    if (!skip_reason.empty()) {
+        if (verbose) {
+            std::fprintf(stderr, "gpu2exe-driver: PCH skipped: %s (%d bytes prefix)\n",
+                         skip_reason.c_str(), static_cast<int>(prefix_bytes.size()));
+        }
+        return outcome;
+    }
+    std::string front_fp = pch_front_fingerprint(front_path);
+    std::string digest = pch_cache_digest(prefix_bytes, front_fp);
+    std::string base_dir = opts.work_dir.has_value() ? *opts.work_dir : temp_dir();
+    std::string cache_dir = join_path(base_dir, "gpu2exe_pch_cache");
+    if (!create_dirs(cache_dir)) {
+        if (verbose) {
+            std::fprintf(stderr,
+                         "gpu2exe-driver: PCH skipped: cannot create cache directory (%d bytes prefix)\n",
+                         static_cast<int>(prefix_bytes.size()));
+        }
+        return outcome;
+    }
+    std::string cache_path = join_path(cache_dir, "pch_" + digest.substr(0, 32) + ".pch");
+    if (pch_cache_file_valid(cache_path)) {
+        meta.cache_hit = true;
+        meta.digest = digest;
+        if (verbose) {
+            std::fprintf(stderr, "gpu2exe-driver: PCH cache hit %s (%d bytes prefix)\n",
+                         cache_path.c_str(), static_cast<int>(prefix_bytes.size()));
+        }
+        outcome.ok = true;
+        outcome.path = cache_path;
+        return outcome;
+    }
+    if (front_path.empty()) {
+        if (verbose) {
+            std::fprintf(stderr,
+                         "gpu2exe-driver: PCH skipped: frontend path unavailable (%d bytes prefix)\n",
+                         static_cast<int>(prefix_bytes.size()));
+        }
+        return outcome;
+    }
+    if (!create_dirs(tmp_root)) {
+        if (verbose) {
+            std::fprintf(stderr,
+                         "gpu2exe-driver: PCH skipped: cannot create temporary directory (%d bytes prefix)\n",
+                         static_cast<int>(prefix_bytes.size()));
+        }
+        return outcome;
+    }
+    std::string prefix_path = join_path(tmp_root, "prefix_" + digest.substr(0, 16) + ".i");
+    std::string tmp_pch =
+        join_path(tmp_root, "pch_" + digest.substr(0, 16) + ".tmp." +
+                                std::to_string(static_cast<unsigned long>(GetCurrentProcessId())));
+    RunResult result;
+    bool have_result = false;
+    try {
+        if (write_file_bytes(prefix_path, prefix_bytes)) {
+            std::vector<std::string> cmd = tool_command(front_path);
+            cmd.push_back("--cpu");
+            cmd.push_back("--emit-pch");
+            cmd.push_back(tmp_pch);
+            cmd.push_back(prefix_path);
+            result = run_tool(cmd, *opts.front_timeout);
+            have_result = true;
+            bool good = file_exists(tmp_pch) && file_size(tmp_pch) >= 8;
+            if (good) {
+                auto magic = read_prefix_bytes(tmp_pch, 8, 0);
+                good = magic && magic->size() == 8 && magic->compare(0, 8, kPchMagic) == 0;
+            }
+            if (result.rc == 0 && !result.timed_out && good) {
+                std::wstring wtmp = wide_from_utf8(tmp_pch);
+                std::wstring wdst = wide_from_utf8(cache_path);
+                if (MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    meta.cache_hit = false;
+                    meta.digest = digest;
+                    if (verbose) {
+                        std::fprintf(stderr, "gpu2exe-driver: PCH built %s (%d bytes prefix)\n",
+                                     cache_path.c_str(), static_cast<int>(prefix_bytes.size()));
+                    }
+                    outcome.ok = true;
+                    outcome.path = cache_path;
+                }
+            }
+        }
+    } catch (...) {
+    }
+    remove_file(tmp_pch);
+    remove_file(prefix_path);
+    if (outcome.ok) return outcome;
+    if (verbose) {
+        std::string detail;
+        if (have_result) {
+            detail = " rc=" + std::to_string(result.rc);
+            if (result.timed_out) detail += " timeout";
+            std::vector<std::string> log_lines;
+            for (const std::string& raw : split_lines(result.log)) {
+                std::string line = trim_copy(raw);
+                if (!line.empty()) log_lines.push_back(line);
+            }
+            if (!log_lines.empty()) {
+                std::string last = log_lines.back();
+                if (last.size() > 200) last.resize(200);
+                detail += ": " + last;
+            }
+        }
+        std::fprintf(stderr,
+                     "gpu2exe-driver: PCH emit failed%s; using normal frontend path (%d bytes prefix)\n",
+                     detail.c_str(), static_cast<int>(prefix_bytes.size()));
+    }
+    return outcome;
 }
 
 }  // namespace drv

@@ -46,4 +46,33 @@ std::string pch_cache_digest(const std::string& prefix_bytes,
                              const std::string& front_fingerprint_hex);
 std::string pch_cache_path(const Options& opts, const std::string& digest);
 
+struct PchMeta {
+    bool cache_hit = false;
+    std::string digest;
+};
+
+struct PchBuildOutcome {
+    bool ok = false;
+    std::string path;
+};
+
+// Hook boundary for PCH snapshot emission. The default implementation ports the
+// serial build_cached_pch from main 6e272e9; Agent 03's staged parallel emitter can
+// replace it (stage eligible plans, emit concurrently, replay deterministically)
+// without changing the TU pipeline in parallel.cpp.
+class PchEmitter {
+public:
+    virtual ~PchEmitter() = default;
+    virtual PchBuildOutcome emit(const std::string& prefix_bytes, const std::string& front_path,
+                                 const Options& opts, const std::string& tmp_root, bool verbose,
+                                 PchMeta& meta) = 0;
+};
+
+class CachedPchEmitter : public PchEmitter {
+public:
+    PchBuildOutcome emit(const std::string& prefix_bytes, const std::string& front_path,
+                         const Options& opts, const std::string& tmp_root, bool verbose,
+                         PchMeta& meta) override;
+};
+
 }  // namespace drv

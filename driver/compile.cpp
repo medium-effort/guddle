@@ -240,7 +240,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                        make_seconds({{"total", JsonValue::make_number(elapsed)},
                                      {"cl", JsonValue::make_number(cl_seconds)}}));
             if (cache_enabled && !o2_tmp_dir.empty()) {
-                cache->store(source, kind, obj_abs, o2_pre_path, o2_pre_summary,
+                cache->store(source, kind, obj_abs, o2_pre_path, o2_pre_summary, "",
                              normalized_flags, show_includes);
             }
             if (!o2_tmp_dir.empty()) remove_tree(o2_tmp_dir);
@@ -557,7 +557,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                                      {"gpu2exe", JsonValue::make_number(round3(gpu2exe_seconds))},
                                      {"cl", JsonValue::make_number(0.0)}}));
             if (cache_enabled) {
-                cache->store(source, kind, obj_abs, pre_path, pre_summary, normalized_flags,
+                cache->store(source, kind, obj_abs, pre_path, pre_summary, "", normalized_flags,
                              show_includes);
             }
             append_record(state_file, record);

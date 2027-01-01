@@ -95,16 +95,88 @@ std::vector<std::string> split_lines(const std::string& s) {
     return out;
 }
 
-std::string getenv_str(const char* name) {
+std::optional<std::string> getenv_opt(const char* name) {
     std::wstring wname;
     for (const char* p = name; *p; ++p) wname.push_back(static_cast<wchar_t>(*p));
+    SetLastError(0);
     DWORD needed = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
-    if (needed == 0) return std::string();
+    if (needed == 0) {
+        DWORD err = GetLastError();
+        if (err == ERROR_ENVVAR_NOT_FOUND) return std::nullopt;
+        return std::string();
+    }
     std::wstring value(needed, L'\0');
     DWORD got = GetEnvironmentVariableW(wname.c_str(), &value[0], needed);
-    if (got == 0 || got >= needed) return std::string();
+    if (got == 0 || got >= needed) return std::nullopt;
     value.resize(got);
     return utf8_from_wide(value);
+}
+
+std::string getenv_str(const char* name) {
+    auto value = getenv_opt(name);
+    return value.has_value() ? *value : std::string();
+}
+
+FileStat stat_file(const std::string& path) {
+    FileStat out;
+    if (path.empty()) return out;
+    std::wstring wpath = wide_from_utf8(path);
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    ZeroMemory(&data, sizeof(data));
+    if (!GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &data)) return out;
+    unsigned long long size = (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) |
+                              static_cast<unsigned long long>(data.nFileSizeLow);
+    unsigned long long ft = (static_cast<unsigned long long>(data.ftLastWriteTime.dwHighDateTime)
+                             << 32) |
+                            static_cast<unsigned long long>(data.ftLastWriteTime.dwLowDateTime);
+    out.ok = true;
+    out.size = static_cast<long long>(size);
+    out.mtime_ns = (static_cast<long long>(ft) - 116444736000000000LL) * 100LL;
+    return out;
+}
+
+bool copy_file_bytes(const std::string& src, const std::string& dst) {
+    std::ifstream in(upath(src), std::ios::binary);
+    if (!in) return false;
+    std::ofstream out(upath(dst), std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    std::vector<char> buf(1 << 16);
+    while (in) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        std::streamsize got = in.gcount();
+        if (got > 0) out.write(buf.data(), got);
+    }
+    if (!in.eof() && in.fail()) return false;
+    out.flush();
+    return static_cast<bool>(out);
+}
+
+bool touch_dir_mtime(const std::string& path) {
+    if (path.empty()) return false;
+    std::wstring wpath = wide_from_utf8(path);
+    HANDLE h = CreateFileW(wpath.c_str(), FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    BOOL ok = SetFileTime(h, nullptr, nullptr, &now);
+    CloseHandle(h);
+    return ok != FALSE;
+}
+
+bool is_abs_path(const std::string& p) {
+    if (p.empty()) return false;
+    if (p[0] == '/' || p[0] == '\\') return true;
+    if (p.size() >= 2 && p[1] == ':' && std::isalpha(static_cast<unsigned char>(p[0]))) return true;
+    return false;
+}
+
+long long time_ns() {
+    using clock = std::chrono::system_clock;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               clock::now().time_since_epoch())
+        .count();
 }
 
 bool env_is_truthy(const char* name) {
@@ -244,16 +316,9 @@ std::string normcase_path(const std::string& path) {
     return p;
 }
 
-static bool path_is_absolute(const std::string& p) {
-    if (p.empty()) return false;
-    if (p[0] == '/' || p[0] == '\\') return true;
-    if (p.size() >= 2 && p[1] == ':' && std::isalpha(static_cast<unsigned char>(p[0]))) return true;
-    return false;
-}
-
 std::string join_path(const std::string& a, const std::string& b) {
     if (b.empty()) return a + "\\";
-    if (path_is_absolute(b) || (b.size() >= 1 && (b[0] == '\\' || b[0] == '/'))) {
+    if (is_abs_path(b)) {
         if (b.size() >= 2 && b[1] == ':' && std::isalpha(static_cast<unsigned char>(b[0]))) return b;
         if (a.size() >= 2 && a[1] == ':' && std::isalpha(static_cast<unsigned char>(a[0])) &&
             b.size() >= 1 && (b[0] == '\\' || b[0] == '/')) {

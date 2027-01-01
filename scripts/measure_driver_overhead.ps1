@@ -13,6 +13,9 @@ param(
     [double]$MinFreeGb = 1.5,
     [switch]$NoGlobalGuard,
     [switch]$Keep,
+    [switch]$Real,
+    [string]$RealBuildDir = "",
+    [int]$RealTrials = 5,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$ExtraArgs = @()
 )
 $ErrorActionPreference = "Stop"
@@ -40,6 +43,21 @@ try {
     if ($Out) { $pyArgs += @("--out", $Out) }
     if ($WorkDir) { $pyArgs += @("--work-dir", $WorkDir) }
     if ($Keep) { $pyArgs += "--keep" }
+    if ($Real) {
+        if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUDE) {
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            foreach ($l in (cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && set")) {
+                $i = $l.IndexOf("=")
+                if ($i -gt 0) { [Environment]::SetEnvironmentVariable($l.Substring(0, $i), $l.Substring($i + 1), "Process") }
+            }
+        }
+        $clCmd = Get-Command cl.exe -ErrorAction SilentlyContinue
+        if (-not $clCmd) { throw "ERROR: cl.exe not found for -Real" }
+        $buildDir = if ($RealBuildDir) { $RealBuildDir } else { Join-Path $root "build" }
+        $pyArgs += @("--real", "--real-build-dir", $buildDir, "--real-cl", $clCmd.Source,
+                     "--real-trials", $RealTrials)
+    }
     if ($ExtraArgs.Count -gt 0) { $pyArgs += $ExtraArgs }
     & python @pyArgs
     $code = $LASTEXITCODE

@@ -438,8 +438,78 @@ class Bench:
         micro["child_spawn_python_s"] = stats(vals)
         micro["disk_free_gb"] = round(shutil.disk_usage(str(self.base)).free / (1024 ** 3), 2)
 
+    def write_real_source(self, scenario, source):
+        (scenario / "src" / "dep.hpp").write_text("#define DEP_VALUE 7\n", encoding="utf-8")
+        source.write_text('#include "dep.hpp"\nint foo(int x) { return x + DEP_VALUE; }\n',
+                          encoding="utf-8")
+
+    def run_real(self, tools):
+        trials = max(1, min(self.args.real_trials, self.args.trials))
+        drivers = ["python"]
+        if pathlib.Path(self.args.native_driver).is_file():
+            drivers.append("native")
+        for driver in drivers:
+            scenario, source, obj = self.make_scenario("real_cold_" + driver)
+            self.write_real_source(scenario, source)
+            state = scenario / "state.jsonl"
+            cl_args = ["/nologo", "/c", "/Fo" + str(obj), "/std:c++20", "/EHsc", "/MD",
+                       str(source)]
+            rows = self.trial_series(scenario, source, obj, state,
+                                     ["--direct-ir", "--no-obj-cache"], cl_args, driver,
+                                     trials, expect_routes={"gpu_direct_ir"}, tools=tools)
+            self.results["scenarios"][driver + "_cpp_direct_ir_real_cold_no_cache"] = \
+                self.summarize_rows(rows)
+
+            scenario, source, obj = self.make_scenario("real_warm_" + driver)
+            self.write_real_source(scenario, source)
+            state = scenario / "state.jsonl"
+            cl_args = ["/nologo", "/c", "/Fo" + str(obj), "/std:c++20", "/EHsc", "/MD",
+                       str(source)]
+            first = self.run_driver(driver, scenario, source, obj, state, ["--direct-ir"],
+                                    cl_args, tools=tools)
+            first_rec = first["record"]
+            rows = self.trial_series(scenario, source, obj, state, ["--direct-ir"], cl_args,
+                                     driver, trials, expect_routes={"cached_obj"},
+                                     tools=tools)
+            warm = self.summarize_rows(rows)
+            warm["first_miss"] = {
+                "rc": first["rc"],
+                "wall": round(first["wall"], 4),
+                "route": first_rec.get("route", ""),
+                "cache_hit": first_rec.get("cache_hit"),
+                "record_total": float((first_rec.get("seconds") or {}).get("total", 0.0)),
+            }
+            if first["rc"] != 0:
+                warm["first_miss"]["stderr"] = first["stderr"]
+            self.results["scenarios"][driver + "_cpp_direct_ir_real_warm_cache"] = warm
+
     def run(self):
         trials = self.args.trials
+        if self.args.real:
+            build = pathlib.Path(self.args.real_build_dir)
+            real_cl = self.args.real_cl or "cl.exe"
+            tools = {
+                "gpu2exe": build / "gpu2exe.exe",
+                "front": build / "front.cpu.exe",
+                "front_gpu": build / "front.exe",
+                "cl": pathlib.Path(real_cl),
+            }
+            missing = [k for k, v in tools.items() if k != "cl" and not v.is_file()]
+            if missing or not tools["cl"].is_file():
+                raise RuntimeError("real tools missing: %r" % {k: str(v) for k, v in tools.items()})
+            self.run_real(tools)
+            self.micro()
+            native = pathlib.Path(self.args.native_driver)
+            self.results["env"] = {
+                "python": sys.version.split()[0],
+                "python_executable_name": pathlib.Path(sys.executable).name,
+                "trials": self.args.real_trials,
+                "platform": sys.platform,
+                "real": True,
+                "real_build_dir_name": build.name,
+                "native_driver_present": native.is_file(),
+            }
+            return self.results
         # Scenario 1: SCons-style per-TU C++ direct-IR cold path (cache disabled).
         scenario, source, obj = self.make_scenario("cpp_direct_ir_cold")
         state = scenario / "state.jsonl"
@@ -596,6 +666,11 @@ def main():
     parser.add_argument("--out", default=None)
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--json", action="store_true", help="print JSON to stdout")
+    parser.add_argument("--real", action="store_true",
+                        help="measure real-tool single-TU cold/warm (requires vcvars env)")
+    parser.add_argument("--real-build-dir", default=str(ROOT / "build"))
+    parser.add_argument("--real-cl", default="")
+    parser.add_argument("--real-trials", type=int, default=5)
     args = parser.parse_args()
     args.python_driver = pathlib.Path(args.python_driver).resolve()
     args.native_driver = pathlib.Path(args.native_driver)

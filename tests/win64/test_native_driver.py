@@ -130,10 +130,9 @@ class Harness:
         return env
 
     def compile(self, driver, cwd, state, args, config=None, driver_opts=None,
-                work_dir=None):
+                work_dir=None, use_cache=False):
         self.clear()
-        if config is not None:
-            self.write_config(config)
+        self.write_config(config if config is not None else {})
         if driver == "python":
             cmd = [PY, str(PY_DRIVER)]
         else:
@@ -144,8 +143,10 @@ class Harness:
             "--front-gpu", str(self.tools / "front_gpu.py"),
             "--cl", str(self.tools / "cl.py"),
             "--state-file", str(state),
-            "--no-guard", "--no-obj-cache",
+            "--no-guard",
         ]
+        if not use_cache:
+            cmd.append("--no-obj-cache")
         if work_dir is not None:
             cmd += ["--work-dir", str(work_dir)]
         if driver_opts:
@@ -162,12 +163,22 @@ class Harness:
 
 
 TMP_RE = re.compile(r"gpu2exe_driver_[^\\/\s\"']+")
+PCH_RE = re.compile(r"gpu2exe_pch_[^\\/\s\"']+")
+TMPPID_RE = re.compile(r"\.tmp\.\d+")
+
+
+def normalize_paths_token(value):
+    value = TMP_RE.sub("gpu2exe_driver_X", value)
+    value = PCH_RE.sub("gpu2exe_pch_X", value)
+    value = TMPPID_RE.sub(".tmp.PID", value)
+    value = re.sub(r"(gpu2exe_driver_X[\\/])b\d{4}", r"\1bXXXX", value)
+    return value
 
 
 def normalize_calls(calls):
     out = []
     for rec in calls:
-        argv = [TMP_RE.sub("gpu2exe_driver_X", a) for a in rec.get("argv", [])]
+        argv = [normalize_paths_token(a) for a in rec.get("argv", [])]
         out.append({"tool": rec.get("tool"), "argv": argv})
     return out
 
@@ -183,9 +194,13 @@ def normalize_record(rec):
 
 
 def normalize_text(text):
-    text = TMP_RE.sub("gpu2exe_driver_X", text)
+    text = normalize_paths_token(text)
     lines = [ln for ln in text.splitlines() if not ln.startswith("gpu2exe-driver: kept temp dir")]
     return "\n".join(lines)
+
+
+def sorted_lines(text):
+    return sorted(normalize_text(text).splitlines())
 
 
 def main():
@@ -510,7 +525,359 @@ def main():
         parity_case("c_gpu_max_c", ["/c", "/Foout\\foo.obj", "src/foo.cpp"],
                     config={"front": {"mode": "ok"}}, driver_opts=["--max-gpu-c-bytes", "1"])
 
-        # --- 4. State summary / reset parity on deterministic JSONL. ---
+        # --- 4. Object cache hook: cold store, warm restore, cross compatibility. ---
+        cache_case = base / "cache_case"
+        (cache_case / "src").mkdir(parents=True)
+        (cache_case / "work").mkdir()
+        (cache_case / "src" / "foo.cpp").write_text("int foo() { return 1; }\n", encoding="utf-8")
+        dep_header = cache_case / "dep.hpp"
+        dep_header.write_text("// cache dependency header\nint dep_value;\n", encoding="utf-8")
+        cache_config = {
+            "cl": {
+                "preprocess_text": '#line 1 "%s"\n#line 1 "fake.i"\nint fake_preprocessed;\n'
+                % str(dep_header)
+            }
+        }
+        cache_args = ["/nologo", "/c", "/Foout\\foo.obj", "/std:c++20", "src/foo.cpp"]
+        cache_opts = ["--direct-ir"]
+        cache_work = cache_case / "work"
+        cache_state = cache_case / "state.jsonl"
+        cache_root = cache_work / "gpu2exe_obj_cache"
+
+        py_cold_proc, py_cold_calls, py_cold_recs = h.compile(
+            "python", cache_case, cache_state, cache_args, config=cache_config,
+            driver_opts=cache_opts, work_dir=cache_work, use_cache=True)
+        check("cache python cold rc 0", py_cold_proc.returncode == 0,
+              py_cold_proc.stderr)
+        check("cache python cold route",
+              bool(py_cold_recs) and py_cold_recs[-1].get("route") == "gpu_direct_ir"
+              and py_cold_recs[-1].get("cache_hit") is False, py_cold_recs)
+        py_key_dirs = [p for p in cache_root.iterdir() if p.is_dir()] if cache_root.is_dir() else []
+        check("cache python cold created one entry", len(py_key_dirs) == 1,
+              [p.name for p in py_key_dirs])
+        py_key = py_key_dirs[0].name if py_key_dirs else ""
+        py_manifest_path = py_key_dirs[0] / "manifest.json" if py_key_dirs else None
+        py_manifest = json.loads(py_manifest_path.read_text(encoding="utf-8")) \
+            if py_manifest_path and py_manifest_path.is_file() else {}
+        py_object_bytes = (py_key_dirs[0] / "object.obj").read_bytes() if py_key_dirs else b""
+
+        try:
+            cache_state.unlink()
+        except OSError:
+            pass
+        py_warm_proc, py_warm_calls, py_warm_recs = h.compile(
+            "python", cache_case, cache_state, cache_args, config=cache_config,
+            driver_opts=cache_opts, work_dir=cache_work, use_cache=True)
+        check("cache python warm route cached_obj",
+              py_warm_proc.returncode == 0 and not py_warm_calls
+              and bool(py_warm_recs) and py_warm_recs[-1].get("route") == "cached_obj"
+              and py_warm_recs[-1].get("cache_hit") is True,
+              (py_warm_proc.stderr, py_warm_calls, py_warm_recs))
+        py_warm_rec = normalize_record(py_warm_recs[-1]) if py_warm_recs else {}
+
+        try:
+            cache_state.unlink()
+        except OSError:
+            pass
+        nv_warm_proc, nv_warm_calls, nv_warm_recs = h.compile(
+            "native", cache_case, cache_state, cache_args, config=cache_config,
+            driver_opts=cache_opts, work_dir=cache_work, use_cache=True)
+        check("cache native reads python entry (warm hit)",
+              nv_warm_proc.returncode == 0 and not nv_warm_calls
+              and bool(nv_warm_recs) and nv_warm_recs[-1].get("route") == "cached_obj"
+              and nv_warm_recs[-1].get("cache_hit") is True,
+              (nv_warm_proc.stderr, nv_warm_calls, nv_warm_recs))
+        check("cache native warm record parity",
+              bool(nv_warm_recs) and normalize_record(nv_warm_recs[-1]) == py_warm_rec,
+              (normalize_record(nv_warm_recs[-1]) if nv_warm_recs else None, py_warm_rec))
+        check("cache native creates tool hash sidecar",
+              (cache_root / ".tool_hash_cache.json").is_file(),
+              list(cache_root.iterdir()) if cache_root.is_dir() else [])
+
+        # Native cold store, then Python warm restore from the native entry.
+        shutil.rmtree(cache_root, ignore_errors=True)
+        try:
+            cache_state.unlink()
+        except OSError:
+            pass
+        nv_cold_proc, nv_cold_calls, nv_cold_recs = h.compile(
+            "native", cache_case, cache_state, cache_args, config=cache_config,
+            driver_opts=cache_opts, work_dir=cache_work, use_cache=True)
+        check("cache native cold rc 0",
+              nv_cold_proc.returncode == 0 and bool(nv_cold_recs)
+              and nv_cold_recs[-1].get("route") == "gpu_direct_ir"
+              and nv_cold_recs[-1].get("cache_hit") is False,
+              (nv_cold_proc.stderr, nv_cold_recs))
+        nv_key_dirs = [p for p in cache_root.iterdir() if p.is_dir()] if cache_root.is_dir() else []
+        check("cache native cold entry key matches python",
+              len(nv_key_dirs) == 1 and nv_key_dirs[0].name == py_key,
+              ([p.name for p in nv_key_dirs], py_key))
+        nv_manifest = json.loads((nv_key_dirs[0] / "manifest.json").read_text(encoding="utf-8")) \
+            if nv_key_dirs else {}
+        py_cmp = {k: v for k, v in py_manifest.items() if k != "created_ns"}
+        nv_cmp = {k: v for k, v in nv_manifest.items() if k != "created_ns"}
+        check("cache native manifest matches python",
+              bool(nv_cmp) and nv_cmp == py_cmp,
+              "python=%r native=%r" % (py_cmp, nv_cmp))
+        check("cache native object bytes match python",
+              bool(nv_key_dirs) and (nv_key_dirs[0] / "object.obj").read_bytes() == py_object_bytes)
+        check("cache manifest records header dep",
+              isinstance(py_manifest.get("deps"), list) and len(py_manifest.get("deps")) == 1
+              and py_manifest["deps"][0][0] == str(dep_header),
+              py_manifest.get("deps"))
+
+        try:
+            cache_state.unlink()
+        except OSError:
+            pass
+        py_from_native_proc, py_from_native_calls, py_from_native_recs = h.compile(
+            "python", cache_case, cache_state, cache_args, config=cache_config,
+            driver_opts=cache_opts, work_dir=cache_work, use_cache=True)
+        check("cache python reads native entry (warm hit)",
+              py_from_native_proc.returncode == 0 and not py_from_native_calls
+              and bool(py_from_native_recs)
+              and py_from_native_recs[-1].get("route") == "cached_obj"
+              and py_from_native_recs[-1].get("cache_hit") is True,
+              (py_from_native_proc.stderr, py_from_native_calls, py_from_native_recs))
+
+        # Dependency mtime change invalidates the entry.
+        dep_header.write_text("// cache dependency header changed\nint dep_value;\n",
+                              encoding="utf-8")
+        try:
+            cache_state.unlink()
+        except OSError:
+            pass
+        nv_inv_proc, nv_inv_calls, nv_inv_recs = h.compile(
+            "native", cache_case, cache_state, cache_args, config=cache_config,
+            driver_opts=cache_opts, work_dir=cache_work, use_cache=True)
+        check("cache native dep mtime change invalidates",
+              nv_inv_proc.returncode == 0 and bool(nv_inv_recs)
+              and nv_inv_recs[-1].get("route") != "cached_obj",
+              (nv_inv_proc.stderr, nv_inv_recs))
+
+        # --- 5. Parallel multi-source parity (jobs, batches, PCH, failures). ---
+        def wipe_parallel(case_dir, keep_work=False):
+            if not keep_work:
+                shutil.rmtree(case_dir / "work", ignore_errors=True)
+            shutil.rmtree(case_dir / "out", ignore_errors=True)
+            for p in ("state.jsonl",):
+                try:
+                    (case_dir / p).unlink()
+                except OSError:
+                    pass
+
+        def make_parallel_case(name, source_files):
+            case_dir = base / ("par_" + name)
+            (case_dir / "src").mkdir(parents=True)
+            for fname, text in source_files.items():
+                (case_dir / "src" / fname).write_text(text, encoding="utf-8")
+            return case_dir
+
+        def out_files(case_dir):
+            out = case_dir / "out"
+            if not out.is_dir():
+                return []
+            return sorted(p.name for p in out.iterdir() if p.is_file())
+
+        def parallel_parity(name, source_files, cl_args, driver_opts, config=None,
+                            use_cache=False):
+            case_dir = make_parallel_case(name, source_files)
+            work = case_dir / "work"
+            state = case_dir / "state.jsonl"
+            wipe_parallel(case_dir)
+            py_proc, py_calls, py_recs = h.compile(
+                "python", case_dir, state, list(cl_args), config=config,
+                driver_opts=driver_opts, work_dir=work, use_cache=use_cache)
+            py_calls_norm = normalize_calls(py_calls)
+            py_recs_norm = sorted([normalize_record(r) for r in py_recs],
+                                  key=lambda r: r.get("key", ""))
+            py_out = out_files(case_dir)
+            wipe_parallel(case_dir)
+            nv_proc, nv_calls, nv_recs = h.compile(
+                "native", case_dir, state, list(cl_args), config=config,
+                driver_opts=driver_opts, work_dir=work, use_cache=use_cache)
+            nv_calls_norm = normalize_calls(nv_calls)
+            nv_recs_norm = sorted([normalize_record(r) for r in nv_recs],
+                                  key=lambda r: r.get("key", ""))
+            nv_out = out_files(case_dir)
+            check("parallel %s rc" % name,
+                  nv_proc.returncode == py_proc.returncode == 0,
+                  "py=%s nv=%s stderr=%s" % (py_proc.returncode, nv_proc.returncode,
+                                             nv_proc.stderr))
+            check("parallel %s output objects" % name, nv_out == py_out and bool(nv_out),
+                  (py_out, nv_out))
+            check("parallel %s tool calls" % name,
+                  sorted(py_calls_norm, key=lambda r: json.dumps(r, sort_keys=True))
+                  == sorted(nv_calls_norm, key=lambda r: json.dumps(r, sort_keys=True)),
+                  "python=%r native=%r" % (py_calls_norm, nv_calls_norm))
+            check("parallel %s records" % name, nv_recs_norm == py_recs_norm,
+                  "python=%r native=%r" % (py_recs_norm, nv_recs_norm))
+            check("parallel %s stdout" % name,
+                  sorted_lines(nv_proc.stdout) == sorted_lines(py_proc.stdout),
+                  (py_proc.stdout, nv_proc.stdout))
+            check("parallel %s stderr" % name,
+                  sorted_lines(nv_proc.stderr) == sorted_lines(py_proc.stderr),
+                  (py_proc.stderr, nv_proc.stderr))
+            return case_dir
+
+        cpp_files = {"a.cpp": "int a() { return 1; }\n",
+                     "b.cpp": "int b() { return 2; }\n",
+                     "c.cpp": "int c() { return 3; }\n"}
+        parallel_parity(
+            "cpp_direct_ir",
+            cpp_files,
+            ["/nologo", "/c", "/Foout\\", "/std:c++20",
+             "src/a.cpp", "src/b.cpp", "src/c.cpp"],
+            ["--direct-ir", "--jobs", "2"])
+        parallel_parity(
+            "c_batch",
+            {"a.c": "int a(void) { return 1; }\n",
+             "b.c": "int b(void) { return 2; }\n",
+             "c.c": "int c(void) { return 3; }\n"},
+            ["/nologo", "/c", "/Foout\\", "src/a.c", "src/b.c", "src/c.c"],
+            ["--jobs", "2"])
+        parallel_parity(
+            "c_batch_fail_named",
+            {"good.c": "int good(void) { return 1; }\n",
+             "bad.c": "int bad(void) { return 2; }\n"},
+            ["/nologo", "/c", "/Foout\\", "src/good.c", "src/bad.c"],
+            ["--jobs", "2"],
+            config={"gpu2exe": {"fail_names": ["bad.c"]}})
+        parallel_parity(
+            "direct_ir_fail_from_ir",
+            {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"},
+            ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/a.cpp", "src/b.cpp"],
+            ["--direct-ir", "--jobs", "2"],
+            config={"gpu2exe": {"fail_from_ir": True}})
+        parallel_parity(
+            "pch_cold",
+            {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"},
+            ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/a.cpp", "src/b.cpp"],
+            ["--pch", "--jobs", "2"])
+        parallel_parity(
+            "pch_emit_fail",
+            {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"},
+            ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/a.cpp", "src/b.cpp"],
+            ["--pch", "--jobs", "2"],
+            config={"front": {"fail_emit_pch": True}})
+        parallel_parity(
+            "cache_cold_parallel",
+            {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"},
+            ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/a.cpp", "src/b.cpp"],
+            ["--direct-ir", "--jobs", "2"], use_cache=True)
+
+        # PCH warm cache cross-compat: Python cold emits snapshot, both warm hits reuse it.
+        pch_dir = make_parallel_case(
+            "pch_warm_cross",
+            {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"})
+        pch_work = pch_dir / "work"
+        pch_state = pch_dir / "state.jsonl"
+        pch_args = ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/a.cpp", "src/b.cpp"]
+        pch_opts = ["--pch", "--jobs", "2"]
+        wipe_parallel(pch_dir)
+        h.compile("python", pch_dir, pch_state, pch_args, driver_opts=pch_opts,
+                  work_dir=pch_work)
+        try:
+            pch_state.unlink()
+        except OSError:
+            pass
+        shutil.rmtree(pch_dir / "out", ignore_errors=True)
+        py_warm_pch = h.compile("python", pch_dir, pch_state, pch_args, driver_opts=pch_opts,
+                                work_dir=pch_work)
+        py_warm_recs_norm = sorted([normalize_record(r) for r in py_warm_pch[2]],
+                                   key=lambda r: r.get("key", ""))
+        try:
+            pch_state.unlink()
+        except OSError:
+            pass
+        shutil.rmtree(pch_dir / "out", ignore_errors=True)
+        nv_warm_pch = h.compile("native", pch_dir, pch_state, pch_args, driver_opts=pch_opts,
+                                work_dir=pch_work)
+        nv_warm_recs_norm = sorted([normalize_record(r) for r in nv_warm_pch[2]],
+                                   key=lambda r: r.get("key", ""))
+        check("parallel pch warm rc/records",
+              nv_warm_pch[0].returncode == 0 and py_warm_pch[0].returncode == 0
+              and nv_warm_recs_norm == py_warm_recs_norm
+              and all(r.get("pch_used") is True and r.get("pch_cache_hit") is True
+                      for r in nv_warm_recs_norm),
+              "python=%r native=%r" % (py_warm_recs_norm, nv_warm_recs_norm))
+        check("parallel pch warm calls",
+              sorted(normalize_calls(nv_warm_pch[1]), key=lambda r: json.dumps(r, sort_keys=True))
+              == sorted(normalize_calls(py_warm_pch[1]), key=lambda r: json.dumps(r, sort_keys=True)),
+              (normalize_calls(py_warm_pch[1]), normalize_calls(nv_warm_pch[1])))
+
+        # Parallel object-cache warm cross-compat (prefetch hits before thread pool starts).
+        pc_dir = make_parallel_case(
+            "cache_warm_cross",
+            {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"})
+        pc_work = pc_dir / "work"
+        pc_state = pc_dir / "state.jsonl"
+        pc_args = ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/a.cpp", "src/b.cpp"]
+        pc_opts = ["--direct-ir", "--jobs", "2"]
+        wipe_parallel(pc_dir)
+        h.compile("python", pc_dir, pc_state, pc_args, driver_opts=pc_opts,
+                  work_dir=pc_work, use_cache=True)
+        try:
+            pc_state.unlink()
+        except OSError:
+            pass
+        shutil.rmtree(pc_dir / "out", ignore_errors=True)
+        py_warm_pc = h.compile("python", pc_dir, pc_state, pc_args, driver_opts=pc_opts,
+                               work_dir=pc_work, use_cache=True)
+        py_warm_pc_norm = sorted([normalize_record(r) for r in py_warm_pc[2]],
+                                 key=lambda r: r.get("key", ""))
+        try:
+            pc_state.unlink()
+        except OSError:
+            pass
+        shutil.rmtree(pc_dir / "out", ignore_errors=True)
+        nv_warm_pc = h.compile("native", pc_dir, pc_state, pc_args, driver_opts=pc_opts,
+                               work_dir=pc_work, use_cache=True)
+        nv_warm_pc_norm = sorted([normalize_record(r) for r in nv_warm_pc[2]],
+                                 key=lambda r: r.get("key", ""))
+        check("parallel cache warm cross rc/records",
+              nv_warm_pc[0].returncode == 0 and py_warm_pc[0].returncode == 0
+              and nv_warm_pc_norm == py_warm_pc_norm
+              and all(r.get("route") == "cached_obj" for r in nv_warm_pc_norm),
+              "python=%r native=%r" % (py_warm_pc_norm, nv_warm_pc_norm))
+        check("parallel cache warm cross no tool calls",
+              not py_warm_pc[1] and not nv_warm_pc[1],
+              (normalize_calls(py_warm_pc[1]), normalize_calls(nv_warm_pc[1])))
+
+        # Work-steal / CPU-steal: execution validity (distribution is timing-dependent).
+        ws_dir = make_parallel_case(
+            "work_steal",
+            {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n",
+             "c.cpp": "int c() { return 3; }\n"})
+        ws_work = ws_dir / "work"
+        ws_state = ws_dir / "state.jsonl"
+        ws_args = ["/nologo", "/c", "/Foout\\", "/std:c++20",
+                   "src/a.cpp", "src/b.cpp", "src/c.cpp"]
+        ws_opts = ["--jobs", "2", "--work-steal", "--steal-min-bytes", "0"]
+        wipe_parallel(ws_dir)
+        ws_nv = h.compile("native", ws_dir, ws_state, ws_args, driver_opts=ws_opts,
+                          work_dir=ws_work)
+        ws_routes = [r.get("route") for r in ws_nv[2]]
+        ws_objs = out_files(ws_dir)
+        check("parallel work-steal rc/objects",
+              ws_nv[0].returncode == 0 and len(ws_objs) == 3,
+              (ws_nv[0].returncode, ws_nv[0].stderr, ws_objs))
+        check("parallel work-steal valid routes",
+              len(ws_routes) == 3 and all(r in ("gpu_cpp", "cpu_steal") for r in ws_routes),
+              ws_nv[2])
+        steal_recs = [r for r in ws_nv[2] if r.get("route") == "cpu_steal"]
+        check("parallel work-steal actually steals at least one TU",
+              bool(steal_recs) and all("tu_bytes" in r and r.get("reason") == "work_steal"
+                                       for r in steal_recs),
+              ws_nv[2])
+        wipe_parallel(ws_dir)
+        ws_py = h.compile("python", ws_dir, ws_state, ws_args, driver_opts=ws_opts,
+                          work_dir=ws_work)
+        check("parallel work-steal python comparison baseline",
+              ws_py[0].returncode == 0 and len(out_files(ws_dir)) == 3,
+              (ws_py[0].returncode, ws_py[0].stderr))
+
+        # --- 6. State summary / reset parity on deterministic JSONL. ---
         summary_state = base / "summary_state.jsonl"
         summary_records = [
             {"key": "k1", "tu": "a.cpp", "kind": "cpp", "obj": "a.obj", "route": "gpu_direct_ir",

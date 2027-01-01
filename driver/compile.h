@@ -35,7 +35,7 @@ public:
     // Store a freshly produced object (pre_path may be empty for CPU O2 paths).
     virtual void store(const std::string& source, const std::string& kind,
                        const std::string& obj_abs, const std::string& pre_path,
-                       const std::string& include_log,
+                       const std::string& include_log, const std::string& pch_digest,
                        const std::vector<std::string>& normalized_flags,
                        bool show_includes) = 0;
 };
