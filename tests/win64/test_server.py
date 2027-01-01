@@ -210,6 +210,106 @@ def main():
             check("from-ir falls back locally when disabled and stopped", rc == 0 and fb_obj.is_file(), out)
             prc, pout = run(d, "--profile", "-c", "hello.c", "-o", "local_check.obj")
             check("disabled from-ir leaves server stopped", prc == 0 and not used_background(pout), pout)
+
+            # Phase 2 batch compile-only manifest and per-item status output.
+            (ir_dir / "two.i").write_text("int main() { return 9; }\n", encoding="utf-8")
+            bundle2 = ir_dir / "two.gxir"
+            fr2 = subprocess.run([str(front_cpu), "--cpu", "--export-all", "--ir-bundle", str(bundle2),
+                                  str(ir_dir / "two.i")], cwd=str(d), capture_output=True, text=True, timeout=60)
+            check("from-ir second bundle builds", fr2.returncode == 0 and bundle2.is_file(), fr2.stdout + fr2.stderr)
+
+            def write_ir_manifest(path, items):
+                lines = ["GXIRLIST1"]
+                for idx, obj, bun in items:
+                    lines.append(f"{idx}\t{obj}\t{bun}")
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            def read_ir_status(path):
+                if not path.is_file():
+                    return []
+                return [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+            batch_local = ir_dir / "batch_local"
+            batch_local.mkdir()
+            local_obj0 = batch_local / "zero.obj"
+            local_obj1 = batch_local / "one.obj"
+            local_manifest = ir_dir / "list_local.tsv"
+            local_status = ir_dir / "status_local.tsv"
+            write_ir_manifest(local_manifest, [(0, local_obj0, bundle), (1, local_obj1, bundle2)])
+            rc, out = run(d, "-c", "--from-ir-list", local_manifest, "--from-ir-status", local_status,
+                          env_extra={"GPU2EXE_SERVER": "0"})
+            slines = read_ir_status(local_status)
+            check("from-ir-list local batch writes objects and ok status lines",
+                  rc == 0 and local_obj0.is_file() and local_obj1.is_file() and len(slines) == 2
+                  and all(len(fields) == 4 for fields in slines)
+                  and [fields[0] for fields in slines] == ["0", "1"]
+                  and [fields[1] for fields in slines] == ["ok", "ok"]
+                  and all(fields[2].isdigit() for fields in slines)
+                  and pathlib.Path(slines[0][3]).resolve() == local_obj0.resolve()
+                  and pathlib.Path(slines[1][3]).resolve() == local_obj1.resolve(),
+                  (rc, out, slines))
+            check("from-ir-list local object matches single local object",
+                  local_obj0.is_file() and local_obj0.read_bytes() == cold_obj.read_bytes(),
+                  [(p.name, p.stat().st_size if p.is_file() else -1) for p in (local_obj0, cold_obj)])
+            batch_ok = True
+            batch_detail = ""
+            for name, obj, want in (("zero", local_obj0, 7), ("one", local_obj1, 9)):
+                exe = batch_local / f"{name}.exe"
+                lrc, lout = run(d, str(obj), "-o", str(exe))
+                if lrc != 0 or not exe.is_file() or exit_code(batch_local, f"{name}.exe") != want:
+                    batch_ok = False
+                    batch_detail += f"{name} link={lrc} {lout}\n"
+            check("from-ir-list local batch objects behave like single objects", batch_ok, batch_detail)
+
+            batch_srv = ir_dir / "batch_srv"
+            batch_srv.mkdir()
+            srv_obj0 = batch_srv / "zero.obj"
+            srv_obj1 = batch_srv / "one.obj"
+            srv_manifest = ir_dir / "list_srv.tsv"
+            srv_status = ir_dir / "status_srv.tsv"
+            write_ir_manifest(srv_manifest, [(0, srv_obj0, bundle), (1, srv_obj1, bundle2)])
+            rc, out = run(d, "-c", "--from-ir-list", srv_manifest, "--from-ir-status", srv_status)
+            slines = read_ir_status(srv_status)
+            check("from-ir-list auto-starts server and reports ok statuses",
+                  rc == 0 and srv_obj0.is_file() and srv_obj1.is_file() and len(slines) == 2
+                  and [fields[1] for fields in slines] == ["ok", "ok"], (rc, out, slines))
+            prc, pout = run(d, "--profile", "-c", "hello.c", "-o", "batch_auto_check.obj")
+            check("from-ir-list auto-started server serves later compiles",
+                  prc == 0 and used_background(pout), pout)
+            check("from-ir-list server objects are byte-identical to local",
+                  srv_obj0.is_file() and srv_obj1.is_file()
+                  and srv_obj0.read_bytes() == local_obj0.read_bytes()
+                  and srv_obj1.read_bytes() == local_obj1.read_bytes(),
+                  [(p.name, p.stat().st_size if p.is_file() else -1)
+                   for p in (srv_obj0, srv_obj1, local_obj0, local_obj1)])
+            check("server stops after from-ir-list", run(d, "--server-stop")[0] == 0)
+
+            bad_bundle = ir_dir / "bad.gxir"
+            bad_bundle.write_bytes(b"not-a-gxir-bundle")
+            bad_dir = ir_dir / "batch_bad"
+            bad_dir.mkdir()
+            bad_obj0 = bad_dir / "zero.obj"
+            bad_obj1 = bad_dir / "bad.obj"
+            bad_obj2 = bad_dir / "two.obj"
+            bad_manifest = ir_dir / "list_bad.tsv"
+            bad_status = ir_dir / "status_bad.tsv"
+            write_ir_manifest(bad_manifest, [(0, bad_obj0, bundle), (1, bad_obj1, bad_bundle),
+                                             (2, bad_obj2, bundle2)])
+            rc, out = run(d, "-c", "--from-ir-list", bad_manifest, "--from-ir-status", bad_status,
+                          env_extra={"GPU2EXE_SERVER": "0"})
+            blines = read_ir_status(bad_status)
+            check("from-ir-list isolates bad bundle and continues",
+                  rc != 0 and len(blines) == 3
+                  and [fields[0] for fields in blines] == ["0", "1", "2"]
+                  and [fields[1] for fields in blines] == ["ok", "fail", "ok"]
+                  and bad_obj0.is_file() and not bad_obj1.exists() and bad_obj2.is_file(),
+                  (rc, out, blines))
+
+            rc, out = run(d, "-c", "--from-ir-list", local_manifest)
+            check("from-ir-list requires a status path", rc != 0 and "requires --from-ir-status" in out, out)
+            rc, out = run(d, "-c", "--from-ir-list", local_manifest, "--from-ir-status", local_status,
+                          "-o", str(batch_local / "blocked.obj"))
+            check("from-ir-list rejects output/link options", rc != 0 and "compile-only" in out, out)
     check("temporary files are removed", not set(temp.glob("gpu2exe_*")) - before, set(temp.glob("gpu2exe_*")) - before)
     shutil.rmtree(temp, ignore_errors=True)
 

@@ -136,6 +136,8 @@ Common CLI options:
 - `-shared`, `-mwindows`
 - `-l <lib>`, `-L <dir>`
 - `-std=c99`, `-std=c++17` (front-end path)
+- `--from-ir <bundle>`
+- `--from-ir-list <manifest>`, `--from-ir-status <file>` (compile-only GXIRLIST1 TSV batch)
 - `--server-start`, `--server-stop`
 - `--info`, `--profile`, `--version`
 

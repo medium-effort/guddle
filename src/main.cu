@@ -14,6 +14,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <errno.h>
 #include <cstdio>
 #include <cstdlib>
@@ -81,6 +82,8 @@ struct CliOpts {
     std::string out_dir;
     std::string emit_archive;
     std::string from_ir;
+    std::string from_ir_list;
+    std::string from_ir_status;
     std::string builtin_inc = resolve_builtin_inc();
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
@@ -170,7 +173,9 @@ static void print_usage(FILE* fp) {
         "  -o <file>              Output file (default: the first source file's name with .exe)\n"
         "  -c                     Only compile to object files, do not link\n"
         "  --outdir <dir>         Only compile, and write the object files into <dir>\n"
-"  --from-ir <bundle>     Compile a direct C++ IrOp bundle (opt-in)\n"
+        "  --from-ir <bundle>     Compile a direct C++ IrOp bundle (opt-in)\n"
+        "  --from-ir-list <file>  Compile a GXIRLIST1 manifest of direct C++ IrOp bundles\n"
+        "  --from-ir-status <file> Per-item TSV status output for --from-ir-list\n"
         "  -I<dir>, -isystem <d>  Add a header folder\n"
         "  -idirafter <dir>       Add a header folder that is searched last\n"
         "  -D<name[=value]>       Define a macro\n"
@@ -218,6 +223,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
         else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
         else if (a == "--from-ir" && i + 1 < argc) { opt.from_ir = argv[++i]; }
+        else if (a == "--from-ir-list" && i + 1 < argc) { opt.from_ir_list = argv[++i]; }
+        else if (a == "--from-ir-status" && i + 1 < argc) { opt.from_ir_status = argv[++i]; }
         else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
         else if (a == "--profile") { opt.profile = true; }
 #ifndef GPU2EXE_ARCH_D_ONLY
@@ -268,8 +275,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     plat_fwd_slashes(opt.out_dir);
     plat_fwd_slashes(opt.emit_archive);
     plat_fwd_slashes(opt.from_ir);
+    plat_fwd_slashes(opt.from_ir_list);
+    plat_fwd_slashes(opt.from_ir_status);
 #endif
-    return !opt.from_ir.empty() || !opt.inputs.empty() || (!opt.link_inputs.empty() && !opt.compile_only);
+    return !opt.from_ir.empty() || !opt.from_ir_list.empty() || !opt.from_ir_status.empty() ||
+           !opt.inputs.empty() || (!opt.link_inputs.empty() && !opt.compile_only);
 }
 
 // ============================================================
@@ -1217,7 +1227,8 @@ static std::string pack_request(const CliOpts& o) {
     put(b, ::getcwd(cwd, sizeof(cwd)) ? cwd : "");
     for (const char* k : FORWARDED_ENV) { const char* v = getenv(k); put(b, v ? v : ""); }
     for (const auto* v : {&o.inputs, &o.inc_dirs, &o.after_inc_dirs, &o.defines, &o.force_includes}) put(b, *v);
-    for (const auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc, &o.from_ir}) put(b, *v);
+    for (const auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc, &o.from_ir,
+                          &o.from_ir_list, &o.from_ir_status}) put(b, *v);
     for (long long v : {(long long)o.arch, (long long)o.batch_size, (long long)o.profile, (long long)o.compile_only,
                         (long long)o.nostdinc, (long long)o.is_c11, (long long)o.compile_flags}) put(b, std::to_string(v));
     return b;
@@ -1227,7 +1238,8 @@ static bool unpack_request(const std::string& b, CliOpts& o) {
     const std::string cwd = r.str();
     for (const char* k : FORWARDED_ENV) ::setenv(k, r.str().c_str(), 1);
     for (auto* v : {&o.inputs, &o.inc_dirs, &o.after_inc_dirs, &o.defines, &o.force_includes}) *v = r.list();
-    for (auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc, &o.from_ir}) *v = r.str();
+    for (auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc, &o.from_ir,
+                    &o.from_ir_list, &o.from_ir_status}) *v = r.str();
     o.arch = (GpuArchMode)r.num();
     o.batch_size = (uint32_t)r.num();
     o.profile = r.num() != 0;
@@ -1301,7 +1313,9 @@ static void warm_up(DaemonState& state) {
 }
 
 static bool from_ir_compile_only(const CliOpts& opt);
+static bool validate_from_ir_list_opts(const CliOpts& opt, std::string& err);
 static int run_from_ir_local(const CliOpts& opt, DaemonState* daemon);
+static int run_from_ir_list_local(const CliOpts& opt, DaemonState* daemon);
 
 static int run_background_process(unsigned long long idle_ms = 0) {
     for (int i = 0; i < 2; i++) {
@@ -1321,7 +1335,15 @@ static int run_background_process(unsigned long long idle_ms = 0) {
         CliOpts opt;
         int code = 1;
         if (unpack_request(request, opt)) {
-            if (!opt.from_ir.empty()) {
+            if (!opt.from_ir_list.empty() || !opt.from_ir_status.empty()) {
+                std::string verr;
+                if (validate_from_ir_list_opts(opt, verr)) {
+                    code = run_from_ir_list_local(opt, &state);
+                } else {
+                    fprintf(stderr, "gpu2exe: %s\n", verr.c_str());
+                    code = 1;
+                }
+            } else if (!opt.from_ir.empty()) {
                 if (from_ir_compile_only(opt) && opt.emit_archive.empty()) {
                     code = run_from_ir_local(opt, &state);
                 } else {
@@ -1478,6 +1500,242 @@ static int run_from_ir_local(const CliOpts& opt, DaemonState* daemon) {
     return rc;
 }
 
+struct FromIrListEntry {
+    uint32_t index = 0;
+    std::string object;
+    std::string bundle;
+};
+
+static bool validate_from_ir_list_opts(const CliOpts& opt, std::string& err) {
+    if (opt.from_ir_list.empty()) {
+        if (!opt.from_ir_status.empty()) {
+            err = "--from-ir-status requires --from-ir-list";
+            return false;
+        }
+        return true;
+    }
+    if (!opt.from_ir.empty()) {
+        err = "--from-ir-list cannot be combined with --from-ir";
+        return false;
+    }
+    if (!opt.inputs.empty() || !opt.link_inputs.empty() || !opt.link_flags.empty()) {
+        err = "--from-ir-list is compile-only and cannot be combined with inputs or link options";
+        return false;
+    }
+    if (!opt.out_file.empty() || !opt.out_dir.empty() || !opt.emit_archive.empty()) {
+        err = "--from-ir-list is compile-only and cannot be combined with -o, --outdir or --emit-archive";
+        return false;
+    }
+    if (opt.from_ir_status.empty()) {
+        err = "--from-ir-list requires --from-ir-status <path>";
+        return false;
+    }
+    return true;
+}
+
+static bool parse_manifest_index(const std::string& field, uint32_t& out) {
+    if (field.empty() || field.size() > 10) return false;
+    unsigned long long value = 0;
+    for (char c : field) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10ULL + (unsigned long long)(c - '0');
+        if (value > 0xFFFFFFFFULL) return false;
+    }
+    out = (uint32_t)value;
+    return true;
+}
+
+static bool load_from_ir_manifest(const std::string& path, std::vector<FromIrListEntry>& entries,
+                                  std::string& err) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        err = "from-ir-list: cannot open " + path;
+        return false;
+    }
+    std::string line;
+    bool header_seen = false;
+    int line_no = 0;
+    std::set<uint32_t> seen;
+    while (std::getline(in, line)) {
+        line_no++;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!header_seen && line.size() >= 3 &&
+            (unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) {
+            line.erase(0, 3);
+        }
+        if (line.size() > 65536) {
+            err = "from-ir-list: line " + std::to_string(line_no) + " is too long";
+            return false;
+        }
+        if (line.empty()) continue;
+        if (!header_seen) {
+            if (line != "GXIRLIST1") {
+                err = "from-ir-list: expected GXIRLIST1 header";
+                return false;
+            }
+            header_seen = true;
+            continue;
+        }
+        if (entries.size() >= 4096) {
+            err = "from-ir-list: too many entries";
+            return false;
+        }
+        std::vector<std::string> fields;
+        size_t pos = 0;
+        while (true) {
+            size_t tab = line.find('\t', pos);
+            if (tab == std::string::npos) {
+                fields.push_back(line.substr(pos));
+                break;
+            }
+            fields.push_back(line.substr(pos, tab - pos));
+            pos = tab + 1;
+        }
+        if (fields.size() != 3) {
+            err = "from-ir-list: line " + std::to_string(line_no) + " needs 3 tab-separated fields";
+            return false;
+        }
+        uint32_t index = 0;
+        if (!parse_manifest_index(fields[0], index)) {
+            err = "from-ir-list: bad index on line " + std::to_string(line_no);
+            return false;
+        }
+        if (fields[1].empty() || fields[2].empty() ||
+            fields[1].find('\r') != std::string::npos || fields[2].find('\r') != std::string::npos) {
+            err = "from-ir-list: bad path on line " + std::to_string(line_no);
+            return false;
+        }
+        if (!seen.insert(index).second) {
+            err = "from-ir-list: duplicate index " + std::to_string(index);
+            return false;
+        }
+        FromIrListEntry entry;
+        entry.index = index;
+        entry.object = fields[1];
+        entry.bundle = fields[2];
+#if defined(_WIN32)
+        plat_fwd_slashes(entry.object);
+        plat_fwd_slashes(entry.bundle);
+#endif
+        entries.push_back(entry);
+    }
+    if (!in.eof() && in.fail()) {
+        err = "from-ir-list: read error in " + path;
+        return false;
+    }
+    if (!header_seen) {
+        err = "from-ir-list: missing GXIRLIST1 header";
+        return false;
+    }
+    if (entries.empty()) {
+        err = "from-ir-list: no entries in " + path;
+        return false;
+    }
+    return true;
+}
+
+static std::string escape_from_ir_status_field(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (char c : text) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '\t') out += "\\t";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\n') out += "\\n";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static bool is_cuda_from_ir_error(const std::string& err) {
+    return err.rfind("ir-bundle: CUDA ", 0) == 0;
+}
+
+static void ensure_output_parent(const std::string& path) {
+    std::filesystem::path p(path);
+    if (!p.has_parent_path()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+}
+
+static int run_from_ir_list_local(const CliOpts& opt, DaemonState* daemon) {
+    std::vector<FromIrListEntry> entries;
+    std::string err;
+    if (!load_from_ir_manifest(opt.from_ir_list, entries, err)) {
+        fprintf(stderr, "gpu2exe: %s\n", err.c_str());
+        return 1;
+    }
+    std::ofstream status(opt.from_ir_status, std::ios::binary | std::ios::trunc);
+    if (!status) {
+        fprintf(stderr, "gpu2exe: cannot write %s\n", opt.from_ir_status.c_str());
+        return 1;
+    }
+    if (daemon) daemon->prepare_from_ir();
+    IrBundleWorkspace local_workspace;
+    IrBundleWorkspace* workspace = daemon ? &daemon->ir_workspace : &local_workspace;
+    auto append_status = [&](const FromIrListEntry& entry, bool ok, long long elapsed_ms,
+                             const std::string& text) -> bool {
+        status << entry.index << '\t' << (ok ? "ok" : "fail") << '\t' << elapsed_ms << '\t';
+        if (ok) status << text;
+        else status << escape_from_ir_status_field(text);
+        status << '\n';
+        status.flush();
+        return status.good();
+    };
+    int overall = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const FromIrListEntry& entry = entries[i];
+        auto started = std::chrono::steady_clock::now();
+        std::vector<uint8_t> elf;
+        std::vector<uint8_t> coff;
+        std::string item_err;
+        bool ok = false;
+        if (!ir_bundle_compile_file(entry.bundle, elf, item_err, workspace)) {
+            ok = false;
+        } else if (!host_coff::elf_to_coff(elf.data(), elf.size(), coff, item_err)) {
+            ok = false;
+        } else {
+            ensure_output_parent(entry.object);
+            if (!write_bin_file(entry.object, coff)) {
+                item_err = "cannot write " + entry.object;
+            } else {
+                ok = true;
+            }
+        }
+        long long elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started).count();
+        if (elapsed_ms < 0) elapsed_ms = 0;
+        if (ok) {
+            if (!append_status(entry, true, elapsed_ms, entry.object)) {
+                fprintf(stderr, "gpu2exe: cannot write %s\n", opt.from_ir_status.c_str());
+                return 1;
+            }
+        } else {
+            if (item_err.empty()) item_err = "from-ir failed";
+            fprintf(stderr, "gpu2exe: %s\n", item_err.c_str());
+            overall = 1;
+            if (!append_status(entry, false, elapsed_ms, item_err)) {
+                fprintf(stderr, "gpu2exe: cannot write %s\n", opt.from_ir_status.c_str());
+                return 1;
+            }
+            if (is_cuda_from_ir_error(item_err)) {
+                for (size_t j = i + 1; j < entries.size(); ++j) {
+                    if (!append_status(entries[j], false, 0, item_err)) {
+                        fprintf(stderr, "gpu2exe: cannot write %s\n", opt.from_ir_status.c_str());
+                        return 1;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (!status) {
+        fprintf(stderr, "gpu2exe: cannot write %s\n", opt.from_ir_status.c_str());
+        return 1;
+    }
+    return overall;
+}
+
 static bool from_ir_server_disabled() {
     const char* raw = getenv("GPU2EXE_SERVER");
     if (!raw) return false;
@@ -1491,13 +1749,25 @@ static bool from_ir_server_disabled() {
     return v == "0" || v == "false" || v == "off" || v == "no" || v == "disable" || v == "disabled";
 }
 
+static constexpr unsigned long long kAutoServerIdleMs = 2ULL * 60ULL * 1000ULL;
+
+static int run_from_ir_list(const CliOpts& opt) {
+    if (!from_ir_server_disabled()) {
+        int rc = 0;
+        if (compile_in_background(opt, rc, nullptr)) return rc;
+        if (host_server::start_auto(kAutoServerIdleMs)) {
+            if (compile_in_background(opt, rc, nullptr)) return rc;
+        }
+    }
+    return run_from_ir_list_local(opt, nullptr);
+}
+
 static int run_from_ir(const CliOpts& opt) {
     if (from_ir_compile_only(opt) && opt.emit_archive.empty() && !from_ir_server_disabled()) {
         int rc = 0;
         if (compile_in_background(opt, rc, nullptr)) return rc;
         // No resident server answered: start one quietly with a short idle timeout
         // so repeated direct-IR calls reuse it and VRAM is released soon afterwards.
-        constexpr unsigned long long kAutoServerIdleMs = 2ULL * 60ULL * 1000ULL;
         if (host_server::start_auto(kAutoServerIdleMs)) {
             if (compile_in_background(opt, rc, nullptr)) return rc;
         }
@@ -1554,7 +1824,18 @@ int main(int argc, char** argv) {
         const std::string h = bundled_headers(resolve_builtin_inc());
         if (!h.empty()) opt.after_inc_dirs.push_back(h);
     }
-    const int rc = !opt.from_ir.empty() ? run_from_ir(opt) : run_compile_and_link(opt);
+    std::string opt_err;
+    int rc = 0;
+    if (!validate_from_ir_list_opts(opt, opt_err)) {
+        fprintf(stderr, "gpu2exe: %s\n", opt_err.c_str());
+        rc = 1;
+    } else if (!opt.from_ir_list.empty()) {
+        rc = run_from_ir_list(opt);
+    } else if (!opt.from_ir.empty()) {
+        rc = run_from_ir(opt);
+    } else {
+        rc = run_compile_and_link(opt);
+    }
     fflush(stdout);
     fflush(stderr);
     _exit(rc); // skips the slow shutdown of CUDA

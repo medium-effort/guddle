@@ -537,15 +537,16 @@ bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_o
 
     IrBundleWorkspace::Impl local_impl;
     IrBundleWorkspace::Impl* ws = &local_impl;
-    if (workspace) {
-        if (!workspace->impl) {
-            workspace->impl = new (std::nothrow) IrBundleWorkspace::Impl();
-            if (!workspace->impl) { err = "ir-bundle: out of memory"; return false; }
-        }
-        ws = workspace->impl;
-    } else {
+    if (!workspace || !workspace->impl) {
         cudaError_t ce = cudaFree(0);
         if (ce != cudaSuccess) { err = std::string("ir-bundle: CUDA init failed: ") + cudaGetErrorString(ce); return false; }
+        if (workspace) {
+            workspace->impl = new (std::nothrow) IrBundleWorkspace::Impl();
+            if (!workspace->impl) { err = "ir-bundle: out of memory"; return false; }
+            ws = workspace->impl;
+        }
+    } else {
+        ws = workspace->impl;
     }
     IrOp*& d_ops = ws->d_ops; FuncJob*& d_jobs = ws->d_jobs; IrFuncMeta*& d_meta = ws->d_meta;
     uint32_t*& d_scratch = ws->d_scratch; uint32_t*& d_next = ws->d_next; uint32_t*& d_ir2b = ws->d_ir2b;
