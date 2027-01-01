@@ -376,11 +376,11 @@ struct Front {
         }
         const std::string main_file = marks.empty() ? std::string() : (marks[0].pos == 0 ? marks[0].name : file);
         std::vector<Tok> host_tok;
-        if (!m.cpu && !marks.empty()) host_tok = m.read(h.tok, (size_t)h.ntok + 2);
+        if (!m.cpu && !marks.empty()) host_tok = m.read(h.tok, (size_t)h.ntok + 1);
         auto tok_file = [&](u32 tok) -> const std::string* {
             if (marks.empty()) return nullptr;
             if (m.cpu) {
-                if (tok >= h.ntok) return nullptr;
+                if (tok > h.ntok) return nullptr;
             } else {
                 if (tok >= host_tok.size()) return nullptr;
             }
