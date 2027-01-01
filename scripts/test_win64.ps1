@@ -60,6 +60,7 @@ foreach ($a in $kinds) { foreach ($b in $kinds) {
 } }
 if ($failed) { Write-Host "$failed combination(s) failed"; exit 1 }
 Write-Host "calling convention: all combinations passed"
+$exe = Join-Path $root "build\$ExeName.exe"
 if ($Headers -and -not $MsvcOnly) {
     foreach ($t in "inline", "lookalike", "decimals", "align", "lang") {
         & $exe -c -idirafter $Headers "$src\$t.c" -o "$out\$t.obj"
