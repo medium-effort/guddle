@@ -148,6 +148,50 @@ def main():
         rc, out = run(d, "--profile", "hello.c", "-o", "hello.exe")
         check("is not used after stopping", rc == 0 and not used_background(out), out)
         check("stopping twice is fine", run(d, "--server-stop")[0] == 0)
+
+        # Compile-only --from-ir uses the resident server and falls back to a local process.
+        layout = toolchain_paths.artifact_names()
+        front_cpu = ROOT / "build" / layout["front_cpu"]
+        if front_cpu.is_file():
+            ir_dir = d / "from_ir"
+            ir_dir.mkdir()
+            (ir_dir / "simple.i").write_text("int main() { return 7; }\n", encoding="utf-8")
+            bundle = ir_dir / "simple.gxir"
+            fr = subprocess.run([str(front_cpu), "--cpu", "--export-all", "--ir-bundle", str(bundle),
+                                 str(ir_dir / "simple.i")], cwd=str(d), capture_output=True, text=True, timeout=60)
+            check("from-ir bundle builds", fr.returncode == 0 and bundle.is_file(), fr.stdout + fr.stderr)
+            cold_obj = ir_dir / "cold.obj"
+            rc, out = run(d, "-c", "--from-ir", str(bundle), "-o", str(cold_obj))
+            check("from-ir works locally without a server", rc == 0 and cold_obj.is_file(), out)
+            check("server starts for from-ir", run(d, "--server-start")[0] == 0)
+            warm_obj = ir_dir / "warm.obj"
+            warm2_obj = ir_dir / "warm2.obj"
+            rc, out = run(d, "-c", "--from-ir", str(bundle), "-o", str(warm_obj))
+            rc2, out2 = run(d, "-c", "--from-ir", str(bundle), "-o", str(warm2_obj))
+            check("from-ir runs twice through server", rc == 0 and rc2 == 0 and warm_obj.is_file() and warm2_obj.is_file(),
+                  out + out2)
+            prog_ok = True
+            detail = ""
+            for tag, obj in (("cold", cold_obj), ("warm", warm_obj), ("warm2", warm2_obj)):
+                exe = ir_dir / f"{tag}.exe"
+                lrc, lout = run(d, str(obj), "-o", str(exe))
+                if lrc != 0 or not exe.is_file():
+                    prog_ok = False
+                    detail += f"{tag} link rc={lrc} {lout}\n"
+                    continue
+                rrc = exit_code(ir_dir, f"{tag}.exe")
+                if rrc != 7:
+                    prog_ok = False
+                    detail += f"{tag} run rc={rrc}\n"
+            check("from-ir local and server objects behave identically", prog_ok, detail)
+            rc, out = run(d, "hello.c", "-o", "pre_ir.exe")
+            rc2, out2 = run(d, "-c", "--from-ir", str(bundle), "-o", str(ir_dir / "after_normal.obj"))
+            check("from-ir works after a normal server compile", rc == 0 and rc2 == 0 and (ir_dir / "after_normal.obj").is_file(),
+                  out + out2)
+            check("server stops for from-ir fallback", run(d, "--server-stop")[0] == 0)
+            fb_obj = ir_dir / "fallback.obj"
+            rc, out = run(d, "-c", "--from-ir", str(bundle), "-o", str(fb_obj))
+            check("from-ir falls back locally when stopped", rc == 0 and fb_obj.is_file(), out)
     check("temporary files are removed", not set(temp.glob("gpu2exe_*")) - before, set(temp.glob("gpu2exe_*")) - before)
     shutil.rmtree(temp, ignore_errors=True)
 
