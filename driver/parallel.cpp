@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -38,11 +40,31 @@ namespace {
 
 constexpr size_t kPchEmitMaxParallel = 4;
 constexpr long long kPchEmitMemUnitMb = 512;
+constexpr double kMemBudgetFraction = 0.70;
+constexpr long long kMemBudgetCushionMb = 512;
+constexpr long long kMemBudgetMinMb = 128;
+constexpr long long kGpuWorkReserveMb = 512;
+constexpr double kMemBackoffMaxWaitS = 30.0;
+constexpr long long kPchEmitLowHeadroomMb = 6144;
+constexpr int kPchEmitLowHeadroomLimit = 2;
 
 long long pch_emit_reserve_mb(const std::string& prefix) {
     double mb = (static_cast<double>(prefix.size()) / (1024.0 * 1024.0)) * 110.0;
     long long value = static_cast<long long>(mb);
     return std::max(300LL, value);
+}
+
+long long env_mem_budget_mb() {
+    std::string raw = trim_copy(getenv_str("GPU2EXE_MEM_BUDGET_MB"));
+    if (raw.empty()) return -1;
+    char* end = nullptr;
+    double value = std::strtod(raw.c_str(), &end);
+    if (end == raw.c_str() || value <= 0.0 || !std::isfinite(value)) return -1;
+    return std::max(kMemBudgetMinMb, static_cast<long long>(value));
+}
+
+bool is_memory_pressure_reason(const std::string& reason) {
+    return reason == "front_oom" || reason == "front_crash" || reason == "gpu2exe_oom";
 }
 
 struct Item {
@@ -243,7 +265,8 @@ public:
 
     int run() {
         profile_enabled_ = env_is_truthy("GPU2EXE_DRIVER_PROFILE") ||
-                           env_is_truthy("GPU2EXE_DRIVER_PROFILE_PCH");
+                           env_is_truthy("GPU2EXE_DRIVER_PROFILE_PCH") ||
+                           env_is_truthy("GPU2EXE_DRIVER_PROFILE_MEM");
         profile_start_ = perf_counter();
         profile_log("run_start");
         jobs_ = std::max(1, opts_.jobs);
@@ -258,8 +281,21 @@ public:
         cache_enabled_ = cache_ != nullptr && cache_->enabled();
         route_cache_ = std::make_unique<NegativeRouteCache>(opts_, tools_, normalized_flags_,
                                                             show_includes_);
-        long long avail_start = available_memory_mb();
-        mem_budget_ = avail_start < 0 ? -1 : std::max(512LL, static_cast<long long>(avail_start * 0.85));
+        mem_override_mb_ = env_mem_budget_mb();
+        avail_start_mb_ = available_memory_mb();
+        if (mem_override_mb_ > 0) {
+            mem_budget_ = std::max(kMemBudgetMinMb, mem_override_mb_);
+        } else if (avail_start_mb_ < 0) {
+            mem_budget_ = -1;
+        } else {
+            mem_budget_ = std::max(
+                512LL, static_cast<long long>(avail_start_mb_ * kMemBudgetFraction) -
+                           kMemBudgetCushionMb);
+        }
+        profile_log("mem_budget avail_mb=" + std::to_string(avail_start_mb_) +
+                    " budget_mb=" + std::to_string(mem_budget_) +
+                    " override_mb=" + std::to_string(mem_override_mb_) +
+                    " fraction=0.70 cushion_mb=" + std::to_string(kMemBudgetCushionMb));
 
         for (size_t idx = 0; idx < sources_.size(); ++idx) {
             const std::string& source = sources_[idx];
@@ -390,6 +426,12 @@ public:
             throw;
         }
         profile_log("workers_idle rc=" + std::to_string(overall_rc_.load()));
+        profile_log("mem_stats acquires=" + std::to_string(mem_acquires_) +
+                    " waits=" + std::to_string(mem_waits_) +
+                    " timeouts=" + std::to_string(mem_timeouts_) +
+                    " backoffs=" + std::to_string(mem_backoffs_) +
+                    " backoff_timeouts=" + std::to_string(mem_backoff_timeouts_) +
+                    " peak_reserved_mb=" + std::to_string(mem_peak_reserved_));
         cleanup();
         profile_log("cleanup_done");
         return overall_rc_.load();
@@ -411,33 +453,124 @@ private:
         bool got_ = false;
     };
 
+    long long current_memory_limit_mb() const {
+        if (mem_override_mb_ > 0) {
+            return std::max(kMemBudgetMinMb, mem_override_mb_);
+        }
+        long long avail = available_memory_mb();
+        if (avail < 0) return -1;
+        return std::max(512LL, static_cast<long long>(avail * kMemBudgetFraction) -
+                                   kMemBudgetCushionMb);
+    }
+
     void acquire_memory(long long mb, double max_wait, long long& out_mb, bool& got) {
         out_mb = 0;
         got = false;
-        if (mem_budget_ < 0) return;
-        long long clamped = std::max(128LL, std::min(mb, std::max(256LL, mem_budget_)));
-        double deadline = perf_counter() + max_wait;
-        std::unique_lock<std::mutex> lock(mem_mu_);
-        bool ok = false;
-        while (mem_reserved_ + clamped > mem_budget_) {
-            if (perf_counter() >= deadline) {
-                ok = false;
-                break;
+        long long limit = current_memory_limit_mb();
+        if (limit < 0) return;
+        double start = perf_counter();
+        double deadline = start + max_wait;
+        bool waited = false;
+        bool timed_out = false;
+        long long clamped = 0;
+        long long reserved_after = 0;
+        {
+            std::unique_lock<std::mutex> lock(mem_mu_);
+            while (true) {
+                limit = current_memory_limit_mb();
+                if (limit < 0) {
+                    got = true;
+                    clamped = 0;
+                    out_mb = 0;
+                    break;
+                }
+                clamped = std::max(kMemBudgetMinMb, std::min(mb, limit));
+                if (mem_reserved_ + clamped <= limit) {
+                    mem_reserved_ += clamped;
+                    if (mem_reserved_ > mem_peak_reserved_) {
+                        mem_peak_reserved_ = mem_reserved_;
+                    }
+                    mem_acquires_++;
+                    got = true;
+                    out_mb = clamped;
+                    reserved_after = mem_reserved_;
+                    break;
+                }
+                waited = true;
+                if (perf_counter() >= deadline) {
+                    timed_out = true;
+                    mem_timeouts_++;
+                    reserved_after = mem_reserved_;
+                    break;
+                }
+                mem_cv_.wait_for(lock, std::chrono::milliseconds(100));
             }
-            mem_cv_.wait_for(lock, std::chrono::milliseconds(100));
+            if (waited) mem_waits_++;
         }
-        if (mem_reserved_ + clamped <= mem_budget_) ok = true;
-        if (ok) {
-            mem_reserved_ += clamped;
-            got = true;
-            out_mb = clamped;
+        double elapsed = perf_counter() - start;
+        std::string limit_text = limit < 0 ? std::string("none") : std::to_string(limit);
+        if (got && clamped > 0) {
+            profile_log("mem_slot event=acquire mb=" + std::to_string(clamped) +
+                        " reserved=" + std::to_string(reserved_after) +
+                        " limit=" + limit_text + " wait_s=" + fmt_seconds(elapsed));
+        } else if (timed_out || waited) {
+            profile_log("mem_slot event=" + std::string(timed_out ? "timeout" : "wait") +
+                        " mb=" + std::to_string(clamped) +
+                        " reserved=" + std::to_string(reserved_after) +
+                        " limit=" + limit_text + " wait_s=" + fmt_seconds(elapsed));
         }
     }
 
     void release_memory(long long mb) {
-        std::lock_guard<std::mutex> lock(mem_mu_);
-        mem_reserved_ -= mb;
-        mem_cv_.notify_all();
+        long long remaining = 0;
+        {
+            std::lock_guard<std::mutex> lock(mem_mu_);
+            mem_reserved_ -= mb;
+            remaining = mem_reserved_;
+            mem_cv_.notify_all();
+        }
+        if (mb > 0) {
+            profile_log("mem_slot event=release mb=" + std::to_string(mb) +
+                        " reserved=" + std::to_string(remaining));
+        }
+    }
+
+    double wait_for_memory_headroom(long long mb, const char* context,
+                                    double max_wait = kMemBackoffMaxWaitS) {
+        double start = perf_counter();
+        double deadline = start + max_wait;
+        bool timed_out = false;
+        bool waited = false;
+        long long reserved_now = 0;
+        long long limit_now = -1;
+        {
+            std::unique_lock<std::mutex> lock(mem_mu_);
+            while (true) {
+                limit_now = current_memory_limit_mb();
+                if (limit_now < 0) break;
+                long long need = std::max(kMemBudgetMinMb, std::min(mb, limit_now));
+                reserved_now = mem_reserved_;
+                if (reserved_now + need <= limit_now) break;
+                waited = true;
+                if (perf_counter() >= deadline) {
+                    timed_out = true;
+                    break;
+                }
+                mem_cv_.wait_for(lock, std::chrono::milliseconds(50));
+            }
+            mem_backoffs_++;
+            if (timed_out) mem_backoff_timeouts_++;
+        }
+        double elapsed = perf_counter() - start;
+        profile_log("mem_backoff context=" + std::string(context) +
+                    " mb=" + std::to_string(mb) +
+                    " wait_s=" + fmt_seconds(elapsed) +
+                    " waited=" + (waited ? "1" : "0") +
+                    " timed_out=" + (timed_out ? "1" : "0") +
+                    " reserved=" + std::to_string(reserved_now) +
+                    " limit=" + (limit_now < 0 ? std::string("none")
+                                               : std::to_string(limit_now)));
+        return elapsed;
     }
 
     static long long safe_file_size(const std::string& path) {
@@ -694,6 +827,9 @@ private:
             set_failure(1);
             cleanup_item(item);
             return;
+        }
+        if (is_memory_pressure_reason(reason)) {
+            wait_for_memory_headroom(500, "cl_fallback");
         }
         prepare_obj(obj_abs);
         std::vector<std::string> cmd = tool_command(*tools_.cl);
@@ -1118,10 +1254,13 @@ private:
                 bool bundle_ok = file_exists(item->bundle) && file_size(item->bundle) > 0;
                 if (!pch_path.empty() && (result.timed_out || result.rc != 0 || !bundle_ok)) {
                     used_pch = false;
-                    record.set("pch_fallback",
-                               JsonValue::make_string(
-                                   classify_front_failure(result, item->bundle, true)));
+                    std::string pch_reason =
+                        classify_front_failure(result, item->bundle, true);
+                    record.set("pch_fallback", JsonValue::make_string(pch_reason));
                     remove_file(item->bundle);
+                    if (is_memory_pressure_reason(pch_reason)) {
+                        wait_for_memory_headroom(reserve, "pch_retry");
+                    }
                     cmd = front_ir_command(ir_front, use_gpu_front, item->bundle, item->pre, "");
                     {
                         MemorySlot slot(*this, reserve);
@@ -1204,10 +1343,13 @@ private:
                 bool c_ok = file_exists(item->c) && file_size(item->c) > 0;
                 if (!pch_path.empty() && (result.timed_out || result.rc != 0 || !c_ok)) {
                     used_pch = false;
-                    record.set("pch_fallback",
-                               JsonValue::make_string(
-                                   classify_front_failure(result, item->c, false)));
+                    std::string pch_reason =
+                        classify_front_failure(result, item->c, false);
+                    record.set("pch_fallback", JsonValue::make_string(pch_reason));
                     remove_file(item->c);
+                    if (is_memory_pressure_reason(pch_reason)) {
+                        wait_for_memory_headroom(reserve, "pch_retry");
+                    }
                     cmd = front_c_command(*tools_.front, false, item->pre, item->c, "");
                     {
                         MemorySlot slot(*this, reserve);
@@ -1321,7 +1463,11 @@ private:
         for (const auto& it : items) cmd.push_back(it->gpu_src);
         for (const std::string& flag : items[0]->extra_flags) cmd.push_back(flag);
         double batch_start = perf_counter();
-        out.result = run_gpu_tool(*tools_.gpu2exe, cmd, *opts_.gpu_timeout, opts_.guard, root_);
+        {
+            MemorySlot slot(*this, kGpuWorkReserveMb);
+            out.result = run_gpu_tool(*tools_.gpu2exe, cmd, *opts_.gpu_timeout, opts_.guard,
+                                      root_);
+        }
         profile_log("gpu_batch items=" + std::to_string(items.size()) +
                     " seconds=" + fmt_seconds(perf_counter() - batch_start) +
                     " rc=" + std::to_string(out.result.rc));
@@ -1431,8 +1577,12 @@ private:
         cmd.push_back(item->bundle);
         cmd.push_back("-o");
         cmd.push_back(item->gpu_obj);
-        RunResult result = run_gpu_tool(*tools_.gpu2exe, cmd, *opts_.gpu_timeout, opts_.guard,
-                                        root_);
+        RunResult result;
+        {
+            MemorySlot slot(*this, kGpuWorkReserveMb);
+            result = run_gpu_tool(*tools_.gpu2exe, cmd, *opts_.gpu_timeout, opts_.guard,
+                                  root_);
+        }
         double gpu_s = round3(result.seconds);
         auto verdict = classify_gpu_failure(result, item->gpu_obj);
         if (!verdict.first.empty()) {
@@ -1806,14 +1956,29 @@ private:
             front_fp = pch_front_fingerprint(*tools_.front);
             int emit_workers = static_cast<int>(
                 std::min({static_cast<size_t>(jobs_), kPchEmitMaxParallel, requests.size()}));
+            long long emit_cap_mem = -1;
+            long long headroom_cap = -1;
             if (mem_budget_ >= 0) {
                 long long cap = std::max(1LL, mem_budget_ / kPchEmitMemUnitMb);
-                emit_workers = static_cast<int>(std::min<long long>(emit_workers, cap));
+                long long safe_cap =
+                    std::max(1LL, (mem_budget_ - kMemBudgetCushionMb) / 1024);
+                emit_cap_mem = std::min(cap, safe_cap);
+                emit_workers = static_cast<int>(
+                    std::min<long long>(emit_workers, emit_cap_mem));
+                long long headroom_mb =
+                    mem_override_mb_ > 0 ? mem_override_mb_ : avail_start_mb_;
+                if (headroom_mb >= 0 && headroom_mb < kPchEmitLowHeadroomMb) {
+                    emit_workers = std::min(emit_workers, kPchEmitLowHeadroomLimit);
+                    headroom_cap = kPchEmitLowHeadroomLimit;
+                }
             }
             emit_workers = std::max(1, emit_workers);
             profile_log("pch_emit_start workers=" + std::to_string(emit_workers) +
                         " requests=" + std::to_string(requests.size()) +
-                        " mem_budget_mb=" + std::to_string(mem_budget_));
+                        " mem_budget_mb=" + std::to_string(mem_budget_) +
+                        " avail_mb=" + std::to_string(avail_start_mb_) +
+                        " cap_mem=" + std::to_string(emit_cap_mem) +
+                        " headroom_cap=" + std::to_string(headroom_cap));
             auto emit_one = [&](const PchRequest& request) {
                 PchAttempt attempt;
                 double emit_start = perf_counter();
@@ -2005,6 +2170,14 @@ private:
     std::condition_variable mem_cv_;
     long long mem_reserved_ = 0;
     long long mem_budget_ = -1;
+    long long mem_override_mb_ = -1;
+    long long avail_start_mb_ = -1;
+    long long mem_peak_reserved_ = 0;
+    long long mem_acquires_ = 0;
+    long long mem_waits_ = 0;
+    long long mem_timeouts_ = 0;
+    long long mem_backoffs_ = 0;
+    long long mem_backoff_timeouts_ = 0;
 
     std::unique_ptr<ThreadPool> pool_;
     std::thread gpu_thread_;

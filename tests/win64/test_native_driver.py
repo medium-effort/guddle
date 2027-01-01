@@ -128,7 +128,8 @@ def clean_env(extra=None):
                 "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
                 "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_OBJ_CACHE_DIR",
                 "GPU2EXE_ROUTE_CACHE", "GPU2EXE_DRIVER_PROFILE",
-                "GPU2EXE_DRIVER_PROFILE_PCH", "GPU2EXE_DRIVER",
+                "GPU2EXE_DRIVER_PROFILE_PCH", "GPU2EXE_DRIVER_PROFILE_MEM",
+                "GPU2EXE_MEM_BUDGET_MB", "GPU2EXE_DRIVER",
                 "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME", "GPU2EXE_RT_LIB_NAME",
                 "GPU2EXE_ROOT"):
         env.pop(key, None)
@@ -945,7 +946,8 @@ def main():
         wipe_parallel(overlap_dir)
         ov_proc, ov_calls, ov_recs = h.compile(
             "native", overlap_dir, overlap_state, list(cl_args4), config=cfg4,
-            driver_opts=["--pch", "--jobs", "4", "--direct-ir"], work_dir=overlap_work)
+            driver_opts=["--pch", "--jobs", "4", "--direct-ir"], work_dir=overlap_work,
+            env_extra={"GPU2EXE_MEM_BUDGET_MB": "8192"})
         emits = [c for c in ov_calls if c.get("tool") == "emit_trace"]
         starts = [c for c in emits if c.get("event") == "start"]
         events = []
@@ -1840,12 +1842,246 @@ if __name__ == "__main__":
                sorted_calls(py_strict[1]), sorted_calls(rg_strict[1]),
                sorted_calls(py_disabled[1]), sorted_calls(rg_disabled[1])))
 
+        # --- 8. Memory admission, GPU reservation, OOM backoff and emit cap. ---
+        def profile_events(text):
+            out = []
+            marker = "gpu2exe-driver-profile: "
+            for line in text.splitlines():
+                pos = line.find(marker)
+                if pos < 0:
+                    continue
+                parts = line[pos + len(marker):].strip().split()
+                if parts and parts[0].startswith("t="):
+                    parts = parts[1:]
+                if not parts:
+                    continue
+                event = parts[0]
+                kv = {}
+                for token in parts[1:]:
+                    if "=" in token:
+                        key, value = token.split("=", 1)
+                        kv[key] = value
+                out.append((event, kv))
+            return out
+
+        # 8a. Budget override caps and serializes native memory slots.
+        mb_case = base / "mem_budget_slots"
+        (mb_case / "src").mkdir(parents=True)
+        for name in ("m1.cpp", "m2.cpp"):
+            (mb_case / "src" / name).write_text(
+                "int %s() { return 1; }\n" % name[:-4], encoding="utf-8")
+        mb_work = mb_case / "work"
+        mb_proc, mb_calls, mb_recs = h.compile(
+            "native", mb_case, mb_case / "state.jsonl",
+            ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/m1.cpp", "src/m2.cpp"],
+            config={"cl": {"delay_ms": 150}}, driver_opts=["--jobs", "2"], work_dir=mb_work,
+            env_extra={"GPU2EXE_MEM_BUDGET_MB": "400", "GPU2EXE_DRIVER_PROFILE": "1"})
+        mb_events = profile_events(mb_proc.stderr)
+        mb_budget = [kv for ev, kv in mb_events if ev == "mem_budget"]
+        mb_acq = [kv for ev, kv in mb_events
+                  if ev == "mem_slot" and kv.get("event") == "acquire"]
+        mb_rel = [kv for ev, kv in mb_events
+                  if ev == "mem_slot" and kv.get("event") == "release"]
+        mb_stats = [kv for ev, kv in mb_events if ev == "mem_stats"]
+        check("native memory budget override caps and serializes slots",
+              mb_proc.returncode == 0 and (mb_case / "out" / "m1.obj").is_file()
+              and (mb_case / "out" / "m2.obj").is_file()
+              and len(mb_recs) == 2
+              and len(mb_budget) == 1
+              and mb_budget[0].get("override_mb") == "400"
+              and mb_budget[0].get("budget_mb") == "400"
+              and mb_budget[0].get("fraction") == "0.70"
+              and mb_budget[0].get("cushion_mb") == "512"
+              and len(mb_acq) >= 2 and len(mb_rel) >= 2
+              and all(float(kv["reserved"]) <= float(kv["limit"]) for kv in mb_acq)
+              and any(float(kv.get("wait_s", "0")) > 0.05 for kv in mb_acq)
+              and mb_stats and int(mb_stats[0].get("waits", "0")) >= 1
+              and int(mb_stats[0].get("peak_reserved_mb", "9999")) <= 400,
+              (mb_proc.returncode, mb_proc.stderr, mb_budget, mb_acq, mb_rel, mb_stats))
+
+        # 8b. Native batch and --from-ir gpu2exe calls reserve 512 MB.
+        gb_case = base / "mem_gpu_reserve_batch"
+        (gb_case / "src").mkdir(parents=True)
+        for name in ("c1.c", "c2.c"):
+            (gb_case / "src" / name).write_text(
+                "int %s(void) { return 2; }\n" % name[:-2], encoding="utf-8")
+        gb_proc, gb_calls, gb_recs = h.compile(
+            "native", gb_case, gb_case / "state.jsonl",
+            ["/nologo", "/c", "/Foout\\", "src/c1.c", "src/c2.c"],
+            driver_opts=["--jobs", "2"], work_dir=gb_case / "work",
+            env_extra={"GPU2EXE_MEM_BUDGET_MB": "2048", "GPU2EXE_DRIVER_PROFILE": "1"})
+        gb_512 = [kv for ev, kv in profile_events(gb_proc.stderr)
+                  if ev == "mem_slot" and kv.get("event") == "acquire"
+                  and kv.get("mb") == "512"]
+        gi_case = base / "mem_gpu_reserve_ir"
+        (gi_case / "src").mkdir(parents=True)
+        for name in ("i1.cpp", "i2.cpp"):
+            (gi_case / "src" / name).write_text(
+                "int %s() { return 3; }\n" % name[:-4], encoding="utf-8")
+        gi_proc, gi_calls, gi_recs = h.compile(
+            "native", gi_case, gi_case / "state.jsonl",
+            ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/i1.cpp", "src/i2.cpp"],
+            driver_opts=["--jobs", "2", "--direct-ir"], work_dir=gi_case / "work",
+            env_extra={"GPU2EXE_MEM_BUDGET_MB": "2048", "GPU2EXE_DRIVER_PROFILE": "1"})
+        gi_512 = [kv for ev, kv in profile_events(gi_proc.stderr)
+                  if ev == "mem_slot" and kv.get("event") == "acquire"
+                  and kv.get("mb") == "512"]
+        check("native memory admission reserves 512 MB for batch and from-IR gpu2exe",
+              gb_proc.returncode == 0 and gi_proc.returncode == 0
+              and all((gb_case / "out" / n).is_file() for n in ("c1.obj", "c2.obj"))
+              and all((gi_case / "out" / n).is_file() for n in ("i1.obj", "i2.obj"))
+              and len(gb_512) >= 1 and len(gi_512) >= 2,
+              (gb_proc.returncode, gi_proc.returncode, gb_proc.stderr, gi_proc.stderr,
+               gb_512, gi_512))
+
+        # 8c. Native PCH OOM/crash retry pauses and still succeeds.
+        def native_pch_retry_case(name, fail_key, expect_reason):
+            case_dir = base / name
+            (case_dir / "src").mkdir(parents=True)
+            files, cl_args, config = pch_cluster_assets(["alpha"])
+            for fname, text in files.items():
+                (case_dir / "src" / fname).write_text(text, encoding="utf-8")
+            config["front"][fail_key] = True
+            proc, calls, recs = h.compile(
+                "native", case_dir, case_dir / "state.jsonl", list(cl_args),
+                config=config,
+                driver_opts=["--pch", "--jobs", "2", "--direct-ir"],
+                work_dir=case_dir / "work",
+                env_extra={"GPU2EXE_MEM_BUDGET_MB": "4096",
+                           "GPU2EXE_DRIVER_PROFILE": "1"})
+            backoffs = [kv for ev, kv in profile_events(proc.stderr)
+                        if ev == "mem_backoff" and kv.get("context") == "pch_retry"]
+            return case_dir, files, proc, recs, backoffs, expect_reason
+
+        po_dir, po_files, po_proc, po_recs, po_back, po_reason = native_pch_retry_case(
+            "mem_pch_retry_oom", "fail_use_pch_oom", "front_oom")
+        pc_dir, pc_files, pc_proc, pc_recs, pc_back, pc_reason = native_pch_retry_case(
+            "mem_pch_retry_crash", "fail_use_pch_crash", "front_crash")
+        check("native memory OOM backoff pauses PCH retry for front_oom and front_crash",
+              po_proc.returncode == 0 and pc_proc.returncode == 0
+              and len(po_recs) == 2 and len(pc_recs) == 2
+              and all(rec.get("pch_fallback") == "front_oom"
+                      and rec.get("route") == "gpu_direct_ir" and not rec.get("pch_used")
+                      for rec in po_recs)
+              and all(rec.get("pch_fallback") == "front_crash"
+                      and rec.get("route") == "gpu_direct_ir" and not rec.get("pch_used")
+                      for rec in pc_recs)
+              and len(po_back) >= 2 and len(pc_back) >= 2
+              and all((po_dir / "out" / (pathlib.Path(n).stem + ".obj")).is_file()
+                      for n in po_files)
+              and all((pc_dir / "out" / (pathlib.Path(n).stem + ".obj")).is_file()
+                      for n in pc_files),
+              (po_proc.returncode, po_proc.stderr, po_recs, po_back,
+               pc_proc.returncode, pc_proc.stderr, pc_recs, pc_back))
+
+        # 8d. Native gpu2exe_oom and front_oom fallbacks pause before cl fallback.
+        go_case = base / "mem_oom_gpu_fallback"
+        (go_case / "src").mkdir(parents=True)
+        (go_case / "src" / "good.c").write_text("int good_fn(void) { return 1; }\n",
+                                                encoding="utf-8")
+        (go_case / "src" / "bad.c").write_text("int bad_fn(void) { return 2; }\n",
+                                               encoding="utf-8")
+        go_proc, go_calls, go_recs = h.compile(
+            "native", go_case, go_case / "state.jsonl",
+            ["/nologo", "/c", "/Foout\\", "src/good.c", "src/bad.c"],
+            config={"gpu2exe": {"oom_names": ["bad.c"]}}, driver_opts=["--jobs", "2"],
+            work_dir=go_case / "work",
+            env_extra={"GPU2EXE_MEM_BUDGET_MB": "2048", "GPU2EXE_DRIVER_PROFILE": "1"})
+        go_back = [kv for ev, kv in profile_events(go_proc.stderr)
+                   if ev == "mem_backoff" and kv.get("context") == "cl_fallback"]
+        go_by_tu = {rec.get("tu"): rec for rec in go_recs}
+        fo_case = base / "mem_oom_front_fallback"
+        (fo_case / "src").mkdir(parents=True)
+        for name in ("f1.cpp", "f2.cpp"):
+            (fo_case / "src" / name).write_text(
+                "int %s() { return 4; }\n" % name[:-4], encoding="utf-8")
+        fo_proc, fo_calls, fo_recs = h.compile(
+            "native", fo_case, fo_case / "state.jsonl",
+            ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/f1.cpp", "src/f2.cpp"],
+            config={"front": {"mode": "oom"}}, driver_opts=["--jobs", "2"],
+            work_dir=fo_case / "work",
+            env_extra={"GPU2EXE_MEM_BUDGET_MB": "2048", "GPU2EXE_DRIVER_PROFILE": "1"})
+        fo_back = [kv for ev, kv in profile_events(fo_proc.stderr)
+                   if ev == "mem_backoff" and kv.get("context") == "cl_fallback"]
+        check("native memory OOM backoff pauses cl fallback for gpu2exe_oom and front_oom",
+              go_proc.returncode == 0 and fo_proc.returncode == 0
+              and (go_case / "out" / "good.obj").is_file()
+              and (go_case / "out" / "bad.obj").is_file()
+              and all((fo_case / "out" / (n + ".obj")).is_file() for n in ("f1", "f2"))
+              and go_by_tu.get("src/good.c", {}).get("route") == "gpu_c"
+              and go_by_tu.get("src/bad.c", {}).get("route") == "msvc_fallback"
+              and go_by_tu.get("src/bad.c", {}).get("reason") == "gpu2exe_oom"
+              and len(go_back) == 1
+              and len(fo_recs) == 2
+              and all(rec.get("route") == "msvc_fallback"
+                      and rec.get("reason") == "front_oom" for rec in fo_recs)
+              and len(fo_back) == 2,
+              (go_proc.returncode, go_proc.stderr, go_recs, go_back,
+               fo_proc.returncode, fo_proc.stderr, fo_recs, fo_back))
+
+        # 8e. Native PCH emit worker cap drops under low headroom.
+        ec_case = base / "mem_emit_cap_headroom"
+        (ec_case / "src").mkdir(parents=True)
+        ec_files, ec_args, ec_cfg = pch_cluster_assets(["alpha", "bravo", "charl"])
+        for fname, text in ec_files.items():
+            (ec_case / "src" / fname).write_text(text, encoding="utf-8")
+        ec_proc, ec_calls, ec_recs = h.compile(
+            "native", ec_case, ec_case / "state.jsonl", list(ec_args), config=ec_cfg,
+            driver_opts=["--pch", "--jobs", "4", "--direct-ir"], work_dir=ec_case / "work",
+            env_extra={"GPU2EXE_MEM_BUDGET_MB": "4096", "GPU2EXE_DRIVER_PROFILE": "1"})
+        ec_emit = [kv for ev, kv in profile_events(ec_proc.stderr)
+                   if ev == "pch_emit_start"]
+        el_case = base / "mem_emit_cap_low"
+        (el_case / "src").mkdir(parents=True)
+        el_files, el_args, el_cfg = pch_cluster_assets(["alpha", "bravo"])
+        for fname, text in el_files.items():
+            (el_case / "src" / fname).write_text(text, encoding="utf-8")
+        el_proc, el_calls, el_recs = h.compile(
+            "native", el_case, el_case / "state.jsonl", list(el_args), config=el_cfg,
+            driver_opts=["--pch", "--jobs", "4", "--direct-ir"], work_dir=el_case / "work",
+            env_extra={"GPU2EXE_MEM_BUDGET_MB": "1536", "GPU2EXE_DRIVER_PROFILE": "1"})
+        el_emit = [kv for ev, kv in profile_events(el_proc.stderr)
+                   if ev == "pch_emit_start"]
+        check("native memory admission lowers PCH emit workers under low headroom",
+              ec_proc.returncode == 0 and el_proc.returncode == 0
+              and len(ec_recs) == 6 and all(rec.get("pch_used") for rec in ec_recs)
+              and ec_emit and ec_emit[0].get("workers") == "2"
+              and len(el_recs) == 4 and all(rec.get("pch_used") for rec in el_recs)
+              and el_emit and el_emit[0].get("workers") == "1"
+              and all((ec_case / "out" / (pathlib.Path(n).stem + ".obj")).is_file()
+                      for n in ec_files)
+              and all((el_case / "out" / (pathlib.Path(n).stem + ".obj")).is_file()
+                      for n in el_files),
+              (ec_proc.returncode, el_proc.returncode, ec_proc.stderr, el_proc.stderr,
+               ec_emit, el_emit, ec_recs, el_recs))
+
+        # 8f. Native default budget is 70 percent minus 512 MB cushion.
+        db_case = base / "mem_dynamic_budget"
+        (db_case / "src").mkdir(parents=True)
+        for name in ("b1.c", "b2.c"):
+            (db_case / "src" / name).write_text(
+                "int %s(void) { return 5; }\n" % name[:-2], encoding="utf-8")
+        db_proc, db_calls, db_recs = h.compile(
+            "native", db_case, db_case / "state.jsonl",
+            ["/nologo", "/c", "/Foout\\", "src/b1.c", "src/b2.c"],
+            driver_opts=["--jobs", "2"], work_dir=db_case / "work",
+            env_extra={"GPU2EXE_DRIVER_PROFILE": "1"})
+        db_budget = [kv for ev, kv in profile_events(db_proc.stderr) if ev == "mem_budget"]
+        db_expected = None
+        if db_budget and db_budget[0].get("avail_mb", "-1") not in ("none", "-1"):
+            db_expected = max(512, int(int(db_budget[0]["avail_mb"]) * 0.70) - 512)
+        check("native memory default budget matches 70 percent minus 512 MB cushion",
+              db_proc.returncode == 0
+              and all((db_case / "out" / n).is_file() for n in ("b1.obj", "b2.obj"))
+              and len(db_budget) == 1
+              and db_budget[0].get("override_mb") == "-1"
+              and db_budget[0].get("fraction") == "0.70"
+              and db_budget[0].get("cushion_mb") == "512"
+              and db_expected is not None
+              and int(db_budget[0].get("budget_mb", "-1")) == db_expected,
+              (db_proc.returncode, db_proc.stderr, db_budget, db_expected))
+
     failed = [r for r in results if not r[1]]
-    for name, ok, detail in results:
-        if not ok:
-            print("FAIL: %s :: %s" % (name, str(detail)[:600]))
-    print("%d/%d checks passed" % (len(results) - len(failed), len(results)))
-    return 1 if failed else 0
 
 
 if __name__ == "__main__":

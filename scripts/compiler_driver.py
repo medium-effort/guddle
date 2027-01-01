@@ -62,6 +62,15 @@ normalized flags, mode and toolchain fingerprints. A later matching TU is
 routed straight to the normal cl.exe fallback, skipping repeated GPU attempts
 while still compiling the original source with MSVC.
 
+Memory admission (multi-source parallel path): tool processes reserve memory
+from a pool derived from available commit memory at 70 percent minus a 512 MB
+cushion; the limit is re-clamped at each acquisition against current free
+commit. GPU2EXE_MEM_BUDGET_MB overrides the automatic limit for testing or
+explicit control. Direct-IR and batch gpu2exe calls reserve 512 MB. After a
+front_oom, front_crash or gpu2exe_oom failure, PCH retry and cl fallback wait
+for memory headroom before starting. GPU2EXE_DRIVER_PROFILE=1 logs memory
+budget, slot and backoff events as gpu2exe-driver-profile lines.
+
 Optional heterogeneous CPU+GPU work-stealing (--work-steal or --cpu-steal,
 default off): when multi-source --jobs workers are idle, they can claim
 large/heavy GPU-pending TUs from the shared queue and compile them with cl.exe
@@ -2510,6 +2519,32 @@ def available_memory_mb():
         return None
 
 
+MEM_BUDGET_FRACTION = 0.70
+MEM_BUDGET_CUSHION_MB = 512
+MEM_BUDGET_MIN_MB = 128
+GPU_WORK_RESERVE_MB = 512
+MEM_PRESSURE_REASONS = ("front_oom", "front_crash", "gpu2exe_oom")
+MEM_BACKOFF_MAX_WAIT_S = 30.0
+PCH_EMIT_LOW_HEADROOM_MB = 6144
+PCH_EMIT_LOW_HEADROOM_LIMIT = 2
+
+
+def _parse_mem_budget_mb(env):
+    raw = (env or {}).get("GPU2EXE_MEM_BUDGET_MB")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    return max(MEM_BUDGET_MIN_MB, int(value))
+
+
 def _driver_gpu_stem(path):
     p = str(path).replace("\\", "/")
     start = p.rfind("/") + 1
@@ -2570,34 +2605,148 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
     overall_rc = [0]
     seq = [0]
     batch_dirs = []
+    profile_enabled = str(env.get("GPU2EXE_DRIVER_PROFILE", "")).strip().lower() in (
+        "1", "true", "yes", "on")
+    profile_start = time.perf_counter()
+
+    def mem_profile(message):
+        if not profile_enabled:
+            return
+        with print_lock:
+            sys.stderr.write("gpu2exe-driver-profile: t=%.4f %s\n" % (
+                time.perf_counter() - profile_start, message))
+            sys.stderr.flush()
+
     mem_cond = threading.Condition()
     mem_reserved = [0]
-    avail_start = available_memory_mb()
-    mem_budget = None if avail_start is None else max(512, int(avail_start * 0.85))
+    mem_override_mb = _parse_mem_budget_mb(env)
+    avail_start_mb = available_memory_mb()
+    mem_stats = {
+        "acquires": 0, "waits": 0, "timeouts": 0,
+        "backoffs": 0, "backoff_timeouts": 0, "peak": 0,
+    }
+
+    def current_mem_limit_mb():
+        if mem_override_mb is not None:
+            return max(MEM_BUDGET_MIN_MB, int(mem_override_mb))
+        avail = available_memory_mb()
+        if avail is None:
+            return None
+        return max(512, int(avail * MEM_BUDGET_FRACTION) - MEM_BUDGET_CUSHION_MB)
+
+    if mem_override_mb is not None:
+        mem_budget = max(MEM_BUDGET_MIN_MB, int(mem_override_mb))
+    elif avail_start_mb is None:
+        mem_budget = None
+    else:
+        mem_budget = max(
+            512, int(avail_start_mb * MEM_BUDGET_FRACTION) - MEM_BUDGET_CUSHION_MB)
+    mem_profile(
+        "mem_budget avail_mb=%s budget_mb=%s override_mb=%s fraction=%.2f cushion_mb=%d"
+        % (
+            "none" if avail_start_mb is None else str(avail_start_mb),
+            "none" if mem_budget is None else str(mem_budget),
+            "none" if mem_override_mb is None else str(mem_override_mb),
+            MEM_BUDGET_FRACTION,
+            MEM_BUDGET_CUSHION_MB,
+        )
+    )
+
+    def memory_pressure_reason(reason):
+        return reason in MEM_PRESSURE_REASONS
 
     @contextlib.contextmanager
     def memory_slot(mb, max_wait=60.0):
-        if mem_budget is None:
-            yield
-            return
-        mb = max(128, min(int(mb), max(256, mem_budget)))
+        start = time.perf_counter()
+        deadline = start + max_wait
         got = False
-        deadline = time.perf_counter() + max_wait
+        clamped = 0
+        waited = False
+        limit = current_mem_limit_mb()
+        reserved_after = 0
         with mem_cond:
-            while mem_reserved[0] + mb > mem_budget:
+            while True:
+                limit = current_mem_limit_mb()
+                if limit is None:
+                    got = True
+                    clamped = 0
+                    break
+                clamped = max(MEM_BUDGET_MIN_MB, min(int(mb), limit))
+                if mem_reserved[0] + clamped <= limit:
+                    mem_reserved[0] += clamped
+                    got = True
+                    if mem_reserved[0] > mem_stats["peak"]:
+                        mem_stats["peak"] = mem_reserved[0]
+                    mem_stats["acquires"] += 1
+                    reserved_after = mem_reserved[0]
+                    break
+                waited = True
                 if time.perf_counter() >= deadline:
+                    mem_stats["timeouts"] += 1
+                    reserved_after = mem_reserved[0]
                     break
                 mem_cond.wait(0.1)
-            else:
-                mem_reserved[0] += mb
-                got = True
+        elapsed = time.perf_counter() - start
+        if waited:
+            mem_stats["waits"] += 1
+        if got and clamped > 0:
+            mem_profile(
+                "mem_slot event=acquire mb=%d reserved=%d limit=%s wait_s=%.3f"
+                % (clamped, reserved_after, "none" if limit is None else str(limit), elapsed)
+            )
+        elif waited:
+            mem_profile(
+                "mem_slot event=timeout mb=%d reserved=%d limit=%s wait_s=%.3f"
+                % (clamped, reserved_after, "none" if limit is None else str(limit), elapsed)
+            )
         try:
             yield
         finally:
-            if got:
+            if got and clamped > 0:
                 with mem_cond:
-                    mem_reserved[0] -= mb
+                    mem_reserved[0] -= clamped
+                    remaining = mem_reserved[0]
                     mem_cond.notify_all()
+                mem_profile("mem_slot event=release mb=%d reserved=%d" % (clamped, remaining))
+
+    def wait_for_memory_headroom(mb, context, max_wait=MEM_BACKOFF_MAX_WAIT_S):
+        start = time.perf_counter()
+        deadline = start + max_wait
+        timed_out = False
+        waited = False
+        reserved_now = 0
+        limit_now = None
+        with mem_cond:
+            while True:
+                limit_now = current_mem_limit_mb()
+                if limit_now is None:
+                    break
+                need = max(MEM_BUDGET_MIN_MB, min(int(mb), limit_now))
+                reserved_now = mem_reserved[0]
+                if reserved_now + need <= limit_now:
+                    break
+                waited = True
+                if time.perf_counter() >= deadline:
+                    timed_out = True
+                    break
+                mem_cond.wait(0.05)
+        elapsed = time.perf_counter() - start
+        mem_stats["backoffs"] += 1
+        if timed_out:
+            mem_stats["backoff_timeouts"] += 1
+        mem_profile(
+            "mem_backoff context=%s mb=%d wait_s=%.3f waited=%d timed_out=%d reserved=%d limit=%s"
+            % (
+                context,
+                int(mb),
+                elapsed,
+                int(waited),
+                int(timed_out),
+                reserved_now,
+                "none" if limit_now is None else str(limit_now),
+            )
+        )
+        return elapsed
 
     def lock_print(message, stream=None):
         with print_lock:
@@ -2774,6 +2923,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             set_failure(1)
             cleanup_item(item)
             return
+        if memory_pressure_reason(reason):
+            wait_for_memory_headroom(500, "cl_fallback")
         prepare_obj(obj_abs)
         cmd = tool_command(cl_path) + ["/nologo", "/c"] + normalized_flags
         if show_includes:
@@ -3101,6 +3252,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                 pre_mb = max(0.1, os.path.getsize(pre_path) / (1024 * 1024))
             except OSError:
                 pre_mb = 4.0
+            front_reserve = max(300, int(pre_mb * 110))
             if not use_gpu_front and front_path is None:
                 gpu_fail_reason = "front_missing"
                 gpu_fail_log = "front.cpu.exe not found"
@@ -3109,19 +3261,22 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                 pch_path = item.get("pch_path") if not use_gpu_front else None
                 used_pch = bool(pch_path)
                 cmd = front_ir_command(ir_front, use_gpu_front, bundle_path, pre_path, pch_path)
-                with memory_slot(max(300, int(pre_mb * 110))):
+                with memory_slot(front_reserve):
                     result = run_front_tool(ir_front, use_gpu_front, cmd, opts, env)
                 item["front_seconds"] = item.get("front_seconds", 0.0) + result["seconds"]
                 bundle_ok = os.path.isfile(bundle_path) and os.path.getsize(bundle_path) > 0
                 if pch_path and (result["timed_out"] or result["rc"] != 0 or not bundle_ok):
                     used_pch = False
-                    record["pch_fallback"] = classify_front_failure(result, bundle_path, direct_ir=True)
+                    pch_reason = classify_front_failure(result, bundle_path, direct_ir=True)
+                    record["pch_fallback"] = pch_reason
                     try:
                         os.unlink(bundle_path)
                     except OSError:
                         pass
+                    if memory_pressure_reason(pch_reason):
+                        wait_for_memory_headroom(front_reserve, "pch_retry")
                     cmd = front_ir_command(ir_front, use_gpu_front, bundle_path, pre_path, None)
-                    with memory_slot(max(300, int(pre_mb * 110))):
+                    with memory_slot(front_reserve):
                         result = run_front_tool(ir_front, use_gpu_front, cmd, opts, env)
                     item["front_seconds"] += result["seconds"]
                     bundle_ok = os.path.isfile(bundle_path) and os.path.getsize(bundle_path) > 0
@@ -3150,7 +3305,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     return
             elif use_gpu_front:
                 cmd = front_c_command(front_gpu_path, True, pre_path, c_path)
-                with memory_slot(max(300, int(pre_mb * 110))):
+                with memory_slot(front_reserve):
                     result = run_front_tool(front_gpu_path, True, cmd, opts, env)
                 item["front_seconds"] = result["seconds"]
                 c_ok = os.path.isfile(c_path) and os.path.getsize(c_path) > 0
@@ -3181,19 +3336,22 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                 pch_path = item.get("pch_path")
                 used_pch = bool(pch_path)
                 cmd = front_c_command(front_path, False, pre_path, c_path, pch_path)
-                with memory_slot(max(300, int(pre_mb * 110))):
+                with memory_slot(front_reserve):
                     result = run_tool(cmd, opts["front_timeout"], env=env)
                 item["front_seconds"] = item.get("front_seconds", 0.0) + result["seconds"]
                 c_ok = os.path.isfile(c_path) and os.path.getsize(c_path) > 0
                 if pch_path and (result["timed_out"] or result["rc"] != 0 or not c_ok):
                     used_pch = False
-                    record["pch_fallback"] = classify_front_failure(result, c_path)
+                    pch_reason = classify_front_failure(result, c_path)
+                    record["pch_fallback"] = pch_reason
                     try:
                         os.unlink(c_path)
                     except OSError:
                         pass
+                    if memory_pressure_reason(pch_reason):
+                        wait_for_memory_headroom(front_reserve, "pch_retry")
                     cmd = front_c_command(front_path, False, pre_path, c_path, None)
-                    with memory_slot(max(300, int(pre_mb * 110))):
+                    with memory_slot(front_reserve):
                         result = run_tool(cmd, opts["front_timeout"], env=env)
                     item["front_seconds"] += result["seconds"]
                     c_ok = os.path.isfile(c_path) and os.path.getsize(c_path) > 0
@@ -3264,7 +3422,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         cmd = (tool_command(gpu_path) + ["-c", "--outdir", d]
                + [str(it["gpu_src"]) for it in items]
                + list(items[0]["extra_flags"]))
-        result = run_gpu_tool(gpu_path, cmd, opts["gpu_timeout"], opts, env)
+        with memory_slot(GPU_WORK_RESERVE_MB):
+            result = run_gpu_tool(gpu_path, cmd, opts["gpu_timeout"], opts, env)
         return d, outpaths, result
 
     def fail_gpu_item_submit(item, reason, log, gpu2exe_seconds):
@@ -3333,7 +3492,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         cmd = tool_command(gpu_path) + [
             "-c", "--from-ir", item["bundle"], "-o", item["gpu_obj"],
         ]
-        result = run_gpu_tool(gpu_path, cmd, opts["gpu_timeout"], opts, env)
+        with memory_slot(GPU_WORK_RESERVE_MB):
+            result = run_gpu_tool(gpu_path, cmd, opts["gpu_timeout"], opts, env)
         gpu_s = round(result["seconds"], 3)
         reason, log = classify_gpu_failure(result, item["gpu_obj"])
         if reason:
@@ -3623,12 +3783,31 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                         if requests and pch_tmp_root is not None:
                             front_fp = pch_front_fingerprint(front_path)
                             emit_workers = min(jobs, PCH_EMIT_MAX_PARALLEL, len(requests))
+                            emit_cap_mem = None
+                            headroom_cap = None
                             if mem_budget is not None:
-                                emit_workers = min(
-                                    emit_workers,
-                                    max(1, mem_budget // PCH_EMIT_MEM_UNIT_MB),
-                                )
+                                emit_cap_mem = max(
+                                    1, (mem_budget - MEM_BUDGET_CUSHION_MB) // 1024)
+                                emit_workers = min(emit_workers, emit_cap_mem)
+                                headroom_mb = (mem_override_mb if mem_override_mb is not None
+                                               else avail_start_mb)
+                                if (headroom_mb is not None and
+                                        headroom_mb < PCH_EMIT_LOW_HEADROOM_MB):
+                                    emit_workers = min(
+                                        emit_workers, PCH_EMIT_LOW_HEADROOM_LIMIT)
+                                    headroom_cap = PCH_EMIT_LOW_HEADROOM_LIMIT
                             emit_workers = max(1, emit_workers)
+                            mem_profile(
+                                "pch_emit_start workers=%d requests=%d mem_budget_mb=%s avail_mb=%s cap_mem=%s headroom_cap=%s"
+                                % (
+                                    emit_workers,
+                                    len(requests),
+                                    "none" if mem_budget is None else str(mem_budget),
+                                    "none" if avail_start_mb is None else str(avail_start_mb),
+                                    "none" if emit_cap_mem is None else str(emit_cap_mem),
+                                    "none" if headroom_cap is None else str(headroom_cap),
+                                )
+                            )
 
                             def emit_one(plan_idx, prefix, reserve_mb):
                                 meta = {}
@@ -3787,6 +3966,17 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         shutil.rmtree(batch_root, ignore_errors=True)
         if pch_tmp_root:
             shutil.rmtree(pch_tmp_root, ignore_errors=True)
+        mem_profile(
+            "mem_stats acquires=%d waits=%d timeouts=%d backoffs=%d backoff_timeouts=%d peak_reserved_mb=%d"
+            % (
+                mem_stats["acquires"],
+                mem_stats["waits"],
+                mem_stats["timeouts"],
+                mem_stats["backoffs"],
+                mem_stats["backoff_timeouts"],
+                mem_stats["peak"],
+            )
+        )
     return overall_rc[0]
 
 

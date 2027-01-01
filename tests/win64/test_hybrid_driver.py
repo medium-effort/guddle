@@ -101,9 +101,23 @@ def main():
         except ValueError:
             cfg = {}
     mode = (cfg.get(name) or {}).get("mode", "ok")
+    delay_ms = float((cfg.get(name) or {}).get("delay_ms", 0) or 0)
+    if delay_ms > 0:
+        time.sleep(delay_ms / 1000.0)
 
     if name == "gpu2exe":
         gcfg = cfg.get(name) or {}
+        oom_names = [str(x).lower() for x in gcfg.get("oom_names", [])]
+        if oom_names:
+            bad_oom = None
+            for arg in argv:
+                if pathlib.Path(arg).name.lower() in oom_names:
+                    bad_oom = arg
+                    break
+            if bad_oom is not None:
+                where = os.path.abspath(bad_oom).replace("\\", "/")
+                sys.stderr.write("gpu2exe: error: %s: fake out of memory\n" % where)
+                return 1
         if mode == "fail_simd":
             sys.stderr.write("error: does not support SSE/AVX intrinsics\n")
             return 1
@@ -176,6 +190,9 @@ def main():
         if mode == "ir_gap":
             sys.stderr.write("ir-bundle: 2 lowering gap(s), 0 validation error(s)\n")
             return 1
+        if mode == "oom":
+            sys.stderr.write("out of memory\n")
+            return 9
         if "--emit-pch" in argv:
             out = argv[argv.index("--emit-pch") + 1]
             inp = argv[-1]
@@ -218,6 +235,11 @@ def main():
                 record.update({"event": "end", "ts": time.time(), "rc": 0})
                 append_log(log_path, record)
             return 0
+        if "--use-pch" in argv and fcfg.get("fail_use_pch_oom"):
+            sys.stderr.write("out of memory\n")
+            return 9
+        if "--use-pch" in argv and fcfg.get("fail_use_pch_crash"):
+            return -1073741819
         if "--use-pch" in argv and fcfg.get("fail_use_pch"):
             sys.stderr.write("pch: fake use failure\n")
             return 1
@@ -330,7 +352,8 @@ class Harness:
                     "GPU2EXE_GUARD_HELD", "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME",
                     "GPU2EXE_RT_LIB_NAME", "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
                     "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_ROUTE_CACHE", "GPU2EXE_DRIVER",
-                    "GPU2EXE_DRIVER_PROFILE", "GPU2EXE_DRIVER_PROFILE_PCH"):
+                    "GPU2EXE_DRIVER_PROFILE", "GPU2EXE_DRIVER_PROFILE_PCH",
+                    "GPU2EXE_DRIVER_PROFILE_MEM", "GPU2EXE_MEM_BUDGET_MB"):
             env.pop(key, None)
         # These tests exercise the Python reference/oracle driver explicitly.
         env["GPU2EXE_DRIVER"] = "python"
@@ -1517,7 +1540,8 @@ def main():
         state = base / "pch_parallel_9.jsonl"
         r = h.compile(work, state,
                       ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", *sources],
-                      cfg, driver_opts=["--jobs", "4", "--pch", "--direct-ir"])
+                      cfg, driver_opts=["--jobs", "4", "--pch", "--direct-ir"],
+                      env_extra={"GPU2EXE_MEM_BUDGET_MB": "8192"})
         front = h.calls("front")
         emit = [c for c in front if "--emit-pch" in c["argv"]]
         use = [c for c in front if "--use-pch" in c["argv"]]
@@ -1646,7 +1670,8 @@ def main():
             r = h.compile(work, state,
                           ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", *sources],
                           cfg, driver_opts=["--jobs", str(job_count), "--pch", "--direct-ir",
-                                            "--work-dir", str(cache_dir)])
+                                            "--work-dir", str(cache_dir)],
+                          env_extra={"GPU2EXE_MEM_BUDGET_MB": "8192"})
             front = h.calls("front")
             emit = [c for c in front if "--emit-pch" in c["argv"]]
             traces = h.calls("emit_trace")
@@ -2145,6 +2170,254 @@ def main():
               and rec2.get("route_cache_hit") is True,
               (r.returncode, r2.returncode, r.stderr, r2.stderr, cl1, front1, gpu1,
                cl2, front2, gpu2, rec1, rec2))
+
+        # 48. Memory admission, GPU reservation, OOM backoff and emit cap.
+        def profile_events(text):
+            out = []
+            marker = "gpu2exe-driver-profile: "
+            for line in text.splitlines():
+                pos = line.find(marker)
+                if pos < 0:
+                    continue
+                parts = line[pos + len(marker):].strip().split()
+                if parts and parts[0].startswith("t="):
+                    parts = parts[1:]
+                if not parts:
+                    continue
+                event = parts[0]
+                kv = {}
+                for token in parts[1:]:
+                    if "=" in token:
+                        key, value = token.split("=", 1)
+                        kv[key] = value
+                out.append((event, kv))
+            return out
+
+        # 48a. Budget override caps slots and serializes overlapping tool work.
+        work = make_work(base, "mem_budget_slots")
+        for name in ("m1.cpp", "m2.cpp"):
+            (work / name).write_text("int %s() { return 1; }\n" % name[:-4], encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "mem_budget_slots.jsonl"
+        cfg_slots = {"cl": {"delay_ms": 150}}
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       "m1.cpp", "m2.cpp"], cfg_slots, driver_opts=["--jobs", "2"],
+                      env_extra={"GPU2EXE_MEM_BUDGET_MB": "400",
+                                 "GPU2EXE_DRIVER_PROFILE": "1"})
+        evs = profile_events(r.stderr)
+        budget_evs = [kv for ev, kv in evs if ev == "mem_budget"]
+        acq = [kv for ev, kv in evs if ev == "mem_slot" and kv.get("event") == "acquire"]
+        rel = [kv for ev, kv in evs if ev == "mem_slot" and kv.get("event") == "release"]
+        stats = [kv for ev, kv in evs if ev == "mem_stats"]
+        check("memory budget override caps and serializes slots",
+              r.returncode == 0
+              and all((outdir / (n + ".obj")).is_file() for n in ("m1", "m2"))
+              and len(budget_evs) == 1
+              and budget_evs[0].get("override_mb") == "400"
+              and budget_evs[0].get("budget_mb") == "400"
+              and budget_evs[0].get("fraction") == "0.70"
+              and budget_evs[0].get("cushion_mb") == "512"
+              and len(acq) >= 2 and len(rel) >= 2
+              and all(float(kv["reserved"]) <= float(kv["limit"]) for kv in acq)
+              and any(float(kv.get("wait_s", "0")) > 0.05 for kv in acq)
+              and stats and int(stats[0].get("waits", "0")) >= 1
+              and int(stats[0].get("peak_reserved_mb", "9999")) <= 400,
+              (r.returncode, r.stderr, budget_evs, acq, rel, stats))
+
+        # 48b. gpu2exe batch and --from-ir calls reserve 512 MB.
+        work = make_work(base, "mem_gpu_reserve")
+        for name in ("c1.c", "c2.c"):
+            (work / name).write_text("int %s(void) { return 2; }\n" % name[:-2], encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "mem_gpu_reserve_batch.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "c1.c", "c2.c"], {},
+                      driver_opts=["--jobs", "2"],
+                      env_extra={"GPU2EXE_MEM_BUDGET_MB": "2048",
+                                 "GPU2EXE_DRIVER_PROFILE": "1"})
+        evs = profile_events(r.stderr)
+        batch_512 = [kv for ev, kv in evs
+                     if ev == "mem_slot" and kv.get("event") == "acquire"
+                     and kv.get("mb") == "512"]
+        work2 = make_work(base, "mem_gpu_reserve_ir")
+        for name in ("i1.cpp", "i2.cpp"):
+            (work2 / name).write_text("int %s() { return 3; }\n" % name[:-4], encoding="utf-8")
+        outdir2 = work2 / "objs"
+        outdir2.mkdir()
+        state2 = base / "mem_gpu_reserve_ir.jsonl"
+        r2 = h.compile(work2, state2,
+                       ["/nologo", "/c", "/Fo" + str(outdir2) + "/", "/std:c++20",
+                        "i1.cpp", "i2.cpp"], {},
+                       driver_opts=["--jobs", "2", "--direct-ir"],
+                       env_extra={"GPU2EXE_MEM_BUDGET_MB": "2048",
+                                  "GPU2EXE_DRIVER_PROFILE": "1"})
+        evs2 = profile_events(r2.stderr)
+        ir_512 = [kv for ev, kv in evs2
+                  if ev == "mem_slot" and kv.get("event") == "acquire"
+                  and kv.get("mb") == "512"]
+        check("memory admission reserves 512 MB for batch and from-IR gpu2exe",
+              r.returncode == 0 and r2.returncode == 0
+              and all((outdir / (n + ".obj")).is_file() for n in ("c1", "c2"))
+              and all((outdir2 / (n + ".obj")).is_file() for n in ("i1", "i2"))
+              and len(batch_512) >= 1 and len(ir_512) >= 2,
+              (r.returncode, r2.returncode, r.stderr, r2.stderr, batch_512, ir_512))
+
+        # 48c. PCH OOM/crash retry pauses on headroom and still compiles.
+        work = make_work(base, "mem_pch_retry_oom")
+        sources, cfg_retry = make_pch_clusters(work, ["alpha"])
+        cfg_retry["front"]["fail_use_pch_oom"] = True
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "mem_pch_retry_oom.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", *sources],
+                      cfg_retry, driver_opts=["--jobs", "2", "--pch", "--direct-ir",
+                                              "--work-dir", str(work / "work")],
+                      env_extra={"GPU2EXE_MEM_BUDGET_MB": "4096",
+                                 "GPU2EXE_DRIVER_PROFILE": "1"})
+        recs = h.read_state(state)
+        retry_evs = [kv for ev, kv in profile_events(r.stderr)
+                     if ev == "mem_backoff" and kv.get("context") == "pch_retry"]
+        work2 = make_work(base, "mem_pch_retry_crash")
+        sources2, cfg_crash = make_pch_clusters(work2, ["bravo"])
+        cfg_crash["front"]["fail_use_pch_crash"] = True
+        outdir2 = work2 / "objs"
+        outdir2.mkdir()
+        state2 = base / "mem_pch_retry_crash.jsonl"
+        r2 = h.compile(work2, state2,
+                       ["/nologo", "/c", "/Fo" + str(outdir2) + "/", "/std:c++20", *sources2],
+                       cfg_crash, driver_opts=["--jobs", "2", "--pch", "--direct-ir",
+                                               "--work-dir", str(work2 / "work")],
+                       env_extra={"GPU2EXE_MEM_BUDGET_MB": "4096",
+                                  "GPU2EXE_DRIVER_PROFILE": "1"})
+        recs2 = h.read_state(state2)
+        crash_evs = [kv for ev, kv in profile_events(r2.stderr)
+                     if ev == "mem_backoff" and kv.get("context") == "pch_retry"]
+        check("memory OOM backoff pauses PCH retry for front_oom and front_crash",
+              r.returncode == 0 and r2.returncode == 0
+              and len(recs) == 2 and len(recs2) == 2
+              and all(rec.get("pch_fallback") == "front_oom" for rec in recs)
+              and all(rec.get("route") == "gpu_direct_ir" and not rec.get("pch_used")
+                      for rec in recs)
+              and all(rec.get("pch_fallback") == "front_crash" for rec in recs2)
+              and all(rec.get("route") == "gpu_direct_ir" and not rec.get("pch_used")
+                      for rec in recs2)
+              and len(retry_evs) >= 2 and len(crash_evs) >= 2
+              and all((outdir / (pathlib.Path(n).stem + ".obj")).is_file() for n in sources)
+              and all((outdir2 / (pathlib.Path(n).stem + ".obj")).is_file() for n in sources2),
+              (r.returncode, r2.returncode, r.stderr, r2.stderr, recs, recs2,
+               retry_evs, crash_evs))
+
+        # 48d. gpu2exe_oom and front_oom fallbacks pause before cl fallback.
+        work = make_work(base, "mem_oom_gpu_fallback")
+        (work / "good.c").write_text("int good_fn(void) { return 1; }\n", encoding="utf-8")
+        (work / "bad.c").write_text("int bad_fn(void) { return 2; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "mem_oom_gpu_fallback.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "good.c", "bad.c"],
+                      {"gpu2exe": {"oom_names": ["bad.c"]}}, driver_opts=["--jobs", "2"],
+                      env_extra={"GPU2EXE_MEM_BUDGET_MB": "2048",
+                                 "GPU2EXE_DRIVER_PROFILE": "1"})
+        recs = {rec["tu"]: rec for rec in h.read_state(state)}
+        gpu_backoffs = [kv for ev, kv in profile_events(r.stderr)
+                        if ev == "mem_backoff" and kv.get("context") == "cl_fallback"]
+        work2 = make_work(base, "mem_oom_front_fallback")
+        for name in ("f1.cpp", "f2.cpp"):
+            (work2 / name).write_text("int %s() { return 4; }\n" % name[:-4], encoding="utf-8")
+        outdir2 = work2 / "objs"
+        outdir2.mkdir()
+        state2 = base / "mem_oom_front_fallback.jsonl"
+        r2 = h.compile(work2, state2,
+                       ["/nologo", "/c", "/Fo" + str(outdir2) + "/", "/std:c++20",
+                        "f1.cpp", "f2.cpp"], {"front": {"mode": "oom"}},
+                       driver_opts=["--jobs", "2"],
+                       env_extra={"GPU2EXE_MEM_BUDGET_MB": "2048",
+                                  "GPU2EXE_DRIVER_PROFILE": "1"})
+        recs2 = h.read_state(state2)
+        front_backoffs = [kv for ev, kv in profile_events(r2.stderr)
+                          if ev == "mem_backoff" and kv.get("context") == "cl_fallback"]
+        check("memory OOM backoff pauses cl fallback for gpu2exe_oom and front_oom",
+              r.returncode == 0 and r2.returncode == 0
+              and all((outdir / n).is_file() for n in ("good.obj", "bad.obj"))
+              and all((outdir2 / (n + ".obj")).is_file() for n in ("f1", "f2"))
+              and recs.get("good.c", {}).get("route") == "gpu_c"
+              and recs.get("bad.c", {}).get("route") == "msvc_fallback"
+              and recs.get("bad.c", {}).get("reason") == "gpu2exe_oom"
+              and len(gpu_backoffs) == 1
+              and len(recs2) == 2
+              and all(rec.get("route") == "msvc_fallback"
+                      and rec.get("reason") == "front_oom" for rec in recs2)
+              and len(front_backoffs) == 2,
+              (r.returncode, r2.returncode, r.stderr, r2.stderr, recs, recs2,
+               gpu_backoffs, front_backoffs))
+
+        # 48e. PCH emit worker cap is lowered under <6 GB headroom.
+        work = make_work(base, "mem_emit_cap_headroom")
+        sources, cfg_emit = make_pch_clusters(work, ["alpha", "bravo", "charl"])
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "mem_emit_cap_headroom.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", *sources],
+                      cfg_emit, driver_opts=["--jobs", "4", "--pch", "--direct-ir",
+                                             "--work-dir", str(work / "work")],
+                      env_extra={"GPU2EXE_MEM_BUDGET_MB": "4096",
+                                 "GPU2EXE_DRIVER_PROFILE": "1"})
+        emit_ev = [kv for ev, kv in profile_events(r.stderr) if ev == "pch_emit_start"]
+        recs = h.read_state(state)
+        work2 = make_work(base, "mem_emit_cap_low")
+        sources2, cfg_emit2 = make_pch_clusters(work2, ["alpha", "bravo"])
+        outdir2 = work2 / "objs"
+        outdir2.mkdir()
+        state2 = base / "mem_emit_cap_low.jsonl"
+        r2 = h.compile(work2, state2,
+                       ["/nologo", "/c", "/Fo" + str(outdir2) + "/", "/std:c++20", *sources2],
+                       cfg_emit2, driver_opts=["--jobs", "4", "--pch", "--direct-ir",
+                                               "--work-dir", str(work2 / "work")],
+                       env_extra={"GPU2EXE_MEM_BUDGET_MB": "1536",
+                                  "GPU2EXE_DRIVER_PROFILE": "1"})
+        emit_ev2 = [kv for ev, kv in profile_events(r2.stderr) if ev == "pch_emit_start"]
+        check("memory admission lowers PCH emit workers under low headroom",
+              r.returncode == 0 and r2.returncode == 0
+              and len(recs) == 6 and all(rec.get("pch_used") for rec in recs)
+              and emit_ev and emit_ev[0].get("workers") == "2"
+              and len(h.read_state(state2)) == 4
+              and emit_ev2 and emit_ev2[0].get("workers") == "1"
+              and all((outdir / (pathlib.Path(n).stem + ".obj")).is_file() for n in sources)
+              and all((outdir2 / (pathlib.Path(n).stem + ".obj")).is_file() for n in sources2),
+              (r.returncode, r2.returncode, r.stderr, r2.stderr, emit_ev, emit_ev2, recs))
+
+        # 48f. Default budget uses 70 percent minus 512 MB cushion.
+        work = make_work(base, "mem_dynamic_budget")
+        for name in ("b1.c", "b2.c"):
+            (work / name).write_text("int %s(void) { return 5; }\n" % name[:-2], encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "mem_dynamic_budget.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "b1.c", "b2.c"], {},
+                      driver_opts=["--jobs", "2"],
+                      env_extra={"GPU2EXE_DRIVER_PROFILE": "1"})
+        budget_evs = [kv for ev, kv in profile_events(r.stderr) if ev == "mem_budget"]
+        expected_budget = None
+        if budget_evs and budget_evs[0].get("avail_mb", "none") != "none":
+            avail_mb = int(budget_evs[0]["avail_mb"])
+            expected_budget = max(512, int(avail_mb * 0.70) - 512)
+        check("memory default budget matches 70 percent minus 512 MB cushion",
+              r.returncode == 0 and all((outdir / (n + ".obj")).is_file()
+                                        for n in ("b1", "b2"))
+              and len(budget_evs) == 1
+              and budget_evs[0].get("override_mb") == "none"
+              and budget_evs[0].get("fraction") == "0.70"
+              and budget_evs[0].get("cushion_mb") == "512"
+              and expected_budget is not None
+              and int(budget_evs[0].get("budget_mb", "-1")) == expected_budget,
+              (r.returncode, r.stderr, budget_evs, expected_budget))
 
     failed = 0
     for name, ok, detail in results:
