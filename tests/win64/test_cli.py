@@ -112,7 +112,7 @@ def info():
     """--info is pasted into public issues, so it may not contain the user, the computer or a folder."""
     r = subprocess.run([str(GPU2EXE), "--info"], env=ENV, capture_output=True, text=True, timeout=60)
     names = [line[:15].strip() for line in r.stdout.splitlines()]
-    want = ["gpu2exe", "Graphics card", "Driver", "Visual Studio", "Windows", "Processor"]
+    want = ["Build", "gpu2exe", "Graphics card", "Driver", "Visual Studio", "Windows", "Processor"]
     private = [os.environ.get(k, "") for k in ("USERNAME", "COMPUTERNAME")] + [":\\", ":/"]
     leaked = any(len(p) > 1 and p.lower() in r.stdout.lower() for p in private)
     ok = r.returncode == 0 and list(dict.fromkeys(names)) == want and "unknown" not in r.stdout and not leaked
