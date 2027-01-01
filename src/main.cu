@@ -290,6 +290,7 @@ struct DaemonState {
     uint8_t*          h_pinned[2] = {nullptr, nullptr};
     size_t            h_pinned_cap = 0;
     size_t            last_big_tus = 0;
+    IrBundleWorkspace ir_workspace;
 
     void invalidate_vram_caches() {
         vfs_snap.invalidate();
@@ -299,6 +300,21 @@ struct DaemonState {
             cached_pch_sig_lo = 0;
             cached_pch_sig_hi = 0;
         }
+    }
+
+    void release_transient_vram() {
+        if (ts.d_src) { cudaFree(ts.d_src); gpu_vram_track_release(ts.src_cap); }
+        if (ts.d_kind) {
+            cudaFree(ts.d_kind); cudaFree(ts.d_off); cudaFree(ts.d_len); cudaFree(ts.d_val);
+            cudaFree(ts.d_flags); cudaFree(ts.d_match); cudaFree(ts.d_depth);
+            if (ts.d_line) cudaFree(ts.d_line);
+            gpu_vram_track_release((size_t)ts.cap_tokens * 27ULL);
+        }
+        ts = {}; // zero ALL pointers cleanly (never double-cudaFree!)
+        invalidate_vram_caches();
+        vfs_slab.release();
+        gpu_arch_d_release_pool();
+        gpu_frontend_release_cache();
     }
 
     void init_once() {
@@ -321,20 +337,20 @@ struct DaemonState {
         bool pressure = gpu_vram_under_pressure();
         bool switching_giant = (num_tus >= 256 && last_big_tus >= 256 && num_tus != last_big_tus && pressure);
         if (pressure || switching_giant) {
-            if (ts.d_src) { cudaFree(ts.d_src); gpu_vram_track_release(ts.src_cap); }
-            if (ts.d_kind) {
-                cudaFree(ts.d_kind); cudaFree(ts.d_off); cudaFree(ts.d_len); cudaFree(ts.d_val);
-                cudaFree(ts.d_flags); cudaFree(ts.d_match); cudaFree(ts.d_depth);
-                if (ts.d_line) cudaFree(ts.d_line);
-                gpu_vram_track_release((size_t)ts.cap_tokens * 27ULL);
-            }
-            ts = {}; // zero ALL pointers cleanly (never double-cudaFree!)
-            invalidate_vram_caches();
-            vfs_slab.release();
-            gpu_arch_d_release_pool();
-            gpu_frontend_release_cache();
+            release_transient_vram();
         }
         if (num_tus >= 256) last_big_tus = num_tus;
+    }
+
+    void prepare_from_ir() {
+        // Direct-IR uses its own GPU path and does not need the VFS/PCH caches.
+        // On low-VRAM cards release the daemon's cached buffers first so bundle
+        // compilation has room; keep the high-water IR workspace unless memory
+        // is still under pressure after the cache release.
+        if (gpu_low_vram() || gpu_vram_under_pressure()) {
+            release_transient_vram();
+            if (gpu_vram_under_pressure()) ir_workspace.release();
+        }
     }
 
     TuDesc* ensure_d_tus(size_t n) {
@@ -1200,7 +1216,7 @@ static std::string pack_request(const CliOpts& o) {
     put(b, ::getcwd(cwd, sizeof(cwd)) ? cwd : "");
     for (const char* k : FORWARDED_ENV) { const char* v = getenv(k); put(b, v ? v : ""); }
     for (const auto* v : {&o.inputs, &o.inc_dirs, &o.after_inc_dirs, &o.defines, &o.force_includes}) put(b, *v);
-    for (const auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc}) put(b, *v);
+    for (const auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc, &o.from_ir}) put(b, *v);
     for (long long v : {(long long)o.arch, (long long)o.batch_size, (long long)o.profile, (long long)o.compile_only,
                         (long long)o.nostdinc, (long long)o.is_c11, (long long)o.compile_flags}) put(b, std::to_string(v));
     return b;
@@ -1210,7 +1226,7 @@ static bool unpack_request(const std::string& b, CliOpts& o) {
     const std::string cwd = r.str();
     for (const char* k : FORWARDED_ENV) ::setenv(k, r.str().c_str(), 1);
     for (auto* v : {&o.inputs, &o.inc_dirs, &o.after_inc_dirs, &o.defines, &o.force_includes}) *v = r.list();
-    for (auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc}) *v = r.str();
+    for (auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc, &o.from_ir}) *v = r.str();
     o.arch = (GpuArchMode)r.num();
     o.batch_size = (uint32_t)r.num();
     o.profile = r.num() != 0;
@@ -1283,6 +1299,9 @@ static void warm_up(DaemonState& state) {
     finish_response(0); // forget what it printed
 }
 
+static bool from_ir_compile_only(const CliOpts& opt);
+static int run_from_ir_local(const CliOpts& opt, DaemonState* daemon);
+
 static int run_background_process() {
     for (int i = 0; i < 2; i++) {
         const std::string path = plat_temp_dir() + "/gpu2exe_" + std::to_string(::getpid()) + (i ? "_err.txt" : "_out.txt");
@@ -1300,8 +1319,19 @@ static int run_background_process() {
     const int rc = host_server::serve([](const std::string& request) {
         CliOpts opt;
         int code = 1;
-        if (unpack_request(request, opt)) code = run_compile(opt, &state);
-        else fprintf(stderr, "gpu2exe: error: the background process did not understand the request\n");
+        if (unpack_request(request, opt)) {
+            if (!opt.from_ir.empty()) {
+                if (from_ir_compile_only(opt) && opt.emit_archive.empty()) {
+                    code = run_from_ir_local(opt, &state);
+                } else {
+                    fprintf(stderr, "gpu2exe: error: --from-ir linking is not supported in the background process\n");
+                }
+            } else {
+                code = run_compile(opt, &state);
+            }
+        } else {
+            fprintf(stderr, "gpu2exe: error: the background process did not understand the request\n");
+        }
         const int left = _chdir(plat_temp_dir().c_str()); // do not keep the user's folder in use
         (void)left;
         return finish_response(code);
@@ -1378,11 +1408,18 @@ static bool write_bin_file(const std::string& path, const std::vector<uint8_t>& 
     return true;
 }
 
+static bool from_ir_compile_only(const CliOpts& opt) {
+    return opt.compile_only || !opt.out_dir.empty() || !opt.emit_archive.empty() ||
+           has_suffix(opt.out_file, ".o") || has_suffix(opt.out_file, ".obj");
+}
+
 // Opt-in direct C++ IR bundle path: front --ir-bundle -> GPU optimize/lower -> host ELF -> COFF.
-static int run_from_ir(const CliOpts& opt) {
+static int run_from_ir_local(const CliOpts& opt, DaemonState* daemon) {
+    if (daemon) daemon->prepare_from_ir();
     std::vector<uint8_t> elf;
     std::string err;
-    if (!ir_bundle_compile_file(opt.from_ir, elf, err)) {
+    IrBundleWorkspace* workspace = daemon ? &daemon->ir_workspace : nullptr;
+    if (!ir_bundle_compile_file(opt.from_ir, elf, err, workspace)) {
         fprintf(stderr, "gpu2exe: %s\n", err.c_str());
         return 1;
     }
@@ -1391,8 +1428,7 @@ static int run_from_ir(const CliOpts& opt) {
         fprintf(stderr, "gpu2exe: %s\n", err.c_str());
         return 1;
     }
-    bool compile_only = opt.compile_only || !opt.out_dir.empty() || !opt.emit_archive.empty() ||
-                        has_suffix(opt.out_file, ".o") || has_suffix(opt.out_file, ".obj");
+    bool compile_only = from_ir_compile_only(opt);
     if (compile_only) {
         if (!opt.emit_archive.empty()) {
             fprintf(stderr, "gpu2exe: --from-ir does not support --emit-archive yet\n");
@@ -1439,6 +1475,14 @@ static int run_from_ir(const CliOpts& opt) {
     int rc = host_link::link(toolchain, lo);
     std::filesystem::remove_all(tmp_dir, ec);
     return rc;
+}
+
+static int run_from_ir(const CliOpts& opt) {
+    if (from_ir_compile_only(opt) && opt.emit_archive.empty()) {
+        int rc = 0;
+        if (compile_in_background(opt, rc, nullptr)) return rc;
+    }
+    return run_from_ir_local(opt, nullptr);
 }
 
 int main(int argc, char** argv) {

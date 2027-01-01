@@ -13,7 +13,48 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <new>
 #include <vector>
+
+struct IrBundleWorkspace::Impl {
+    IrOp* d_ops = nullptr; size_t cap_ops = 0;
+    FuncJob* d_jobs = nullptr; size_t cap_jobs = 0;
+    IrFuncMeta* d_meta = nullptr; size_t cap_meta = 0;
+    uint32_t* d_scratch = nullptr; size_t cap_scratch = 0;
+    uint32_t* d_next = nullptr; size_t cap_next = 0;
+    uint32_t* d_ir2b = nullptr; size_t cap_ir2b = 0;
+    uint8_t* d_code = nullptr; size_t cap_code = 0;
+    uint32_t* d_code_bump = nullptr; size_t cap_code_bump = 0;
+    RelocRec* d_reloc = nullptr; size_t cap_reloc = 0;
+    uint32_t* d_reloc_bump = nullptr; size_t cap_reloc_bump = 0;
+    TuEnv* d_env = nullptr; size_t cap_env = 0;
+    TypeRec* d_types = nullptr; size_t cap_types = 0;
+
+    void release() {
+        if (d_ops) { cudaFree(d_ops); d_ops = nullptr; } cap_ops = 0;
+        if (d_jobs) { cudaFree(d_jobs); d_jobs = nullptr; } cap_jobs = 0;
+        if (d_meta) { cudaFree(d_meta); d_meta = nullptr; } cap_meta = 0;
+        if (d_scratch) { cudaFree(d_scratch); d_scratch = nullptr; } cap_scratch = 0;
+        if (d_next) { cudaFree(d_next); d_next = nullptr; } cap_next = 0;
+        if (d_ir2b) { cudaFree(d_ir2b); d_ir2b = nullptr; } cap_ir2b = 0;
+        if (d_code) { cudaFree(d_code); d_code = nullptr; } cap_code = 0;
+        if (d_code_bump) { cudaFree(d_code_bump); d_code_bump = nullptr; } cap_code_bump = 0;
+        if (d_reloc) { cudaFree(d_reloc); d_reloc = nullptr; } cap_reloc = 0;
+        if (d_reloc_bump) { cudaFree(d_reloc_bump); d_reloc_bump = nullptr; } cap_reloc_bump = 0;
+        if (d_env) { cudaFree(d_env); d_env = nullptr; } cap_env = 0;
+        if (d_types) { cudaFree(d_types); d_types = nullptr; } cap_types = 0;
+    }
+
+    ~Impl() { release(); }
+};
+
+IrBundleWorkspace::~IrBundleWorkspace() { release(); }
+
+void IrBundleWorkspace::release() {
+    if (!impl) return;
+    delete impl;
+    impl = nullptr;
+}
 
 namespace {
 
@@ -47,16 +88,23 @@ struct BFunc {
     std::vector<IrOp> ops;
 };
 
-struct DevArena {
-    std::vector<void*> ptrs;
-    ~DevArena() { for (void* p : ptrs) if (p) cudaFree(p); }
-    cudaError_t alloc(void** out, size_t bytes) {
-        if (bytes == 0) bytes = 1;
-        cudaError_t e = cudaMalloc(out, bytes);
-        if (e == cudaSuccess) ptrs.push_back(*out);
-        return e;
+template <typename T>
+cudaError_t ensure_ws_buffer(T*& ptr, size_t& cap_bytes, size_t need_bytes) {
+    if (need_bytes == 0) need_bytes = 1;
+    if (ptr && cap_bytes >= need_bytes) return cudaSuccess;
+    if (ptr) {
+        cudaError_t e = cudaFree(ptr);
+        ptr = nullptr;
+        cap_bytes = 0;
+        if (e != cudaSuccess) return e;
     }
-};
+    void* fresh = nullptr;
+    cudaError_t e = cudaMalloc(&fresh, need_bytes);
+    if (e != cudaSuccess) return e;
+    ptr = static_cast<T*>(fresh);
+    cap_bytes = need_bytes;
+    return cudaSuccess;
+}
 
 struct ElfSym {
     std::string name;
@@ -406,7 +454,8 @@ bool build_elf(const std::vector<BSymbol>& syms,
 
 } // namespace
 
-bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_out, std::string& err) {
+bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_out, std::string& err,
+                            IrBundleWorkspace* workspace) {
     std::ifstream in(path, std::ios::binary);
     if (!in) { err = "ir-bundle: cannot open " + path; return false; }
     Buf buf;
@@ -486,14 +535,23 @@ bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_o
     uint32_t nuse = (uint32_t)all_ops.size();
     if (nuse == 0) { err = "ir-bundle: no functions"; return false; }
 
-    cudaError_t ce = cudaFree(0);
-    if (ce != cudaSuccess) { err = std::string("ir-bundle: CUDA init failed: ") + cudaGetErrorString(ce); return false; }
-    DevArena dev;
-    IrOp* d_ops = nullptr; FuncJob* d_jobs = nullptr; IrFuncMeta* d_meta = nullptr;
-    uint32_t* d_scratch = nullptr; uint32_t* d_next = nullptr; uint32_t* d_ir2b = nullptr;
-    uint8_t* d_code = nullptr; uint32_t* d_code_bump = nullptr;
-    RelocRec* d_reloc = nullptr; uint32_t* d_reloc_bump = nullptr;
-    TuEnv* d_env = nullptr; TypeRec* d_types = nullptr;
+    IrBundleWorkspace::Impl local_impl;
+    IrBundleWorkspace::Impl* ws = &local_impl;
+    if (workspace) {
+        if (!workspace->impl) {
+            workspace->impl = new (std::nothrow) IrBundleWorkspace::Impl();
+            if (!workspace->impl) { err = "ir-bundle: out of memory"; return false; }
+        }
+        ws = workspace->impl;
+    } else {
+        cudaError_t ce = cudaFree(0);
+        if (ce != cudaSuccess) { err = std::string("ir-bundle: CUDA init failed: ") + cudaGetErrorString(ce); return false; }
+    }
+    IrOp*& d_ops = ws->d_ops; FuncJob*& d_jobs = ws->d_jobs; IrFuncMeta*& d_meta = ws->d_meta;
+    uint32_t*& d_scratch = ws->d_scratch; uint32_t*& d_next = ws->d_next; uint32_t*& d_ir2b = ws->d_ir2b;
+    uint8_t*& d_code = ws->d_code; uint32_t*& d_code_bump = ws->d_code_bump;
+    RelocRec*& d_reloc = ws->d_reloc; uint32_t*& d_reloc_bump = ws->d_reloc_bump;
+    TuEnv*& d_env = ws->d_env; TypeRec*& d_types = ws->d_types;
     uint32_t code_cap = (uint32_t)std::max<size_t>(1u << 20, all_ops.size() * 64u + 4096u);
     uint32_t reloc_cap = (uint32_t)std::max<size_t>(4096u, all_ops.size() * 2u + 64u);
     size_t scratch_words = (size_t)nuse + 32u;
@@ -502,18 +560,18 @@ bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_o
         err = std::string("ir-bundle: CUDA ") + what + ": " + cudaGetErrorString(e);
         return false;
     };
-    if (!ck(dev.alloc((void**)&d_ops, all_ops.size() * sizeof(IrOp)), "alloc ops") ||
-        !ck(dev.alloc((void**)&d_jobs, jobs.size() * sizeof(FuncJob)), "alloc jobs") ||
-        !ck(dev.alloc((void**)&d_meta, metas.size() * sizeof(IrFuncMeta)), "alloc meta") ||
-        !ck(dev.alloc((void**)&d_scratch, scratch_words * sizeof(uint32_t)), "alloc scratch") ||
-        !ck(dev.alloc((void**)&d_next, sizeof(uint32_t)), "alloc next") ||
-        !ck(dev.alloc((void**)&d_ir2b, (size_t)nuse * sizeof(uint32_t)), "alloc ir2b") ||
-        !ck(dev.alloc((void**)&d_code, code_cap), "alloc code") ||
-        !ck(dev.alloc((void**)&d_code_bump, sizeof(uint32_t)), "alloc code bump") ||
-        !ck(dev.alloc((void**)&d_reloc, (size_t)reloc_cap * sizeof(RelocRec)), "alloc relocs") ||
-        !ck(dev.alloc((void**)&d_reloc_bump, sizeof(uint32_t)), "alloc reloc bump") ||
-        !ck(dev.alloc((void**)&d_types, 6 * sizeof(TypeRec)), "alloc types") ||
-        !ck(dev.alloc((void**)&d_env, sizeof(TuEnv)), "alloc env")) return false;
+    if (!ck(ensure_ws_buffer(d_ops, ws->cap_ops, all_ops.size() * sizeof(IrOp)), "alloc ops") ||
+        !ck(ensure_ws_buffer(d_jobs, ws->cap_jobs, jobs.size() * sizeof(FuncJob)), "alloc jobs") ||
+        !ck(ensure_ws_buffer(d_meta, ws->cap_meta, metas.size() * sizeof(IrFuncMeta)), "alloc meta") ||
+        !ck(ensure_ws_buffer(d_scratch, ws->cap_scratch, scratch_words * sizeof(uint32_t)), "alloc scratch") ||
+        !ck(ensure_ws_buffer(d_next, ws->cap_next, sizeof(uint32_t)), "alloc next") ||
+        !ck(ensure_ws_buffer(d_ir2b, ws->cap_ir2b, (size_t)nuse * sizeof(uint32_t)), "alloc ir2b") ||
+        !ck(ensure_ws_buffer(d_code, ws->cap_code, code_cap), "alloc code") ||
+        !ck(ensure_ws_buffer(d_code_bump, ws->cap_code_bump, sizeof(uint32_t)), "alloc code bump") ||
+        !ck(ensure_ws_buffer(d_reloc, ws->cap_reloc, (size_t)reloc_cap * sizeof(RelocRec)), "alloc relocs") ||
+        !ck(ensure_ws_buffer(d_reloc_bump, ws->cap_reloc_bump, sizeof(uint32_t)), "alloc reloc bump") ||
+        !ck(ensure_ws_buffer(d_types, ws->cap_types, 6 * sizeof(TypeRec)), "alloc types") ||
+        !ck(ensure_ws_buffer(d_env, ws->cap_env, sizeof(TuEnv)), "alloc env")) return false;
 
     TypeRec htypes[6];
     memset(htypes, 0, sizeof htypes);
