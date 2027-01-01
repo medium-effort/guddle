@@ -1132,7 +1132,7 @@ private:
         static const char* const names[] = {
             "malloc", "free", "memcpy", "memset", "strlen", "gx_wcslen", "memcmp", "memchr",
             "gx_wmemchr", "gx_wmemcmp", "gx_inf", "gx_inff", "gx_nan", "gx_nanf", "gx_nans", "gx_nansf",
-            "atexit"
+            "atexit", "_Init_thread_header", "_Init_thread_footer"
         };
         if (rt_index >= sizeof(names) / sizeof(names[0])) return UINT32_MAX;
         if (rt_index == 5 || (rt_index >= 8 && rt_index <= 15)) return sym_helper(names[rt_index]);
@@ -2810,15 +2810,19 @@ private:
             const Node y = nd(x.a);
             if (y.op != L_VAR || !(y.c & LF_STATIC)) { ok = gap_node(f, "S_ONCE without static local", n); break; }
             uint32_t gid = sym_static_local(f.inst, x.a, "LG", y.d);
-            symbols_[gid].size = 1; symbols_[gid].align = 1; symbols_[gid].flags = 1;
+            symbols_[gid].size = 4; symbols_[gid].align = 4; symbols_[gid].flags = 1;
             uint32_t skip = new_label(f);
+            emit(f, IR_LEA_RIP_RELOC, RCX, REL_SYM, gid, 0);
+            uint32_t init_hdr = sym_library(17);
+            emit_sub_ri64(f, RSP, 32);
+            emit(f, IR_CALL_SYM, 0, 0, init_hdr, CALL_ARGS | 1u);
+            emit_add_ri64(f, RSP, 32);
+            // _Init_thread_header returns void: it owns initialization only when it set the
+            // guard to -1 (being_initialized); otherwise another thread already finished.
             emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, gid, 0);
-            emit(f, IR_MOVZX_RM8, RAX, RAX, 0, 0);
-            emit_test_rr64(f, RAX, RAX);
+            emit(f, IR_MOV_RM32, RAX, RAX, 0, 0);
+            emit(f, IR_CMP_RI32, RAX, 0, (uint64_t)(uint32_t)(int32_t)-1);
             emit_jcc(f, CC_NE, skip);
-            emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, gid, 0);
-            emit_mov_ri64(f, RCX, 1);
-            emit(f, IR_MOV_MR8, RAX, RCX, 0, 0);
             if (x.b && !lower_stmt(f, x.b)) { ok = false; break; }
             if (y.c & LF_DTOR) {
                 uint64_t tk = ((uint64_t)f.inst << 32) | (uint64_t)x.a;
@@ -2835,6 +2839,11 @@ private:
                 uint32_t at_exit = sym_library(16);
                 emit_call1(f, at_exit, RCX);
             }
+            emit(f, IR_LEA_RIP_RELOC, RCX, REL_SYM, gid, 0);
+            uint32_t init_ftr = sym_library(18);
+            emit_sub_ri64(f, RSP, 32);
+            emit(f, IR_CALL_SYM, 0, 0, init_ftr, CALL_ARGS | 1u);
+            emit_add_ri64(f, RSP, 32);
             bind_label(f, skip);
             ok = true;
             break;
