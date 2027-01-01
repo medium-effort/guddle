@@ -407,7 +407,7 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
     if (secs.size() > 0x7FFF) return fail("too many sections");
     bool any_payload = false;
     for (const Section& s : secs) if (s.bss_size || !s.data.empty() || !s.relocs.empty()) { any_payload = true; break; }
-    if (!any_payload) return fail("empty object (no code, data or relocations)");
+    if (!any_payload) return fail("empty object (no code, data or relocations; no definitions emitted - missing main?)");
 
     // Layout: header, section table, then raw data and relocations per section, symbols, strings.
     size_t pos = 20 + 40 * secs.size(), total = pos;
