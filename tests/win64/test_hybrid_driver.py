@@ -274,13 +274,16 @@ class Harness:
                     "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE",
                     "GPU2EXE_STATE_FILE", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS",
                     "GPU2EXE_GUARD_HELD", "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME",
-                    "GPU2EXE_RT_LIB_NAME"):
+                    "GPU2EXE_RT_LIB_NAME", "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
+                    "GPU2EXE_OBJ_CACHE_LIMIT_BYTES"):
             env.pop(key, None)
         env["TEMP"] = str(self.tmp)
         env["TMP"] = str(self.tmp)
         env["FAKE_TOOL_LOG"] = str(self.log)
         env["FAKE_TOOL_CONFIG"] = str(self.config)
         env["PYTHONIOENCODING"] = "utf-8"
+        # Legacy cases assert per-compile tool calls; cache cases opt in explicitly.
+        env["GPU2EXE_OBJ_CACHE"] = "0"
         if extra:
             env.update(extra)
         return env
@@ -1404,6 +1407,232 @@ def main():
               and all(rec["route"] == "gpu_cpp" for rec in recs)
               and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
               (r.returncode, r.stderr, front, recs))
+
+        def obj_cache_entries(work_dir):
+            root = work_dir / "gpu2exe_obj_cache"
+            entries = {}
+            if not root.is_dir():
+                return entries
+            for entry in root.iterdir():
+                if not entry.is_dir():
+                    continue
+                manifest_path = entry / "manifest.json"
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                entries[pathlib.Path(manifest.get("source", "")).name] = entry
+            return entries
+
+        def dir_size(path):
+            return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+        # 41. Warm object cache: identical rebuild copies cached objects and skips all tools.
+        work = make_work(base, "obj_cache_hit")
+        cache_dir = work / "cache"
+        (work / "a.cpp").write_text("int cache_a() { return 1; }\n", encoding="utf-8")
+        (work / "b.cpp").write_text("int cache_b() { return 2; }\n", encoding="utf-8")
+        out1 = work / "objs1"
+        out1.mkdir()
+        state1 = base / "obj_cache_hit1.jsonl"
+        cache_on = {"GPU2EXE_OBJ_CACHE": "1"}
+        r = h.compile(work, state1,
+                      ["/nologo", "/c", "/Fo" + str(out1) + "/", "/std:c++20", "a.cpp", "b.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir)],
+                      env_extra=cache_on)
+        calls1 = h.calls()
+        recs1 = h.read_state(state1)
+        check("object cache miss compiles normally with cache_hit false",
+              r.returncode == 0 and len(recs1) == 2
+              and all(rec.get("cache_hit") is False and rec["route"] == "gpu_cpp" for rec in recs1)
+              and all((out1 / (n + ".obj")).is_file() for n in ("a", "b"))
+              and len(obj_cache_entries(cache_dir)) == 2,
+              (r.returncode, r.stderr, calls1, recs1))
+        out2 = work / "objs2"
+        out2.mkdir()
+        state2 = base / "obj_cache_hit2.jsonl"
+        r = h.compile(work, state2,
+                      ["/nologo", "/c", "/Fo" + str(out2) + "/", "/std:c++20", "a.cpp", "b.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir)],
+                      env_extra=cache_on)
+        calls2 = h.calls()
+        recs2 = h.read_state(state2)
+        check("object cache hit skips cl, frontend and gpu2exe",
+              r.returncode == 0 and len(recs2) == 2 and len(calls2) == 0
+              and all(rec["route"] == "cached_obj" and rec["status"] == "CACHE_HIT"
+                      and rec["cache_hit"] is True for rec in recs2)
+              and all((out2 / (n + ".obj")).is_file()
+                      and (out2 / (n + ".obj")).read_bytes() == (out1 / (n + ".obj")).read_bytes()
+                      for n in ("a", "b")),
+              (r.returncode, r.stderr, calls2, recs2))
+        summary = h.summary(state2)
+        check("object cache summary reports cached TUs",
+              summary.returncode == 0 and "| cached 2 |" in summary.stdout
+              and "cached TUs: a.cpp, b.cpp" in summary.stdout, summary.stdout)
+
+        # 42. Source content and flag changes invalidate only the affected entries.
+        (work / "a.cpp").write_text("int cache_a_changed() { return 3; }\n", encoding="utf-8")
+        out3 = work / "objs3"
+        out3.mkdir()
+        state3 = base / "obj_cache_hit3.jsonl"
+        r = h.compile(work, state3,
+                      ["/nologo", "/c", "/Fo" + str(out3) + "/", "/std:c++20", "a.cpp", "b.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir)],
+                      env_extra=cache_on)
+        recs3 = {rec["tu"]: rec for rec in h.read_state(state3)}
+        check("object cache source change invalidates only that TU",
+              r.returncode == 0 and recs3["b.cpp"].get("cache_hit") is True
+              and recs3["b.cpp"]["route"] == "cached_obj"
+              and recs3["a.cpp"].get("cache_hit") is False
+              and recs3["a.cpp"]["route"] == "gpu_cpp"
+              and len(h.calls("front")) == 1,
+              (r.returncode, r.stderr, h.calls(), recs3))
+        out4 = work / "objs4"
+        out4.mkdir()
+        state4 = base / "obj_cache_hit4.jsonl"
+        r = h.compile(work, state4,
+                      ["/nologo", "/c", "/Fo" + str(out4) + "/", "/std:c++20", "/DPROJ=2",
+                       "a.cpp", "b.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir)],
+                      env_extra=cache_on)
+        recs4 = h.read_state(state4)
+        check("object cache flag change invalidates entries",
+              r.returncode == 0 and len(recs4) == 2
+              and all(rec.get("cache_hit") is False and rec["route"] == "gpu_cpp" for rec in recs4)
+              and len(h.calls("front")) == 2,
+              (r.returncode, r.stderr, h.calls(), recs4))
+
+        # 43. Included header mtime/content changes invalidate cached entries.
+        work = make_work(base, "obj_cache_header")
+        cache_dir = work / "cache"
+        header = work / "user_header.hpp"
+        header.write_text("int from_header = 1;\n", encoding="utf-8")
+        pre_text = '#line 1 "user_header.hpp"\nint from_header;\n#line 2 "hdr_tu.cpp"\nint hdr_tu;\n'
+        (work / "h1.cpp").write_text("int hdr_tu1() { return 1; }\n", encoding="utf-8")
+        (work / "h2.cpp").write_text("int hdr_tu2() { return 2; }\n", encoding="utf-8")
+        out = work / "objs"
+        out.mkdir()
+        hdr_cfg = {"cl": {"preprocess_text": pre_text}}
+        r = h.compile(work, base / "obj_cache_hdr1.jsonl",
+                      ["/nologo", "/c", "/Fo" + str(out) + "/", "/std:c++20", "h1.cpp", "h2.cpp"],
+                      hdr_cfg, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir)],
+                      env_extra=cache_on)
+        out_hit = work / "objs_hit"
+        out_hit.mkdir()
+        r_hit = h.compile(work, base / "obj_cache_hdr2.jsonl",
+                          ["/nologo", "/c", "/Fo" + str(out_hit) + "/", "/std:c++20", "h1.cpp", "h2.cpp"],
+                          hdr_cfg, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir)],
+                          env_extra=cache_on)
+        calls_hit = h.calls()
+        recs_hit = h.read_state(base / "obj_cache_hdr2.jsonl")
+        header.write_text("int from_header = 123456789;\n", encoding="utf-8")
+        st = header.stat()
+        os.utime(header, (st.st_atime + 5, st.st_mtime + 5))
+        out_bad = work / "objs_bad"
+        out_bad.mkdir()
+        r_bad = h.compile(work, base / "obj_cache_hdr3.jsonl",
+                          ["/nologo", "/c", "/Fo" + str(out_bad) + "/", "/std:c++20", "h1.cpp", "h2.cpp"],
+                          hdr_cfg, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir)],
+                          env_extra=cache_on)
+        recs_bad = h.read_state(base / "obj_cache_hdr3.jsonl")
+        check("object cache header dependency change invalidates entries",
+              r.returncode == 0 and r_hit.returncode == 0 and len(calls_hit) == 0
+              and all(rec.get("cache_hit") is True for rec in recs_hit)
+              and r_bad.returncode == 0 and len(recs_bad) == 2
+              and all(rec.get("cache_hit") is False and rec["route"] == "gpu_cpp" for rec in recs_bad),
+              (r.returncode, r_hit.returncode, r_bad.returncode, calls_hit, recs_hit, recs_bad))
+
+        # 44. LRU disk budget eviction keeps recently used entries and respects the limit.
+        work = make_work(base, "obj_cache_lru")
+        cache_dir = work / "cache"
+        (work / "l1.cpp").write_text("int lru_a() { return 1; }\n", encoding="utf-8")
+        (work / "l2.cpp").write_text("int lru_b() { return 2; }\n", encoding="utf-8")
+        (work / "l3.cpp").write_text("int lru_c() { return 3; }\n", encoding="utf-8")
+        out = work / "objs_ab"
+        out.mkdir()
+        r = h.compile(work, base / "obj_cache_lru1.jsonl",
+                      ["/nologo", "/c", "/Fo" + str(out) + "/", "/std:c++20", "l1.cpp", "l2.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir)],
+                      env_extra=cache_on)
+        entries = obj_cache_entries(cache_dir)
+        size_a = dir_size(entries["l1.cpp"])
+        size_b = dir_size(entries["l2.cpp"])
+        # Hit l1 alone (single-source path) so l1 becomes the most recent entry.
+        out_a = work / "objs_a"
+        out_a.mkdir()
+        r_touch = h.compile(work, base / "obj_cache_lru_touch.jsonl",
+                            ["/nologo", "/c", "/Fo" + str(out_a) + "/", "/std:c++20", "l1.cpp"],
+                            {}, driver_opts=["--work-dir", str(cache_dir)], env_extra=cache_on)
+        recs_touch = h.read_state(base / "obj_cache_lru_touch.jsonl")
+        calls_touch = h.calls()
+        limit = int(max(size_a, size_b) * 2.4)
+        cache_env_limit = {"GPU2EXE_OBJ_CACHE": "1",
+                           "GPU2EXE_OBJ_CACHE_LIMIT_BYTES": str(limit)}
+        out_c = work / "objs_c"
+        out_c.mkdir()
+        r_c = h.compile(work, base / "obj_cache_lru2.jsonl",
+                        ["/nologo", "/c", "/Fo" + str(out_c) + "/", "/std:c++20", "l3.cpp"],
+                        {}, driver_opts=["--work-dir", str(cache_dir)], env_extra=cache_env_limit)
+        entries_after = obj_cache_entries(cache_dir)
+        total_after = sum(dir_size(d) for d in entries_after.values())
+        check("object cache LRU eviction respects budget and keeps touched entry",
+              r.returncode == 0 and r_touch.returncode == 0 and r_c.returncode == 0
+              and len(calls_touch) == 0
+              and len(recs_touch) == 1 and recs_touch[0]["route"] == "cached_obj"
+              and "l3.cpp" in entries_after and "l1.cpp" in entries_after
+              and "l2.cpp" not in entries_after
+              and total_after <= limit,
+              (r.returncode, r_touch.returncode, r_c.returncode, calls_touch, recs_touch,
+               list(entries_after), total_after, limit))
+
+        # 45. CPU_O2 TUs also use the warm object cache.
+        work = make_work(base, "obj_cache_o2")
+        cache_dir = work / "cache"
+        (work / "bler_conditioner.cpp").write_text("int o2_fn() { return 5; }\n", encoding="utf-8")
+        out = work / "o2.obj"
+        r = h.compile(work, base / "obj_cache_o2_1.jsonl",
+                      ["/nologo", "/c", "/Fo" + str(out), "/std:c++20", "bler_conditioner.cpp"],
+                      {}, driver_opts=["--work-dir", str(cache_dir)], env_extra=cache_on)
+        recs_o2_1 = h.read_state(base / "obj_cache_o2_1.jsonl")
+        out2 = work / "o2b.obj"
+        r2 = h.compile(work, base / "obj_cache_o2_2.jsonl",
+                       ["/nologo", "/c", "/Fo" + str(out2), "/std:c++20", "bler_conditioner.cpp"],
+                       {}, driver_opts=["--work-dir", str(cache_dir)], env_extra=cache_on)
+        recs_o2_2 = h.read_state(base / "obj_cache_o2_2.jsonl")
+        calls_o2 = h.calls()
+        check("object cache covers CPU_O2 TUs and skips cl on hit",
+              r.returncode == 0 and r2.returncode == 0 and out.is_file() and out2.is_file()
+              and len(recs_o2_1) == 1 and recs_o2_1[0]["route"] == "cpu_o2"
+              and recs_o2_1[0].get("cache_hit") is False
+              and len(recs_o2_2) == 1 and recs_o2_2[0]["route"] == "cached_obj"
+              and recs_o2_2[0].get("cache_hit") is True
+              and len(calls_o2) == 0,
+              (r.returncode, r2.returncode, calls_o2, recs_o2_1, recs_o2_2))
+
+        # 46. --no-obj-cache disables reuse even when env enables it.
+        work = make_work(base, "obj_cache_disabled")
+        cache_dir = work / "cache"
+        (work / "n1.cpp").write_text("int no_cache() { return 1; }\n", encoding="utf-8")
+        (work / "n2.cpp").write_text("int no_cache2() { return 2; }\n", encoding="utf-8")
+        out = work / "objs"
+        out.mkdir()
+        r = h.compile(work, base / "obj_cache_off1.jsonl",
+                      ["/nologo", "/c", "/Fo" + str(out) + "/", "/std:c++20", "n1.cpp", "n2.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir), "--no-obj-cache"],
+                      env_extra=cache_on)
+        out2 = work / "objs2"
+        out2.mkdir()
+        r2 = h.compile(work, base / "obj_cache_off2.jsonl",
+                       ["/nologo", "/c", "/Fo" + str(out2) + "/", "/std:c++20", "n1.cpp", "n2.cpp"],
+                       {}, driver_opts=["--jobs", "2", "--work-dir", str(cache_dir), "--no-obj-cache"],
+                       env_extra=cache_on)
+        recs_off = h.read_state(base / "obj_cache_off2.jsonl")
+        check("--no-obj-cache disables object cache reuse",
+              r.returncode == 0 and r2.returncode == 0 and not (cache_dir / "gpu2exe_obj_cache").exists()
+              and len(recs_off) == 2
+              and all(rec.get("cache_hit") is False and rec["route"] == "gpu_cpp" for rec in recs_off)
+              and len(h.calls("front")) == 2,
+              (r.returncode, r2.returncode, h.calls(), recs_off))
 
     failed = 0
     for name, ok, detail in results:

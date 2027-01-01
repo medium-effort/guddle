@@ -46,6 +46,14 @@ before the anchor is token-free. Trivial, non-inert, or unmatched prefixes are
 skipped; any PCH emit or use failure falls back to the normal path; GPU
 frontend builds and single-source invocations skip PCH.
 
+Optional warm per-TU object cache (enabled by default; disable with
+--no-obj-cache or GPU2EXE_OBJ_CACHE=0): caches final COFF objects under
+<work_dir>/gpu2exe_obj_cache keyed by source content, normalized flags,
+toolchain/frontend fingerprints, and validated header dependency mtimes.
+Cache hits copy the cached object, record route cached_obj with
+cache_hit=true, and skip cl preprocessing, frontend and gpu2exe.
+--obj-cache-limit-mb sets the LRU budget (default 2048 MB).
+
 Optional heterogeneous CPU+GPU work-stealing (--work-steal or --cpu-steal,
 default off): when multi-source --jobs workers are idle, they can claim
 large/heavy GPU-pending TUs from the shared queue and compile them with cl.exe
@@ -117,6 +125,8 @@ VALUE_OPTIONS = {
     "--max-gpu-c-bytes",
     "--max-gpu-preprocessed-bytes",
     "--steal-min-bytes",
+    "--obj-cache-limit-mb",
+    "--obj-cache-limit-bytes",
 }
 BOOL_OPTIONS = {
     "--fallback-msvc",
@@ -136,6 +146,7 @@ BOOL_OPTIONS = {
     "--work-steal",
     "--cpu-steal",
     "--pch",
+    "--no-obj-cache",
     "--help",
     "-h",
 }
@@ -246,6 +257,9 @@ def parse_driver_args(argv):
         "work_steal": False,
         "steal_min_bytes": 65536,
         "pch": False,
+        "obj_cache": True,
+        "obj_cache_limit_mb": None,
+        "obj_cache_limit_bytes": None,
     }
     cl_args = []
     args = expand_response_files(list(argv))
@@ -299,6 +313,12 @@ def parse_driver_args(argv):
                     opts["steal_min_bytes"] = max(0, int(value))
                 except ValueError:
                     raise DriverError("option %s needs an integer, got %r" % (arg, value))
+            elif arg in ("--obj-cache-limit-mb", "--obj-cache-limit-bytes"):
+                try:
+                    number = float(value)
+                except ValueError:
+                    raise DriverError("option %s needs a number, got %r" % (arg, value))
+                opts[arg[2:].replace("-", "_")] = max(0.0, number)
             elif arg.startswith("--") and arg.endswith("timeout"):
                 try:
                     seconds = float(value)
@@ -336,6 +356,8 @@ def parse_driver_args(argv):
                 opts["work_steal"] = True
             elif arg == "--pch":
                 opts["pch"] = True
+            elif arg == "--no-obj-cache":
+                opts["obj_cache"] = False
             elif arg in ("--help", "-h"):
                 opts["help"] = True
             continue
@@ -445,6 +467,408 @@ def resolve_state_file(opts):
     if env_value:
         return pathlib.Path(env_value)
     return pathlib.Path(tempfile.gettempdir()) / "gpu2exe_driver" / "state.jsonl"
+
+
+OBJ_CACHE_VERSION = 1
+OBJ_CACHE_DIR_NAME = "gpu2exe_obj_cache"
+OBJ_CACHE_MANIFEST = "manifest.json"
+OBJ_CACHE_OBJECT = "object.obj"
+OBJ_CACHE_DEFAULT_LIMIT_MB = 2048
+_OBJ_CACHE_LOCK = threading.Lock()
+_BINARY_HASH_CACHE = {}
+
+
+def _hash_file(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                block = handle.read(1 << 20)
+                if not block:
+                    break
+                h.update(block)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _cached_binary_hash(path):
+    if not path:
+        return ""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return ""
+    key = (os.path.normcase(os.path.abspath(path)), stat.st_size, stat.st_mtime_ns)
+    cached = _BINARY_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest = _hash_file(path)
+    _BINARY_HASH_CACHE[key] = digest
+    return digest
+
+
+def _obj_cache_enabled(opts):
+    if not opts.get("obj_cache", True):
+        return False
+    env = os.environ.get("GPU2EXE_OBJ_CACHE")
+    if env is not None and env.strip().lower() in ("0", "false", "off", "no"):
+        return False
+    return True
+
+
+def _obj_cache_limit_bytes(opts):
+    raw_bytes = opts.get("obj_cache_limit_bytes")
+    if raw_bytes is None:
+        env_bytes = os.environ.get("GPU2EXE_OBJ_CACHE_LIMIT_BYTES")
+        if env_bytes:
+            try:
+                raw_bytes = float(env_bytes)
+            except ValueError:
+                raw_bytes = None
+    if raw_bytes is not None:
+        return max(0, int(raw_bytes))
+    raw_mb = opts.get("obj_cache_limit_mb")
+    if raw_mb is None:
+        env_mb = os.environ.get("GPU2EXE_OBJ_CACHE_LIMIT_MB")
+        if env_mb:
+            try:
+                raw_mb = float(env_mb)
+            except ValueError:
+                raw_mb = None
+    if raw_mb is None:
+        raw_mb = OBJ_CACHE_DEFAULT_LIMIT_MB
+    return max(0, int(float(raw_mb) * 1024 * 1024))
+
+
+def _flag_include_dirs(flags):
+    dirs = []
+    i = 0
+    while i < len(flags):
+        flag = flags[i]
+        if flag in ("/I", "-I") and i + 1 < len(flags):
+            dirs.append(flags[i + 1])
+            i += 2
+            continue
+        if len(flag) > 2 and flag[:2].lower() in ("/i", "-i"):
+            dirs.append(flag[2:])
+        i += 1
+    return dirs
+
+
+def _resolve_dep_path(raw_path, source, include_dirs, cwd):
+    if not raw_path:
+        return None
+    clean = raw_path.replace("\\\\", "\\")
+    candidates = [clean] if os.path.isabs(clean) else []
+    if not os.path.isabs(clean):
+        candidates.append(os.path.join(cwd, clean))
+        for inc in include_dirs:
+            candidates.append(os.path.join(inc, clean))
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(source)), clean))
+    source_abs = os.path.normcase(os.path.abspath(source))
+    for candidate in candidates:
+        try:
+            abs_path = os.path.abspath(candidate)
+            if os.path.normcase(abs_path) == source_abs:
+                continue
+            stat = os.stat(abs_path)
+            if os.path.isfile(abs_path):
+                return (abs_path, int(stat.st_mtime_ns), int(stat.st_size))
+        except OSError:
+            continue
+    return None
+
+
+def _obj_cache_deps_from_pre(pre_path, source, include_dirs, include_log="", cwd=None):
+    cwd = cwd or os.getcwd()
+    deps = {}
+    try:
+        with open(pre_path, "rb") as handle:
+            for raw in handle:
+                if not (raw.startswith(b"#line ") or raw.startswith(b"# ")):
+                    continue
+                q1 = raw.find(b'"')
+                q2 = raw.rfind(b'"')
+                if q1 < 0 or q2 <= q1:
+                    continue
+                path = raw[q1 + 1:q2].decode("utf-8", "replace")
+                dep = _resolve_dep_path(path, source, include_dirs, cwd)
+                if dep is not None:
+                    deps[os.path.normcase(dep[0])] = dep
+    except OSError:
+        pass
+    for line in (include_log or "").splitlines():
+        marker = "including file:"
+        pos = line.lower().find(marker)
+        if pos < 0:
+            continue
+        path = line[pos + len(marker):].strip()
+        dep = _resolve_dep_path(path, source, include_dirs, cwd)
+        if dep is not None:
+            deps[os.path.normcase(dep[0])] = dep
+    return [[deps[key][0], deps[key][1], deps[key][2], _cached_binary_hash(deps[key][0])]
+            for key in sorted(deps)]
+
+
+class ObjectCache:
+    """Content-addressed per-TU object cache under work_dir/gpu2exe_obj_cache."""
+
+    def __init__(self, opts, tools, normalized_flags, env, show_includes=False):
+        self.opts = opts
+        self.tools = tools or {}
+        self.flags = tuple(normalized_flags or ())
+        self.env = env or {}
+        self.show_includes = bool(show_includes)
+        self.include_dirs = _flag_include_dirs(self.flags)
+        self.limit_bytes = _obj_cache_limit_bytes(opts)
+        self.enabled = _obj_cache_enabled(opts) and self.limit_bytes > 0
+        base = opts.get("work_dir") or tempfile.gettempdir()
+        self.root = os.path.join(base, OBJ_CACHE_DIR_NAME)
+        self.tool_fingerprint = ""
+        if self.enabled:
+            fp = hashlib.sha256()
+            for label in ("front", "gpu2exe", "cl"):
+                fp.update(label.encode("ascii"))
+                fp.update(b"=")
+                fp.update(_cached_binary_hash(self.tools.get(label)).encode("ascii"))
+                fp.update(b"\0")
+            self.tool_fingerprint = fp.hexdigest()
+
+    def lookup_key(self, source, kind):
+        source_abs = os.path.normcase(os.path.abspath(source))
+        h = hashlib.sha256()
+        h.update(("v%d\0" % OBJ_CACHE_VERSION).encode("ascii"))
+        h.update(source_abs.encode("utf-8", "replace"))
+        h.update(b"\0")
+        h.update(_hash_file(source).encode("ascii"))
+        h.update(b"\0")
+        h.update((kind or "").encode("ascii"))
+        h.update(b"\0")
+        for flag in self.flags:
+            h.update(flag.encode("utf-8", "replace"))
+            h.update(b"\0")
+        mode = (
+            "pch=%d\ngpu_front=%d\ndirect_ir=%d\nnormalize_abi=%d\nshow_includes=%d\ncpu_o2=%d\n"
+            % (
+                int(bool(self.opts.get("pch"))),
+                int(bool(self.opts.get("gpu_front"))),
+                int(bool(self.opts.get("direct_ir"))),
+                int(bool(self.opts.get("normalize_abi", True))),
+                int(self.show_includes),
+                int(is_cpu_o2(source, self.opts.get("cpu_o2") or [])),
+            )
+        ).encode("ascii")
+        h.update(mode)
+        h.update(("cpu_o2_list=" + "|".join(sorted(self.opts.get("cpu_o2") or []))).encode("utf-8", "replace"))
+        h.update(b"\0include=")
+        h.update((self.env.get("INCLUDE") or "").encode("utf-8", "replace"))
+        h.update(b"\0tools=")
+        h.update(self.tool_fingerprint.encode("ascii"))
+        return h.hexdigest()
+
+    def lookup(self, source, kind):
+        if not self.enabled:
+            return None
+        key = self.lookup_key(source, kind)
+        entry_dir = os.path.join(self.root, key)
+        manifest_path = os.path.join(entry_dir, OBJ_CACHE_MANIFEST)
+        try:
+            with _OBJ_CACHE_LOCK:
+                with open(manifest_path, "r", encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+                if not isinstance(manifest, dict):
+                    return None
+                if manifest.get("version") != OBJ_CACHE_VERSION or manifest.get("key") != key:
+                    return None
+                if manifest.get("source_sha256") != _hash_file(source):
+                    return None
+                deps = manifest.get("deps")
+                if not isinstance(deps, list):
+                    return None
+                for dep in deps:
+                    if not isinstance(dep, (list, tuple)) or len(dep) not in (3, 4):
+                        return None
+                    try:
+                        st = os.stat(str(dep[0]))
+                        if int(st.st_mtime_ns) != int(dep[1]) or int(st.st_size) != int(dep[2]):
+                            return None
+                        if len(dep) == 4 and _cached_binary_hash(str(dep[0])) != str(dep[3]):
+                            return None
+                    except (OSError, ValueError, TypeError):
+                        return None
+                object_name = manifest.get("object") or OBJ_CACHE_OBJECT
+                object_path = os.path.join(entry_dir, object_name)
+                size = os.path.getsize(object_path)
+                if size <= 0 or size != int(manifest.get("size", -1)):
+                    return None
+                notes = manifest.get("include_notes") or []
+                if not isinstance(notes, list):
+                    notes = []
+                try:
+                    os.utime(entry_dir, None)
+                except OSError:
+                    pass
+                return {
+                    "entry_dir": entry_dir,
+                    "object_path": object_path,
+                    "manifest": manifest,
+                    "include_notes": [str(x) for x in notes],
+                }
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def restore(self, hit, obj_abs):
+        if not hit:
+            return False
+        try:
+            out_dir = os.path.dirname(obj_abs) or "."
+            os.makedirs(out_dir, exist_ok=True)
+            with _OBJ_CACHE_LOCK:
+                if not os.path.isfile(hit["object_path"]):
+                    return False
+                fd, tmp = tempfile.mkstemp(prefix=".objcache_", dir=out_dir)
+                os.close(fd)
+                try:
+                    shutil.copyfile(hit["object_path"], tmp)
+                    os.replace(tmp, obj_abs)
+                    return True
+                except OSError:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    return False
+        except OSError:
+            return False
+
+    def _deps_from_pre(self, pre_path, source, include_log):
+        return _obj_cache_deps_from_pre(
+            pre_path, source, self.include_dirs, include_log=include_log, cwd=os.getcwd()
+        )
+
+    def store(self, source, kind, obj_abs, pre_path=None, pch_digest="", include_log=""):
+        if not self.enabled:
+            return False
+        if not pre_path or not os.path.isfile(pre_path):
+            return False
+        try:
+            obj_size = os.path.getsize(obj_abs)
+        except OSError:
+            return False
+        if obj_size <= 0 or obj_size > self.limit_bytes:
+            return False
+        key = self.lookup_key(source, kind)
+        source_sha = _hash_file(source)
+        pre_sha = _hash_file(pre_path)
+        deps = self._deps_from_pre(pre_path, source, include_log) if pre_sha else []
+        notes = show_includes_lines(include_log) if include_log else []
+        full = hashlib.sha256()
+        full.update(key.encode("ascii"))
+        full.update((pre_sha or "").encode("ascii"))
+        full.update((pch_digest or "").encode("ascii"))
+        for dep in deps:
+            dep_text = "%s|%s|%s|%s|" % (dep[0], dep[1], dep[2],
+                                         dep[3] if len(dep) > 3 else "")
+            full.update(dep_text.encode("utf-8", "replace"))
+        entry_dir = os.path.join(self.root, key)
+        manifest = {
+            "version": OBJ_CACHE_VERSION,
+            "key": key,
+            "full_key": full.hexdigest(),
+            "object": OBJ_CACHE_OBJECT,
+            "object_path": os.path.join(entry_dir, OBJ_CACHE_OBJECT),
+            "size": int(obj_size),
+            "output_size": int(obj_size),
+            "object_sha256": _hash_file(obj_abs),
+            "source": os.path.abspath(source),
+            "source_sha256": source_sha,
+            "preprocessed_sha256": pre_sha,
+            "flags": list(self.flags),
+            "kind": kind,
+            "pch_digest": pch_digest or "",
+            "tool_fingerprint": self.tool_fingerprint,
+            "deps": deps,
+            "include_notes": notes,
+            "created_ns": time.time_ns(),
+        }
+        try:
+            with _OBJ_CACHE_LOCK:
+                os.makedirs(self.root, exist_ok=True)
+                entry_dir = os.path.join(self.root, key)
+                os.makedirs(entry_dir, exist_ok=True)
+                obj_path = os.path.join(entry_dir, OBJ_CACHE_OBJECT)
+                tmp_obj = os.path.join(entry_dir, ".object.%d.%d.tmp" % (os.getpid(), threading.get_ident()))
+                tmp_manifest = os.path.join(entry_dir, ".manifest.%d.%d.tmp" % (os.getpid(), threading.get_ident()))
+                try:
+                    shutil.copyfile(obj_abs, tmp_obj)
+                    os.replace(tmp_obj, obj_path)
+                    with open(tmp_manifest, "w", encoding="utf-8", newline="\n") as handle:
+                        json.dump(manifest, handle, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+                    os.replace(tmp_manifest, os.path.join(entry_dir, OBJ_CACHE_MANIFEST))
+                finally:
+                    for tmp in (tmp_obj, tmp_manifest):
+                        try:
+                            if os.path.exists(tmp):
+                                os.unlink(tmp)
+                        except OSError:
+                            pass
+                self._evict_locked()
+                return True
+        except OSError:
+            return False
+
+    def _evict_locked(self):
+        if not os.path.isdir(self.root):
+            return
+        entries = []
+        total = 0
+        try:
+            with os.scandir(self.root) as it:
+                for entry in it:
+                    if not entry.is_dir():
+                        continue
+                    size = 0
+                    for dirpath, _dirnames, filenames in os.walk(entry.path):
+                        for name in filenames:
+                            try:
+                                size += os.path.getsize(os.path.join(dirpath, name))
+                            except OSError:
+                                pass
+                    try:
+                        mtime = entry.stat().st_mtime_ns
+                    except OSError:
+                        mtime = 0
+                    entries.append((mtime, size, entry.path))
+                    total += size
+        except OSError:
+            return
+        if total <= self.limit_bytes:
+            return
+        for _mtime, size, path in sorted(entries):
+            if total <= self.limit_bytes:
+                break
+            shutil.rmtree(path, ignore_errors=True)
+            total -= size
+
+
+def _obj_cache_hit_record(item, hit, elapsed, show_includes):
+    record = item["record"]
+    record.update({
+        "route": "cached_obj",
+        "status": "CACHE_HIT",
+        "reason": "object_cache",
+        "cache_hit": True,
+        "seconds": {
+            "total": round(elapsed, 3),
+            "gpu": 0.0,
+            "preprocess": 0.0,
+            "front": 0.0,
+            "gpu2exe": 0.0,
+            "cl": 0.0,
+        },
+    })
+    return record
 
 
 def _lock_file(handle):
@@ -975,6 +1399,7 @@ def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=Fals
     if pch_cache_file_valid(cache_path):
         if meta is not None:
             meta["cache_hit"] = True
+            meta["digest"] = digest
         if verbose:
             print("gpu2exe-driver: PCH cache hit %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)), file=sys.stderr)
         return cache_path
@@ -1004,6 +1429,7 @@ def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=Fals
             os.replace(tmp_pch, cache_path)
             if meta is not None:
                 meta["cache_hit"] = False
+                meta["digest"] = digest
             if verbose:
                 print("gpu2exe-driver: PCH built %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)), file=sys.stderr)
             return cache_path
@@ -1361,6 +1787,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
     front_path = tools["front"]
     front_gpu_path = tools.get("front_gpu")
     normalized_flags = normalize_cl_flags(base_flags, opts["normalize_abi"])
+    object_cache = ObjectCache(opts, tools, normalized_flags, env, show_includes)
 
     os.makedirs(os.path.dirname(obj_abs) or ".", exist_ok=True)
     try:
@@ -1373,8 +1800,40 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
         "tu": tu_display,
         "kind": kind,
         "obj": obj_display,
+        "cache_hit": False,
         "ts": round(time.time(), 3),
     }
+
+    def store_cached_object(pre_path=None, pre_summary=""):
+        if not object_cache.enabled:
+            return
+        if not pre_path or not os.path.isfile(pre_path):
+            return
+        try:
+            object_cache.store(
+                source,
+                kind,
+                obj_abs,
+                pre_path=pre_path,
+                include_log=pre_summary,
+            )
+        except Exception:
+            pass
+
+    if object_cache.enabled:
+        hit = None
+        try:
+            hit = object_cache.lookup(source, kind)
+        except Exception:
+            hit = None
+        if hit and object_cache.restore(hit, obj_abs):
+            elapsed = time.perf_counter() - total_start
+            record = _obj_cache_hit_record({"record": record}, hit, elapsed, show_includes)
+            if show_includes:
+                for line in hit.get("include_notes") or []:
+                    print(line, flush=True)
+            append_record(resolve_state_file(opts), record)
+            return True, "", 0
 
     # CPU_O2_TUS route: straight to cl /O2, skipping the GPU path.
     if is_cpu_o2(source, opts["cpu_o2"]):
@@ -1392,6 +1851,28 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
             append_record(resolve_state_file(opts), record)
             return False, message, 1
         flags = force_o2(normalized_flags)
+        o2_tmp_dir = None
+        o2_pre_path = None
+        o2_pre_summary = ""
+        if object_cache.enabled:
+            try:
+                o2_tmp_root = opts.get("work_dir") or tempfile.gettempdir()
+                os.makedirs(o2_tmp_root, exist_ok=True)
+                o2_tmp_dir = tempfile.mkdtemp(prefix="gpu2exe_driver_", dir=o2_tmp_root)
+                o2_pre_path = os.path.join(o2_tmp_dir, "tu.i")
+                pre_cmd = (
+                    tool_command(cl_path)
+                    + ["/nologo", "/P", "/Fi" + o2_pre_path]
+                    + normalized_flags
+                )
+                if show_includes:
+                    pre_cmd.append("/showIncludes")
+                pre_cmd.append(source)
+                pre_result = run_tool(pre_cmd, opts["preprocess_timeout"], env=env)
+                if pre_result["rc"] == 0 and os.path.isfile(o2_pre_path) and os.path.getsize(o2_pre_path) > 0:
+                    o2_pre_summary = pre_result["log"]
+            except OSError:
+                pass
         cmd = tool_command(cl_path) + ["/nologo", "/c"] + flags
         if show_includes:
             cmd.append("/showIncludes")
@@ -1412,6 +1893,9 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                     },
                 }
             )
+            store_cached_object(o2_pre_path, o2_pre_summary)
+            if o2_tmp_dir:
+                shutil.rmtree(o2_tmp_dir, ignore_errors=True)
             append_record(resolve_state_file(opts), record)
             return True, "", 0
         reason = "cl_timeout" if result["timed_out"] else "cl_failed"
@@ -1425,6 +1909,8 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                 "seconds": {"total": elapsed, "cl": round(result["seconds"], 3)},
             }
         )
+        if o2_tmp_dir:
+            shutil.rmtree(o2_tmp_dir, ignore_errors=True)
         append_record(resolve_state_file(opts), record)
         message = "gpu2exe-driver: %s: CPU_O2 compile failed (%s)" % (tu_display, reason)
         print(message, file=sys.stderr)
@@ -1447,7 +1933,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
         bundle_path = os.path.join(tmp_dir, "tu.gxir")
         gpu_obj = os.path.join(tmp_dir, "tu.gpu.obj")
 
-        need_preprocess = kind == "cpp" or (kind == "c" and show_includes)
+        need_preprocess = kind == "cpp" or (kind == "c" and (show_includes or object_cache.enabled))
         if need_preprocess:
             if cl_path is None:
                 gpu_fail_reason = "preprocess_cl_missing"
@@ -1662,6 +2148,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                         },
                     }
                 )
+                store_cached_object(pre_path, pre_summary)
                 append_record(resolve_state_file(opts), record)
                 return True, "", 0
             gpu_fail_reason = "empty_object"
@@ -1745,6 +2232,7 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
                     },
                 }
             )
+            store_cached_object(pre_path, pre_summary)
             append_record(resolve_state_file(opts), record)
             return True, "", 0
         reason = "cl_timeout" if result["timed_out"] else "cl_failed"
@@ -1865,6 +2353,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
     gpu_path = tools["gpu2exe"]
     front_path = tools["front"]
     front_gpu_path = tools.get("front_gpu")
+    object_cache = ObjectCache(opts, tools, normalized_flags, env, show_includes)
 
     cond = threading.Condition()
     state = {"cpu": 0, "gpu": 0, "stop": False}
@@ -1994,8 +2483,28 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             "tu": tu_display,
             "kind": kind,
             "obj": display_tu(obj),
+            "cache_hit": False,
             "ts": round(time.time(), 3),
         }
+
+    def cache_store_item(item):
+        if object_cache is None or item["record"].get("cache_hit"):
+            return
+        pre_path = item.get("pre")
+        if not pre_path or not os.path.isfile(pre_path):
+            return
+        try:
+            object_cache.store(
+                item["source"],
+                item["kind"],
+                item["obj_abs"],
+                pre_path=pre_path,
+                pch_digest=item.get("pch_digest", ""),
+                include_log=item.get("pre_summary", ""),
+            )
+        except Exception:
+            if opts.get("verbose"):
+                lock_print("gpu2exe-driver: object cache store failed for %s" % item["tu_display"])
 
     def pch_record_fields(item):
         if "pch_path" not in item and "pch_used" not in item:
@@ -2076,6 +2585,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     "gpu2exe": round(gpu_s, 3), "cl": cl_seconds,
                 },
             })
+            cache_store_item(item)
             append_record(state_file, record)
             cleanup_item(item)
             return
@@ -2129,6 +2639,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                 "gpu2exe": round(gpu_s, 3), "cl": 0.0,
             },
         })
+        cache_store_item(item)
         append_record(state_file, record)
         cleanup_item(item)
 
@@ -2147,6 +2658,20 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             append_record(state_file, record)
             set_failure(1)
             return
+        if object_cache.enabled:
+            try:
+                _tmp_dir, pre_path, _c_path, _bundle, _gpu_obj = ensure_item_paths(item)
+                pre_cmd = tool_command(cl_path) + ["/nologo", "/P", "/Fi" + pre_path] + normalized_flags
+                if show_includes:
+                    pre_cmd.append("/showIncludes")
+                pre_cmd.append(source)
+                with memory_slot(300):
+                    pre_result = run_tool(pre_cmd, opts["preprocess_timeout"], env=env)
+                item["preprocess_seconds"] = pre_result["seconds"]
+                if pre_result["rc"] == 0 and os.path.isfile(pre_path) and os.path.getsize(pre_path) > 0:
+                    item["pre_summary"] = pre_result["log"]
+            except OSError:
+                pass
         flags = force_o2(normalized_flags)
         cmd = tool_command(cl_path) + ["/nologo", "/c"] + flags
         if show_includes:
@@ -2163,6 +2688,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                 "route": "cpu_o2", "status": "CPU_O2", "reason": "cpu_o2_list",
                 "seconds": {"total": elapsed, "cl": round(result["seconds"], 3)},
             })
+            cache_store_item(item)
+            cleanup_item(item)
             append_record(state_file, record)
             return
         reason = "cl_timeout" if result["timed_out"] else "cl_failed"
@@ -2172,6 +2699,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             "route": "failed", "status": "COMPILE_FAIL", "reason": reason,
             "seconds": {"total": elapsed, "cl": round(result["seconds"], 3)},
         })
+        cleanup_item(item)
         append_record(state_file, record)
         lock_print("gpu2exe-driver: %s: CPU_O2 compile failed (%s)"
                    % (item["tu_display"], reason))
@@ -2272,6 +2800,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     "gpu2exe": round(gpu_s, 3), "cl": cl_seconds,
                 },
             })
+            cache_store_item(item)
             append_record(state_file, record)
             cleanup_item(item)
             return
@@ -2306,7 +2835,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         item["started"] = started
         gpu_fail_reason = ""
         gpu_fail_log = ""
-        need_preprocess = kind == "cpp" or (kind == "c" and show_includes)
+        need_preprocess = kind == "cpp" or (kind == "c" and (show_includes or object_cache.enabled))
         if item.get("preprocess_done"):
             gpu_fail_reason = item.get("pre_fail_reason", "")
             gpu_fail_log = item.get("pre_fail_log", "")
@@ -2754,6 +3283,22 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         }
         items.append(item)
 
+    for item in items:
+        if not object_cache.enabled:
+            break
+        try:
+            hit = object_cache.lookup(item["source"], item["kind"])
+        except Exception:
+            hit = None
+        if hit and object_cache.restore(hit, item["obj_abs"]):
+            elapsed = time.perf_counter() - item["started"]
+            record = _obj_cache_hit_record(item, hit, elapsed, show_includes)
+            if show_includes:
+                for line in hit.get("include_notes") or []:
+                    print(line, flush=True)
+            append_record(state_file, record)
+            item["cached_hit"] = True
+
     pool = ThreadPoolExecutor(max_workers=jobs)
     pch_tmp_root = None
     pch_verbose = bool(opts.get("verbose"))
@@ -2768,7 +3313,12 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         elif front_path is None:
             log_pch_skip("frontend path unavailable (prefix=0 bytes)")
         else:
-            candidates = [it for it in items if it["kind"] == "cpp" and not is_cpu_o2(it["source"], opts["cpu_o2"])]
+            candidates = [
+                it for it in items
+                if not it.get("cached_hit")
+                and it["kind"] == "cpp"
+                and not is_cpu_o2(it["source"], opts["cpu_o2"])
+            ]
             if len(candidates) < 2:
                 log_pch_skip("fewer than 2 eligible C++ TUs (%d) (prefix=0 bytes)" % len(candidates))
             else:
@@ -2851,6 +3401,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                                 it["pch_path"] = pch_path
                                 it["pch_prefix_len"] = len(prefix)
                                 it["pch_cache_hit"] = bool(pch_meta.get("cache_hit"))
+                                it["pch_digest"] = pch_meta.get("digest", "")
                                 it["pch_anchor"] = anchor
                                 it["pch_skip_len"] = skip
                                 remaining.discard(idx)
@@ -2870,10 +3421,12 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
     try:
         for item in items:
             source = item["source"]
+            if item.get("cached_hit"):
+                continue
             if is_cpu_o2(source, opts["cpu_o2"]):
                 submit_cpu(compile_o2_task, item)
                 continue
-            if item["kind"] == "c" and not show_includes:
+            if item["kind"] == "c" and not show_includes and not object_cache.enabled:
                 item["mode"] = "c"
                 item["gpu_src"] = source
                 item["extra_flags"] = tuple(translate_gpu_c_flags(base_flags))
@@ -2925,6 +3478,7 @@ def print_summary(state_file, verbose=False, stream=None):
     gpu_total = gpu_c + gpu_cpp + gpu_dir
     cpu_o2 = counts.get("cpu_o2", 0)
     cpu_steal = counts.get("cpu_steal", 0)
+    cached = counts.get("cached_obj", 0)
     fallback = counts.get("msvc_fallback", 0)
     failed = counts.get("failed", 0)
     total_seconds = 0.0
@@ -2941,7 +3495,7 @@ def print_summary(state_file, verbose=False, stream=None):
     steal_text = (" | CPU-steal %d" % cpu_steal) if cpu_steal else ""
     header = (
         "gpu2exe hybrid driver summary: %d TUs | GPU %d (C %d, C++ %d, direct-IR %d) | "
-        "CPU-O2 %d%s | MSVC fallback %d | failed %d | total %.2fs (GPU %.2fs, CPU %.2fs)"
+        "CPU-O2 %d%s | cached %d | MSVC fallback %d | failed %d | total %.2fs (GPU %.2fs, CPU %.2fs)"
         % (
             len(recs),
             gpu_total,
@@ -2950,6 +3504,7 @@ def print_summary(state_file, verbose=False, stream=None):
             gpu_dir,
             cpu_o2,
             steal_text,
+            cached,
             fallback,
             failed,
             total_seconds,
@@ -2978,6 +3533,9 @@ def print_summary(state_file, verbose=False, stream=None):
     steal_tus = sorted(rec.get("tu", "?") for rec in recs if rec.get("route") == "cpu_steal")
     if steal_tus:
         print("  CPU-steal TUs: " + _join_names(steal_tus), file=stream)
+    cached_tus = sorted(rec.get("tu", "?") for rec in recs if rec.get("route") == "cached_obj")
+    if cached_tus:
+        print("  cached TUs: " + _join_names(cached_tus), file=stream)
     failed_tus = sorted(
         "%s (%s)" % (rec.get("tu", "?"), rec.get("reason", "unknown"))
         for rec in recs
