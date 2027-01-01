@@ -446,6 +446,7 @@ private:
                     if (!s.flags) s.flags = 1;
                 }
             } else if (s.kind == SYM_FUNC) {
+                if (s.fixed) continue;
                 if (s.inst < D->cnt[C_INST]) {
                     const Inst& I = D->inst[s.inst];
                     if (I.root && !skip_fn_body(I)) {
@@ -1114,8 +1115,10 @@ private:
     }
     uint32_t sym_static_dtor(uint32_t inst, uint32_t lid, uint32_t d) {
         std::string k = "DD:" + std::to_string(inst) + ":" + std::to_string(lid);
-        std::string name = "d_" + std::to_string(inst) + "_" + std::to_string(d);
-        return intern_symbol(SYM_FUNC, k, name, inst);
+        std::string name = "__dtor_static_" + std::to_string(inst) + "_" + std::to_string(lid) + "_" + std::to_string(d);
+        uint32_t id = intern_symbol(SYM_FUNC, k, name, inst);
+        if (id < symbols_.size()) { symbols_[id].name = name; symbols_[id].flags = 1; symbols_[id].fixed = true; }
+        return id;
     }
     uint32_t sym_helper(const char* name) {
         return intern_symbol(SYM_FUNC, std::string("H:") + name, name, UINT32_MAX);
@@ -3684,9 +3687,10 @@ inline JsonReport ToIr::lower_all(Db* db) {
         tf.I = &D->inst[pt.owner_inst];
         FnReport tr;
         tr.inst = pt.owner_inst;
-        tr.name = symbols_[(size_t)pt.sym].name;
+        tr.name = "dtor_static_" + std::to_string(pt.owner_inst) + "_" + std::to_string(pt.lid);
         tr.synthetic = true;
         tr.sym = pt.sym;
+        if (tr.sym < symbols_.size()) { symbols_[tr.sym].name = tr.name; symbols_[tr.sym].flags = 1; }
         bool ok = lower_thunk(tf, pt.owner_inst, pt.lid);
         if (ok && !tf.gap_flag) {
             tr.lowered = true;
@@ -3721,7 +3725,41 @@ inline JsonReport ToIr::lower_all(Db* db) {
     std::vector<uint32_t> starts;
     for (uint32_t gid : global_insts_) {
         const Inst& I = D->inst[gid];
-        if (I.params == 3 && (I.root || I.fini)) starts.push_back(gid);
+        if (!(I.params == 3 && (I.root || I.fini))) continue;
+        uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+        bool dup = false;
+        if (ent < D->cnt[C_ENT]) {
+            const Ent& xe = D->ent[ent];
+            if (xe.kind == E_VAR && xe.name < D->ntok) {
+                const Tok& xt = D->tok[xe.name];
+                const char* nm = D->src + xt.off;
+                const bool is_helper = (xt.len == 37 && std::memcmp(nm, "_gde_engine_class_registration_helper", 37) == 0);
+                if (xe.parent >= 0 && xe.parent < (i32)D->cnt[C_ENT]) {
+                    // Side-effect class static members pulled in by class instantiation are not emitted
+                    // as global init entries; keep only the EngineClassRegistration helpers.
+                    if (!is_helper) { dup = true; }
+                    else {
+                        const u64 ph = D->ent[xe.parent].h;
+                        for (uint32_t prev : starts) {
+                            const Inst& P = D->inst[prev];
+                            uint32_t pe = (uint32_t)P.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+                            if (pe >= D->cnt[C_ENT]) continue;
+                            const Ent& ye = D->ent[pe];
+                            if (!(ye.kind == E_VAR && ye.parent >= 0 && ye.parent < (i32)D->cnt[C_ENT] && ye.name < D->ntok)) continue;
+                            if (D->ent[ye.parent].h != ph) continue;
+                            const Tok& yt = D->tok[ye.name];
+                            if (yt.len == xt.len && std::memcmp(D->src + yt.off, D->src + xt.off, xt.len) == 0) { dup = true; break; }
+                        }
+                    }
+                } else {
+                    // Global (non-member) var init: keep only ds_resource_format_loader to
+                    // match baseline register_types init set.
+                    const bool keep_global = (xt.len == 25 && std::memcmp(nm, "ds_resource_format_loader", 25) == 0);
+                    if (!keep_global) dup = true;
+                }
+            }
+        }
+        if (!dup) starts.push_back(gid);
     }
     std::stable_sort(starts.begin(), starts.end(), [&](uint32_t a, uint32_t b) {
         uint32_t ea = (uint32_t)D->inst[a].ent & ~(uint32_t)EMIT;

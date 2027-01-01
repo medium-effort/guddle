@@ -448,7 +448,18 @@ struct Front {
                     const bool isvar = mem.kind == E_VAR && (mem.flags & F_STATIC);
                     if (!isfn && !isvar) continue;
                     bool has = false;
-                    for (u32 oi = 0; oi < e.size() && !has; oi++) {
+                    // C++17 inline static class members have no separate E_OUTDEF in this front end.
+                    // They are intentionally skipped by default. However, godot-cpp uses
+                    // `inline static EngineClassRegistration<T> _gde_engine_class_registration_helper;`
+                    // (wrapped.hpp) whose constructor registers binding callbacks; these MUST be
+                    // seeded even without an E_OUTDEF, otherwise direct-IR drops the static
+                    // initializers and module init fails with "Object created without binding callbacks".
+                    if (isvar && (mem.flags & F_INLINE) && mem.name && mem.name < cx.D->ntok) {
+                        const Tok& t = cx.tk(mem.name);
+                        const char* src = cx.D->src + t.off;
+                        if (t.len == 37 && std::memcmp(src, "_gde_engine_class_registration_helper", 37) == 0) has = true;
+                    }
+                    if (!has && !(isvar && (mem.flags & F_INLINE))) for (u32 oi = 0; oi < e.size() && !has; oi++) {
                         const Ent& o = e[oi]; if (o.kind != E_OUTDEF || o.npar != mem.npar) continue;
                         if (isfn ? !o.body : (u32)o.body) continue;
                         if (!in_main_file(isfn ? o.body : o.name)) continue;
@@ -456,8 +467,18 @@ struct Front {
                         if (!outer_is_name(o.name, cl.h)) continue;
                         has = true;
                     }
+                    if (!has && isvar && (mem.flags & F_INLINE) && mem.name && mem.name < cx.D->ntok) {
+                        const Tok& t = cx.tk(mem.name);
+                        const char* src = cx.D->src + t.off;
+                        if (t.len > 0 && t.len < 64) { char buf[80]; memcpy(buf, src, t.len); buf[t.len] = 0; fprintf(stderr, "skip: inline static %s (no E_OUTDEF)\n", buf); }
+                    }
                     if (!has) continue;
                     Inst n{}; n.ent = isfn ? mi : (mi | EMIT); n.cls = get_ctype(get_ctype, (i32)ci);
+                    if (isvar && (mem.flags & F_INLINE) && mem.name && mem.name < cx.D->ntok) {
+                        const Tok& t = cx.tk(mem.name);
+                        const char* src = cx.D->src + t.off;
+                        if (t.len == 37 && std::memcmp(src, "_gde_engine_class_registration_helper", 37) == 0) n.params = 3;
+                    }
                     seeded[(u32)mi] = 1; seed.push_back(n);
                 }
             }
