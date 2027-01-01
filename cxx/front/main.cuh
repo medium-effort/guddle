@@ -376,9 +376,14 @@ struct Front {
         }
         const std::string main_file = marks.empty() ? std::string() : (marks[0].pos == 0 ? marks[0].name : file);
         std::vector<Tok> host_tok;
-        if (!m.cpu && !marks.empty()) host_tok = m.read(h.tok, (size_t)h.ntok + 1);
+        if (!m.cpu && !marks.empty()) host_tok = m.read(h.tok, (size_t)h.ntok + 2);
         auto tok_file = [&](u32 tok) -> const std::string* {
             if (marks.empty()) return nullptr;
+            if (m.cpu) {
+                if (tok >= h.ntok) return nullptr;
+            } else {
+                if (tok >= host_tok.size()) return nullptr;
+            }
             const size_t off = m.cpu ? h.tok[tok].off : host_tok[tok].off;
             auto it = std::upper_bound(marks.begin(), marks.end(), off, [](size_t off, const FileMark& a) { return off < a.pos; });
             if (it == marks.begin()) return nullptr;
@@ -409,13 +414,13 @@ struct Front {
         };
         std::vector<u32> host_main_ent(e.size(), 0);
         for (u32 i = 0; i < e.size(); i++) {
-            const Ent& x = e[i]; if ((x.kind != E_CLASS && x.kind != E_FUNC) || !x.body) continue;
+            const Ent& x = e[i]; if ((x.kind != E_CLASS && x.kind != E_FUNC) || !x.body || x.body >= h.ntok) continue;
             if (in_main_file(x.body)) host_main_ent[i] = 1;
             else { const std::string* fn = tok_file(x.body); if (fn && same_dir(*fn)) host_main_ent[i] = 1; }
         }
         for (u32 i = 0; i < e.size(); i++) { // where to start: main, and whatever else must be right
             const Ent& x = e[i]; if (x.parent >= 0 || (x.flags & (F_TEMPLATE | F_INLINE | F_CONSTEXPR | F_FULLSPEC))) continue; Inst n{};
-            if (x.flags & F_LAMBDA) continue; if (x.kind == E_FUNC && x.body && !(x.flags & F_STATIC)) { if (!in_main_file(x.body)) continue; n.ent = (i32)i; } else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) { if (!in_main_file(x.name)) continue; n.ent = (i32)i | EMIT; } else continue; if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size(); seed.push_back(n);
+            if (x.flags & F_LAMBDA) continue; if (x.body >= h.ntok || x.name >= h.ntok) continue; if (x.kind == E_FUNC && x.body && !(x.flags & F_STATIC)) { if (!in_main_file(x.body)) continue; n.ent = (i32)i; } else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) { if (!in_main_file(x.name)) continue; n.ent = (i32)i | EMIT; } else continue; if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size(); seed.push_back(n);
         }
         const bool lib = !mn; // library/TU mode: emit all externally visible definitions without main
         if (lib && export_all) { // also emit out-of-line member definitions and static member variables defined in this TU
