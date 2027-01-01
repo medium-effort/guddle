@@ -233,15 +233,34 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     std::string input = f.text;
     const u32 input_bits = Front::stop_markers(input);
     Front::blank_raise_handler(input);
-    const bool full = input.size() >= h.prefix_len && memcmp(input.data(), h.payload + h.off_text, h.prefix_len) == 0;
+    const char* prefix = (const char*)h.payload + h.off_text;
+    auto starts_with_prefix = [&](size_t off) -> bool {
+        return off <= input.size() && input.size() - off >= h.prefix_len &&
+            memcmp(input.data() + off, prefix, h.prefix_len) == 0;
+    };
+    size_t prefix_at = 0;
+    bool full = starts_with_prefix(0);
+    if (!full) {
+        // cl /P prefixes each TU with per-TU declarations and headers before the
+        // shared snapshot prefix. Keep that leading text in the compile input and
+        // shift the saved token/lexer offsets so output matches the non-PCH path.
+        const size_t pos = input.find(prefix, 0, h.prefix_len);
+        if (pos != std::string::npos && starts_with_prefix(pos)) {
+            prefix_at = pos;
+            full = true;
+        }
+    }
     std::string combined;
     if (full) combined = std::move(input);
-    else { combined.reserve(h.prefix_len + input.size()); combined.append((const char*)h.payload + h.off_text, h.prefix_len); combined.append(input); }
+    else { combined.reserve(h.prefix_len + input.size()); combined.append(prefix, h.prefix_len); combined.append(input); }
+    const size_t prefix_end = prefix_at + h.prefix_len;
+    if (prefix_end > combined.size()) { fprintf(stderr, "PCH: prefix does not fit input\n"); return false; }
     f.text = std::move(combined);
     f.file = in_path;
     Front::append_source_tail(f.text, h.stop_bits | input_bits);
     Front::blank_raise_handler(f.text);
     const u32 final_nsrc = (u32)f.text.size();
+    const u32 prefix_at32 = (u32)prefix_at;
     f.h = Db{};
     f.d = nullptr;
     f.allocate_db(final_nsrc);
@@ -269,7 +288,7 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     }
     f.items = h.items;
     // Decode the prefix tokens directly into the new token arena.
-    const u32 token_cap = h.saved_ntok + (final_nsrc - h.prefix_len) + 2;
+    const u32 token_cap = h.saved_ntok + (final_nsrc - (u32)prefix_end) + 2;
     f.h.tok = f.m.alloc<Tok>(token_cap);
     const u8* tp = h.payload + h.off_tok;
     const u8* te = tp + (size_t)h.tok_bytes;
@@ -292,7 +311,8 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
             if ((em & 2) && !pch_io::get_var(tp, te, al)) { fprintf(stderr, "PCH: damaged token stream\n"); return false; }
             if ((em & 4) && !pch_io::get_var(tp, te, at)) { fprintf(stderr, "PCH: damaged token stream\n"); return false; }
         }
-        Tok t{}; t.h = hv; t.off = prev_off + (u32)d_off; prev_off = t.off; t.len = (u32)ln;
+        prev_off += (u32)d_off;
+        Tok t{}; t.h = hv; t.off = prefix_at32 + prev_off; t.len = (u32)ln;
         if (t.off > final_nsrc || t.len > final_nsrc - t.off) { fprintf(stderr, "PCH: token outside source\n"); return false; }
         t.kind = kind; t.adj = adj; t.pack = (u8)pk; t.align = (u8)al; t.attr = (u32)at;
         f.h.tok[i] = t;
@@ -300,6 +320,8 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     if (tp != te) { fprintf(stderr, "PCH: token stream size mismatch\n"); return false; }
     // Lex the suffix plus synthetic tail starting at the saved lexer state.
     LexState st = h.lex;
+    st.pos += prefix_at32;
+    st.end += prefix_at32;
     f.h.cap_tok = token_cap;
     f.m.put(f.d, &f.h, 1);
     Lexer lx; lx.D = f.d;

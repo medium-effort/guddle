@@ -121,6 +121,39 @@ def main():
             return 1
         print("ok    suffix-only input parity")
 
+        # A cl /P preprocessed TU starts with a per-TU "#line 1" line before the
+        # shared header prefix. Keep that line in the compile text and still use
+        # the snapshot, producing byte-identical output to the non-PCH path.
+        lead_header = '#line 1 "shared.hpp"\nnamespace hdr { struct S { int a; int get() const { return a; } }; inline int hf(int x) { return x + 1; } }\n'
+        lead_body_a = "int use_a(int x) { hdr::S s; s.a = x; return s.get() + hdr::hf(x); }\nint main() { return use_a(3) == 4 ? 0 : 1; }\n"
+        lead_body_b = "int use_b(int x) { hdr::S s; s.a = x; return s.get() + hdr::hf(x); }\n"
+        lead_pch = work / "lead.pch"
+        hpath.write_text(lead_header, encoding="utf-8")
+        rc, _, out, err = run(["--cpu", "--emit-pch", str(lead_pch), str(hpath)])
+        if rc != 0 or not lead_pch.is_file():
+            print("FAIL lead emit-pch (%d): %s %s" % (rc, out[:200], err[:200]))
+            return 1
+        for name, body in (("A", lead_body_a), ("B", lead_body_b)):
+            stem = name.lower()
+            real_c = work / ("real%s.i" % name)
+            real_c.write_text('#line 1 "real%s.cpp"\r\n' % stem + lead_header + '#line 2 "real%s.cpp"\r\n' % stem + body, encoding="utf-8")
+            real_base = work / ("realbase%s.c" % name)
+            real_pch = work / ("realpch%s.c" % name)
+            rc1, _, _, e1 = compile_c(real_c, real_base, False)
+            rc2, _, _, e2 = run(["--cpu", "--all", "--use-pch", str(lead_pch), str(real_c), str(real_pch)])
+            if rc1 != 0 or rc2 != 0:
+                print("FAIL leading #line compile %s: base=%d (%s) pch=%d (%s)" % (name, rc1, e1[:160], rc2, e2[:160]))
+                return 1
+            if real_base.read_bytes() != real_pch.read_bytes():
+                print("FAIL leading #line output parity %s: base=%d pch=%d bytes" % (name, real_base.stat().st_size, real_pch.stat().st_size))
+                return 1
+            rc1, _, o1, e1 = run(["--cpu", "--tokens", str(real_c)])
+            rc2, _, o2, e2 = run(["--cpu", "--use-pch", str(lead_pch), "--tokens", str(real_c)])
+            if rc1 != 0 or rc2 != 0 or o1 != o2:
+                print("FAIL leading #line token parity %s rc=%d/%d: base=%r pch=%r err=%r/%r" % (name, rc1, rc2, o1[:120], o2[:120], e1[:160], e2[:160]))
+                return 1
+            print("ok    leading #line input parity TU %s (%d C bytes)" % (name, real_base.stat().st_size))
+
         # Corrupt/version/truncation rejection.
         raw = bytearray(pch.read_bytes())
         bad = work / "bad_version.pch"
