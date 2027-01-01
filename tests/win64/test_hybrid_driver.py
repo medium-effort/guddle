@@ -44,6 +44,25 @@ def write_coff(path, empty=False, bad_magic=False):
     pathlib.Path(path).write_bytes(data)
 
 
+def fake_pch_bytes():
+    h = 14695981039346656037
+    h ^= 0x78 + 0x9E3779B97F4A7C15 + ((h << 6) & ((1 << 64) - 1)) + (h >> 2)
+    h = (h & ((1 << 64) - 1)) * 1099511628211 & ((1 << 64) - 1)
+    payload = b"x"
+    head = bytearray()
+    head += b"GXPCH001"
+    head += struct.pack("<II", 1, 0x01020304)
+    head += struct.pack("<9I", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    head += struct.pack("<QQQ", len(payload), h, 0)
+    head += struct.pack("<5I", 1, 1, 1, 1, 0)
+    head += struct.pack("<10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    head += struct.pack("<4I", 0, 0, 0, 0)
+    head += bytes([0, 0, 0, 0])
+    head += struct.pack("<Q", 0)
+    head += struct.pack("<I", 0)
+    return bytes(head) + payload
+
+
 def append_log(log_path, record):
     line = json.dumps(record) + "\n"
     lock_path = log_path + ".lock"
@@ -143,7 +162,7 @@ def main():
                 return 1
             out = argv[argv.index("--emit-pch") + 1]
             pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True)
-            pathlib.Path(out).write_bytes(b"GXPCH001" + b"x" * 32)
+            pathlib.Path(out).write_bytes(fake_pch_bytes())
             return 0
         if "--use-pch" in argv and fcfg.get("fail_use_pch"):
             sys.stderr.write("pch: fake use failure\n")
@@ -173,6 +192,18 @@ def main():
             pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True)
             cl_cfg = cfg.get("cl") or {}
             pre_text = cl_cfg.get("preprocess_text")
+            by_source = cl_cfg.get("preprocess_by_source")
+            if isinstance(by_source, dict):
+                src = None
+                for arg in argv:
+                    if arg.startswith(("/", "-")):
+                        continue
+                    if pathlib.Path(arg).suffix.lower() in (".c", ".cpp", ".cc", ".cxx"):
+                        src = arg
+                if src is not None:
+                    key = pathlib.Path(src).name
+                    if key in by_source:
+                        pre_text = by_source[key]
             if pre_text is None:
                 pre_text = "#line 1 \"fake.i\"\nint fake_preprocessed;\n"
             pathlib.Path(out).write_text(pre_text, encoding="utf-8")
@@ -1158,7 +1189,150 @@ def main():
               r.returncode == 0 and len(recs) == 2 and len(use) == 2
               and len([c for c in front if "--emit-pch" in c["argv"]]) == 1
               and all(rec["route"] == "gpu_direct_ir" for rec in recs)
+              and all(rec.get("pch_used") and rec.get("pch_prefix_len", 0) > 0
+                      and rec.get("pch_cache_hit") is False for rec in recs)
               and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
+              (r.returncode, r.stderr, front, recs))
+
+        # 37b. A second direct-IR run reuses the cached PCH snapshot and reports it.
+        outdir2 = work / "objs2"
+        outdir2.mkdir()
+        state2 = base / "pch_direct_ir_reuse.jsonl"
+        r = h.compile(work, state2,
+                      ["/nologo", "/c", "/Fo" + str(outdir2) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        recs = h.read_state(state2)
+        use = [c for c in front if "--use-pch" in c["argv"] and "--ir-bundle" in c["argv"]]
+        check("--pch direct-IR cache reuse reports hit on both TUs",
+              r.returncode == 0 and len(recs) == 2 and len(use) == 2
+              and len([c for c in front if "--emit-pch" in c["argv"]]) == 0
+              and all(rec["route"] == "gpu_direct_ir" and rec.get("pch_used")
+                      and rec.get("pch_cache_hit") is True for rec in recs)
+              and all((outdir2 / (n + ".obj")).is_file() for n in ("p1", "p2")),
+              (r.returncode, r.stderr, front, recs))
+
+        # 37c. A truncated cached snapshot is re-emitted instead of reused forever.
+        cached = sorted((h.tmp / "gpu2exe_pch_cache").glob("*.pch"))
+        if cached:
+            raw = cached[0].read_bytes()
+            cached[0].write_bytes(raw[:-1])
+        outdir3 = work / "objs3"
+        outdir3.mkdir()
+        state3 = base / "pch_direct_ir_corrupt.jsonl"
+        r = h.compile(work, state3,
+                      ["/nologo", "/c", "/Fo" + str(outdir3) + "/", "/std:c++20", "p1.cpp", "p2.cpp"],
+                      {}, driver_opts=["--jobs", "2", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        recs = h.read_state(state3)
+        check("--pch rejects truncated cached snapshot and re-emits it",
+              r.returncode == 0 and len(recs) == 2 and len(cached) == 1
+              and len([c for c in front if "--emit-pch" in c["argv"]]) == 1
+              and all(rec.get("pch_used") and rec.get("pch_cache_hit") is False for rec in recs),
+              (r.returncode, r.stderr, front, recs))
+
+        # 37d. Separate include clusters get their own cached snapshots.
+        shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+        work = make_work(base, "pch_clusters")
+        cluster_a = '#line 1 "godot_defs.hpp"\n' + "".join(
+            "int godot_shared_decl_%d;\n" % i for i in range(120))
+        cluster_b = '#line 1 "other_lib.hpp"\n' + "".join(
+            "int other_shared_decl_%d;\n" % i for i in range(120))
+        pre_by_src = {}
+        for name, cluster, hdr in (
+            ("p1.cpp", cluster_a, "godot_defs.hpp"),
+            ("p2.cpp", cluster_a, "godot_defs.hpp"),
+            ("p3.cpp", cluster_b, "other_lib.hpp"),
+            ("p4.cpp", cluster_b, "other_lib.hpp"),
+        ):
+            stem = name[:-4]
+            pre_by_src[name] = '#line 1 "%s.cpp"\n%s#line 2 "%s.cpp"\nint %s_fn() { return 1; }\n' % (
+                stem, cluster, stem, stem)
+            (work / name).write_text("int %s_fn() { return 1; }\n" % stem, encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_clusters.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       "p1.cpp", "p2.cpp", "p3.cpp", "p4.cpp"],
+                      {"cl": {"preprocess_by_source": pre_by_src}},
+                      driver_opts=["--jobs", "4", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        recs = h.read_state(state)
+        use = [c for c in front if "--use-pch" in c["argv"]]
+        emitted = [c for c in front if "--emit-pch" in c["argv"]]
+        cache_files = list((h.tmp / "gpu2exe_pch_cache").glob("*.pch"))
+        pch_paths = [c["argv"][c["argv"].index("--use-pch") + 1] for c in use]
+        check("--pch clusters direct-IR TUs by shared anchor",
+              r.returncode == 0 and len(recs) == 4 and len(use) == 4
+              and len(emitted) == 2 and len(cache_files) == 2
+              and len(set(pch_paths)) == 2
+              and all(pch_paths.count(p) == 2 for p in set(pch_paths))
+              and all(rec.get("pch_used") and rec.get("pch_prefix_len", 0) > 3000 for rec in recs),
+              (r.returncode, r.stderr, front, recs))
+
+        # 37e. A direct-IR PCH failure retries without PCH and records a PCH reason.
+        work = make_work(base, "pch_direct_ir_fail")
+        (work / "f1.cpp").write_text("int f1() { return 1; }\n", encoding="utf-8")
+        (work / "f2.cpp").write_text("int f2() { return 2; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_direct_ir_fail.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "f1.cpp", "f2.cpp"],
+                      {"front": {"fail_use_pch": True}},
+                      driver_opts=["--jobs", "2", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        recs = h.read_state(state)
+        check("--pch direct-IR use failure retries without PCH",
+              r.returncode == 0 and len(recs) == 2
+              and len([c for c in front if "--use-pch" in c["argv"] and "--ir-bundle" in c["argv"]]) == 2
+              and len([c for c in front if "--use-pch" not in c["argv"] and "--ir-bundle" in c["argv"]]) == 2
+              and all(rec["route"] == "gpu_direct_ir" and rec.get("pch_fallback") == "front_pch_error"
+                      and rec.get("pch_used") is False for rec in recs),
+              (r.returncode, r.stderr, front, recs))
+
+        # 37f. TUs whose prelude before the shared anchor has declarations skip PCH
+        # instead of silently dropping those declarations.
+        shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+        work = make_work(base, "pch_non_inert_prelude")
+        pre_by_src = {}
+        for name in ("q1.cpp", "q2.cpp"):
+            stem = name[:-4]
+            pre_by_src[name] = (
+                '#line 1 "%s.cpp"\nstruct Lead { int x; };\nint lead_global = 1;\n'
+                '#line 1 "shared_non_inert.hpp"\nint shared_non_inert_decl;\n'
+                '#line 2 "%s.cpp"\nint %s_fn() { return 1; }\n' % (stem, stem, stem))
+            (work / name).write_text("int %s_fn() { return 1; }\n" % stem, encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_non_inert_prelude.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", "q1.cpp", "q2.cpp"],
+                      {"cl": {"preprocess_by_source": pre_by_src}},
+                      driver_opts=["--jobs", "2", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        recs = h.read_state(state)
+        check("--pch skips non-inert TU preludes without failed frontend retries",
+              r.returncode == 0 and len(recs) == 2 and len(front) == 2
+              and all("--use-pch" not in c["argv"] and "--emit-pch" not in c["argv"] for c in front)
+              and all(rec["route"] == "gpu_direct_ir" and "pch_used" not in rec for rec in recs),
+              (r.returncode, r.stderr, front, recs))
+
+        # 37g. Single-source --pch reports the skip instead of silently ignoring it.
+        work = make_work(base, "pch_single")
+        (work / "only.cpp").write_text("int only_one() { return 1; }\n", encoding="utf-8")
+        obj = work / "only.obj"
+        state = base / "pch_single.jsonl"
+        r = h.compile(work, state, ["/nologo", "/c", "/Fo" + str(obj), "/std:c++20", "only.cpp"],
+                      {}, driver_opts=["--pch", "--verbose", "--direct-ir"])
+        front = h.calls("front")
+        recs = h.read_state(state)
+        check("--pch single-source invocation logs explicit skip",
+              r.returncode == 0 and obj.is_file() and len(front) == 1
+              and "PCH skipped: single-source invocation" in r.stderr
+              and all("--use-pch" not in c["argv"] and "--emit-pch" not in c["argv"] for c in front)
+              and len(recs) == 1 and recs[0]["route"] == "gpu_direct_ir",
               (r.returncode, r.stderr, front, recs))
 
         # 38. --pch is skipped with GPU front (no --use-pch support there).

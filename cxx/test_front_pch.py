@@ -154,6 +154,58 @@ def main():
                 return 1
             print("ok    leading #line input parity TU %s (%d C bytes)" % (name, real_base.stat().st_size))
 
+        # Leading declarations or stateful pragmas before the PCH anchor must be
+        # rejected instead of silently omitted from the token stream.
+        reject_preludes = (
+            ("leading declaration", "struct Lead { int x; };\nint lead_global = 1;\n"),
+            ("leading pragma pack", "#pragma pack(push, 1)\n"),
+        )
+        for label, prelude in reject_preludes:
+            bad_in = work / ("lead_bad_%s.i" % label.replace(" ", "_"))
+            bad_in.write_text('#line 1 "bad.cpp"\r\n' + prelude + lead_header +
+                              '#line 2 "bad.cpp"\r\nint bad_use(int x) { hdr::S s; s.a = x; return s.get(); }\n',
+                              encoding="utf-8")
+            bad_out = work / ("lead_bad_%s.c" % label.replace(" ", "_"))
+            rc, _, _, err = run(["--cpu", "--all", "--use-pch", str(lead_pch), str(bad_in), str(bad_out)])
+            if rc == 0 or "leading text before prefix is not token-free" not in err:
+                print("FAIL %s was not rejected (rc=%d): %s" % (label, rc, err[:200]))
+                return 1
+            print("ok    rejects leading non-inert prelude: %s" % label)
+
+        # Direct IR bundle parity with PCH and a per-TU #line prelude.
+        shared_ir = ('#line 1 "shared_ir.hpp"\n'
+                     "inline int shared_ir_add(int a, int b) { return a + b; }\n"
+                     "struct HIr { int v; int get() const { return v; } };\n")
+        shared_ir_path = work / "shared_ir.hpp.i"
+        shared_ir_pch = work / "shared_ir.pch"
+        shared_ir_path.write_text(shared_ir, encoding="utf-8")
+        rc, _, out, err = run(["--cpu", "--emit-pch", str(shared_ir_pch), str(shared_ir_path)])
+        if rc != 0 or not shared_ir_pch.is_file():
+            print("FAIL direct IR emit-pch (%d): %s %s" % (rc, out[:200], err[:200]))
+            return 1
+        for name, body in (
+            ("A", "int use_ir_a(int x) { HIr h; h.v = x; return shared_ir_add(h.get(), 3); }\n"),
+            ("B", "int use_ir_b(int x) { HIr h; h.v = x; return shared_ir_add(h.get(), 7); }\n"),
+        ):
+            stem = name.lower()
+            ir_in = work / ("ir_%s.i" % stem)
+            ir_in.write_text('#line 1 "ir_%s.cpp"\r\n' % stem + shared_ir + '#line 2 "ir_%s.cpp"\r\n' % stem + body,
+                             encoding="utf-8")
+            ir_base = work / ("ir_base_%s.bin" % stem)
+            ir_pch_out = work / ("ir_pch_%s.bin" % stem)
+            rc1, _, _, e1 = run(["--cpu", "--export-all", "--ir-bundle", str(ir_base), str(ir_in)])
+            rc2, _, _, e2 = run(["--cpu", "--export-all", "--ir-bundle", str(ir_pch_out), "--use-pch",
+                                 str(shared_ir_pch), str(ir_in)])
+            if rc1 != 0 or rc2 != 0:
+                print("FAIL direct IR bundle %s: base=%d (%s) pch=%d (%s)" % (
+                    name, rc1, e1[:160], rc2, e2[:160]))
+                return 1
+            if ir_base.read_bytes() != ir_pch_out.read_bytes():
+                print("FAIL direct IR bundle parity %s: base=%d pch=%d bytes" % (
+                    name, ir_base.stat().st_size, ir_pch_out.stat().st_size))
+                return 1
+            print("ok    direct IR bundle parity TU %s (%d bytes)" % (name, ir_base.stat().st_size))
+
         # Corrupt/version/truncation rejection.
         raw = bytearray(pch.read_bytes())
         bad = work / "bad_version.pch"

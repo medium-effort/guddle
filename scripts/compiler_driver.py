@@ -38,14 +38,13 @@ skips frontend+GPU entirely for C++ TUs whose preprocessed .i exceeds N bytes
 
 Optional CPU shared-header PCH snapshots (--pch, default off): for multi-source
 C++ builds the driver preprocesses candidates with the same cl.exe /P command
-as the normal path, excludes each TU's leading per-TU #line 1 "<source>" marker,
-finds their longest common line-complete prefix, emits (or reuses from a
-content/frontend-keyed cache) one GXPCH001 snapshot with front.cpu.exe
---emit-pch, and runs each TU whose preprocessed file contains that prefix
-after its leading #line marker using --use-pch. Trivial or non-meaningful
-prefixes are skipped with a verbose diagnostic including the prefix size; any
-PCH emit or use failure falls back to the normal path; GPU frontend builds
-skip PCH.
+as the normal path, finds shared #line include anchors across candidate clusters
+(for example godot-cpp TUs vs compression TUs), emits or reuses up to twelve
+content/frontend-keyed GXPCH001 snapshots with front.cpu.exe --emit-pch, and
+runs matching TUs (including --direct-ir bundles) with --use-pch when the text
+before the anchor is token-free. Trivial, non-inert, or unmatched prefixes are
+skipped; any PCH emit or use failure falls back to the normal path; GPU
+frontend builds and single-source invocations skip PCH.
 
 Optional heterogeneous CPU+GPU work-stealing (--work-steal or --cpu-steal,
 default off): when multi-source --jobs workers are idle, they can claim
@@ -679,6 +678,26 @@ def front_ir_command(front_path, is_gpu, bundle_path, pre_path, pch_path=None):
 PCH_MAGIC = b"GXPCH001"
 
 
+def pch_cache_file_valid(path):
+    """Check the GXPCH001 header version, endianness, and payload length."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            blob = f.read(168)
+    except OSError:
+        return False
+    if size < 168 or len(blob) < 168 or blob[:8] != PCH_MAGIC:
+        return False
+    version = int.from_bytes(blob[8:12], "little")
+    endian = int.from_bytes(blob[12:16], "little")
+    if version != 1 or endian != 0x01020304:
+        return False
+    payload_size = int.from_bytes(blob[52:60], "little")
+    nseg = int.from_bytes(blob[164:168], "little")
+    payload_at = 168 + 12 * nseg
+    return payload_at <= size and payload_at + payload_size == size
+
+
 def longest_common_prefix_len(paths, skips=None):
     """Length of the longest byte prefix shared by every file, streamed in chunks."""
     handles = []
@@ -689,7 +708,7 @@ def longest_common_prefix_len(paths, skips=None):
             if skips and i < len(skips) and skips[i]:
                 f.seek(skips[i])
         total = 0
-        chunk = 1 << 20
+        chunk = 1 << 16
         while handles:
             blocks = [f.read(chunk) for f in handles]
             if any(not b for b in blocks):
@@ -707,6 +726,8 @@ def longest_common_prefix_len(paths, skips=None):
             total += diff
             if diff < len(base):
                 break
+            if chunk < (1 << 20):
+                chunk *= 2
         return total
     finally:
         for f in handles:
@@ -757,13 +778,17 @@ def pch_marker_offsets(path):
 def pch_common_anchor(files):
     """Return (anchor path, skip offsets) for the earliest shared include marker."""
     marker_lists = [pch_marker_offsets(p) for p in files]
+    return pch_common_anchor_from_markers(marker_lists)
+
+
+def pch_common_anchor_from_markers(marker_lists):
     if not marker_lists or any(not ml for ml in marker_lists):
-        return None, [0] * len(files)
+        return None, [0] * len(marker_lists)
     common = set(path for _, path in marker_lists[0])
     for ml in marker_lists[1:]:
         common &= set(path for _, path in ml)
     if not common:
-        return None, [0] * len(files)
+        return None, [0] * len(marker_lists)
     best_anchor = None
     best_max_offset = None
     for anchor in common:
@@ -787,8 +812,50 @@ def pch_common_anchor(files):
             best_anchor = anchor
             best_offsets = offsets
     if best_anchor is None:
-        return None, [0] * len(files)
+        return None, [0] * len(marker_lists)
     return best_anchor, best_offsets
+
+
+def pch_leading_is_inert_bytes(data):
+    """Mirror the front guard: only whitespace, comments, #line and non-pack pragmas."""
+    i = 0
+    n = len(data)
+    name = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+    while i < n:
+        c = data[i]
+        if c in b" \t\r\n\f\v":
+            i += 1
+            continue
+        if data.startswith(b"//", i):
+            e = data.find(b"\n", i)
+            i = n if e < 0 else e + 1
+            continue
+        if data.startswith(b"/*", i):
+            e = data.find(b"*/", i + 2)
+            if e < 0:
+                return False
+            i = e + 2
+            continue
+        if c == 35:  # '#'
+            e = data.find(b"\n", i)
+            line = data[i + 1:(n if e < 0 else e)].lstrip(b" \t")
+            if line.startswith(b"pragma"):
+                rest = line[6:]
+                if not rest or rest[0] not in name:
+                    rest = rest.lstrip(b" \t")
+                    if rest.startswith(b"pack") and (len(rest) == 4 or rest[4] not in name):
+                        return False
+            i = n if e < 0 else e + 1
+            continue
+        return False
+    return True
+
+
+def pch_prelude_is_inert(path, limit):
+    if limit <= 0:
+        return True
+    data = read_prefix_bytes(path, limit)
+    return data is not None and pch_leading_is_inert_bytes(data)
 
 
 def pch_prefix_skip_reason(prefix):
@@ -815,7 +882,76 @@ def pch_prefix_is_meaningful(prefix):
     return not pch_prefix_skip_reason(prefix)
 
 
-def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=False):
+PCH_MAX_GROUPS = 12
+PCH_MARKER_SCAN = 256
+PCH_CANDIDATE_LIMIT = 24
+
+
+def pch_plan_groups(files, marker_lists=None):
+    """Return candidate shared-prefix groups ordered by covered bytes.
+
+    Each plan is (anchor, indices, offsets, prefix, common). Different include
+    clusters in one build (for example godot-cpp TUs and compression TUs) can
+    share much larger prefixes than the intersection of every candidate.
+    """
+    if len(files) < 2:
+        return []
+    if marker_lists is None:
+        marker_lists = [pch_marker_offsets(p) for p in files]
+    anchor_offsets = {}
+    for idx, ml in enumerate(marker_lists):
+        seen = set()
+        for off, path in ml[:PCH_MARKER_SCAN]:
+            if path in seen:
+                continue
+            seen.add(path)
+            anchor_offsets.setdefault(path, {})[idx] = off
+    paths = [p for p, d in anchor_offsets.items() if len(d) >= 2]
+    by_count = sorted(
+        paths, key=lambda p: (-len(anchor_offsets[p]), min(anchor_offsets[p].values()), p)
+    )[:PCH_CANDIDATE_LIMIT]
+    by_offset = sorted(
+        paths, key=lambda p: (min(anchor_offsets[p].values()), -len(anchor_offsets[p]), p)
+    )[:PCH_CANDIDATE_LIMIT]
+    ordered = []
+    for p in by_count + by_offset:
+        if p not in ordered:
+            ordered.append(p)
+    if any(not ml for ml in marker_lists) or not ordered:
+        ordered.append(None)
+    best_by_digest = {}
+    for anchor in ordered:
+        if anchor is None:
+            idxs = list(range(len(files)))
+            offsets = [0] * len(files)
+        else:
+            offsets_by_idx = anchor_offsets[anchor]
+            idxs = sorted(offsets_by_idx)
+            offsets = [offsets_by_idx[i] for i in idxs]
+        group_paths = [files[i] for i in idxs]
+        common = longest_common_prefix_len(group_paths, offsets)
+        if common <= 0:
+            continue
+        data = read_prefix_bytes(group_paths[0], common, offsets[0])
+        if not data:
+            continue
+        cut = data.rfind(b"\n") + 1
+        if cut <= 0:
+            continue
+        prefix = data[:cut]
+        if pch_prefix_skip_reason(prefix):
+            continue
+        digest = hashlib.sha256(prefix).digest()
+        plan = (len(prefix) * len(idxs), anchor, idxs, offsets, prefix, common)
+        old = best_by_digest.get(digest)
+        if old is None or plan[0] > old[0]:
+            best_by_digest[digest] = plan
+    plans = sorted(best_by_digest.values(),
+                   key=lambda p: (-len(p[4]), -p[0], len(p[2]), p[1] or ""))
+    return [(p[1], p[2], p[3], p[4], p[5]) for p in plans]
+
+
+def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=False, meta=None):
     """Return a cached GXPCH001 path for prefix_bytes, or None on any PCH error."""
     skip_reason = pch_prefix_skip_reason(prefix_bytes)
     if skip_reason:
@@ -836,15 +972,12 @@ def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=Fals
             print("gpu2exe-driver: PCH skipped: cannot create cache directory (%d bytes prefix)" % len(prefix_bytes), file=sys.stderr)
         return None
     cache_path = os.path.join(cache_dir, "pch_" + digest[:32] + ".pch")
-    try:
-        if os.path.isfile(cache_path) and os.path.getsize(cache_path) >= len(PCH_MAGIC):
-            with open(cache_path, "rb") as f:
-                if f.read(len(PCH_MAGIC)) == PCH_MAGIC:
-                    if verbose:
-                        print("gpu2exe-driver: PCH cache hit %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)), file=sys.stderr)
-                    return cache_path
-    except OSError:
-        pass
+    if pch_cache_file_valid(cache_path):
+        if meta is not None:
+            meta["cache_hit"] = True
+        if verbose:
+            print("gpu2exe-driver: PCH cache hit %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)), file=sys.stderr)
+        return cache_path
     if not front_path:
         if verbose:
             print("gpu2exe-driver: PCH skipped: frontend path unavailable (%d bytes prefix)" % len(prefix_bytes), file=sys.stderr)
@@ -869,6 +1002,8 @@ def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=Fals
                 good = f.read(len(PCH_MAGIC)) == PCH_MAGIC
         if result["rc"] == 0 and not result["timed_out"] and good:
             os.replace(tmp_pch, cache_path)
+            if meta is not None:
+                meta["cache_hit"] = False
             if verbose:
                 print("gpu2exe-driver: PCH built %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)), file=sys.stderr)
             return cache_path
@@ -1079,6 +1214,8 @@ def classify_front_failure(result, output_path, direct_ir=False):
     low = log.lower()
     if result["timed_out"]:
         return "front_timeout"
+    if "pch:" in low:
+        return "front_pch_error"
     if result["rc"] == 9 and "out of memory" in low:
         return "front_oom"
     if result["rc"] in GPU_CRASH_CODES:
@@ -1860,8 +1997,20 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             "ts": round(time.time(), 3),
         }
 
+    def pch_record_fields(item):
+        if "pch_path" not in item and "pch_used" not in item:
+            return {}
+        out = {"pch_used": bool(item.get("pch_used"))}
+        if item.get("pch_path"):
+            out["pch_prefix_len"] = item.get("pch_prefix_len", 0)
+            out["pch_cache_hit"] = bool(item.get("pch_cache_hit"))
+            if item.get("pch_anchor"):
+                out["pch_anchor"] = item["pch_anchor"]
+        return out
+
     def run_fallback_and_finalize(item, reason, log, gpu2exe_seconds):
         record = item["record"]
+        record.update(pch_record_fields(item))
         source = item["source"]
         obj_abs = item["obj_abs"]
         started = item["started"]
@@ -1950,6 +2099,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
 
     def finalize_gpu_success(item, out_path, gpu2exe_seconds):
         record = item["record"]
+        record.update(pch_record_fields(item))
         obj_abs = item["obj_abs"]
         try:
             os.replace(out_path, obj_abs)
@@ -2212,12 +2362,14 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             elif opts["direct_ir"]:
                 ir_front = front_gpu_path if use_gpu_front else front_path
                 pch_path = item.get("pch_path") if not use_gpu_front else None
+                used_pch = bool(pch_path)
                 cmd = front_ir_command(ir_front, use_gpu_front, bundle_path, pre_path, pch_path)
                 with memory_slot(max(300, int(pre_mb * 110))):
                     result = run_front_tool(ir_front, use_gpu_front, cmd, opts, env)
                 item["front_seconds"] = item.get("front_seconds", 0.0) + result["seconds"]
                 bundle_ok = os.path.isfile(bundle_path) and os.path.getsize(bundle_path) > 0
                 if pch_path and (result["timed_out"] or result["rc"] != 0 or not bundle_ok):
+                    used_pch = False
                     record["pch_fallback"] = classify_front_failure(result, bundle_path, direct_ir=True)
                     try:
                         os.unlink(bundle_path)
@@ -2228,6 +2380,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                         result = run_front_tool(ir_front, use_gpu_front, cmd, opts, env)
                     item["front_seconds"] += result["seconds"]
                     bundle_ok = os.path.isfile(bundle_path) and os.path.getsize(bundle_path) > 0
+                if used_pch and not (result["timed_out"] or result["rc"] != 0 or not bundle_ok):
+                    item["pch_used"] = True
                 if result["timed_out"] or result["rc"] != 0 or not bundle_ok:
                     reason = classify_front_failure(result, bundle_path, direct_ir=True)
                     if use_gpu_front:
@@ -2280,12 +2434,14 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     return
             else:
                 pch_path = item.get("pch_path")
+                used_pch = bool(pch_path)
                 cmd = front_c_command(front_path, False, pre_path, c_path, pch_path)
                 with memory_slot(max(300, int(pre_mb * 110))):
                     result = run_tool(cmd, opts["front_timeout"], env=env)
                 item["front_seconds"] = item.get("front_seconds", 0.0) + result["seconds"]
                 c_ok = os.path.isfile(c_path) and os.path.getsize(c_path) > 0
                 if pch_path and (result["timed_out"] or result["rc"] != 0 or not c_ok):
+                    used_pch = False
                     record["pch_fallback"] = classify_front_failure(result, c_path)
                     try:
                         os.unlink(c_path)
@@ -2296,6 +2452,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                         result = run_tool(cmd, opts["front_timeout"], env=env)
                     item["front_seconds"] += result["seconds"]
                     c_ok = os.path.isfile(c_path) and os.path.getsize(c_path) > 0
+                if used_pch and not (result["timed_out"] or result["rc"] != 0 or not c_ok):
+                    item["pch_used"] = True
                 if result["timed_out"] or result["rc"] != 0 or not c_ok:
                     gpu_fail_reason = classify_front_failure(result, c_path)
                     gpu_fail_log = result["log"]
@@ -2649,47 +2807,59 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                 if len(good) < 2:
                     log_pch_skip("only %d of %d preprocessed candidate(s) remain eligible (prefix=0 bytes)" % (len(good), len(candidates)))
                 else:
-                    anchor, skips = pch_common_anchor([it["pre"] for it in good])
-                    for it, skip in zip(good, skips):
-                        it["pch_skip_len"] = skip
-                    if anchor and pch_verbose:
-                        print("gpu2exe-driver: PCH anchor %s (skip offsets %s)" % (anchor, skips), file=sys.stderr)
-                    common = longest_common_prefix_len([it["pre"] for it in good], skips)
-                    prefix = b""
-                    if common > 0:
-                        data = read_prefix_bytes(good[0]["pre"], common, skips[0])
-                        if data:
-                            cut = data.rfind(b"\n") + 1
-                            if cut > 0:
-                                prefix = data[:cut]
-                    if not prefix:
-                        why = "preprocessed TUs share no prefix" if common <= 0 else "shared prefix has no complete line"
-                        log_pch_skip("%s (common=%d bytes, prefix=0 bytes)" % (why, common))
+                    plans = pch_plan_groups([it["pre"] for it in good])
+                    if not plans:
+                        log_pch_skip("preprocessed TUs share no meaningful prefix (prefix=0 bytes)")
                     else:
-                        skip_reason = pch_prefix_skip_reason(prefix)
-                        if skip_reason:
-                            log_pch_skip("%s (common=%d bytes, prefix=%d bytes)" % (skip_reason, common, len(prefix)))
-                        else:
-                            try:
-                                pch_tmp_root = tempfile.mkdtemp(prefix="gpu2exe_pch_", dir=tmp_root)
-                                pch_path = build_cached_pch(prefix, front_path, opts, env, pch_tmp_root, pch_verbose)
-                            except OSError:
-                                pch_path = None
+                        remaining = set(range(len(good)))
+                        groups_used = 0
+                        pch_tmp_failed = False
+                        for anchor, idxs, offsets, prefix, common in plans:
+                            if len(remaining) < 2 or groups_used >= PCH_MAX_GROUPS:
+                                break
+                            matches = []
+                            for idx, skip in zip(idxs, offsets):
+                                if idx not in remaining:
+                                    continue
+                                if read_prefix_bytes(good[idx]["pre"], len(prefix), skip) != prefix:
+                                    continue
+                                if not pch_prelude_is_inert(good[idx]["pre"], skip):
+                                    continue
+                                matches.append((idx, skip))
+                            if len(matches) < 2:
+                                continue
+                            if pch_tmp_root is None and not pch_tmp_failed:
+                                try:
+                                    pch_tmp_root = tempfile.mkdtemp(prefix="gpu2exe_pch_", dir=tmp_root)
+                                except OSError:
+                                    pch_tmp_failed = True
+                            pch_meta = {}
+                            pch_path = None
+                            if pch_tmp_root is not None:
+                                try:
+                                    pch_path = build_cached_pch(prefix, front_path, opts, env, pch_tmp_root, pch_verbose, pch_meta)
+                                except OSError:
+                                    pch_path = None
                             if not pch_path:
                                 log_pch_skip("snapshot unavailable (common=%d bytes, prefix=%d bytes)" % (common, len(prefix)))
-                            else:
-                                used = 0
-                                for it in good:
-                                    if read_prefix_bytes(it["pre"], len(prefix), it["pch_skip_len"]) == prefix:
-                                        it["pch_path"] = pch_path
-                                        it["pch_prefix_len"] = len(prefix)
-                                        used += 1
-                                if pch_verbose:
-                                    print("gpu2exe-driver: PCH ready %s for %d/%d TUs (common=%d bytes, prefix=%d bytes)" % (
-                                        pch_path, used, len(good), common, len(prefix)), file=sys.stderr)
-                                if used < len(good):
-                                    log_pch_skip("prefix matched %d of %d TUs (common=%d bytes, prefix=%d bytes)" % (
-                                        used, len(good), common, len(prefix)))
+                                continue
+                            if anchor and pch_verbose:
+                                print("gpu2exe-driver: PCH anchor %s (skip offsets %s)" % (
+                                    anchor, [skip for _, skip in matches]), file=sys.stderr)
+                            for idx, skip in matches:
+                                it = good[idx]
+                                it["pch_path"] = pch_path
+                                it["pch_prefix_len"] = len(prefix)
+                                it["pch_cache_hit"] = bool(pch_meta.get("cache_hit"))
+                                it["pch_anchor"] = anchor
+                                it["pch_skip_len"] = skip
+                                remaining.discard(idx)
+                            groups_used += 1
+                            if pch_verbose:
+                                print("gpu2exe-driver: PCH ready %s for %d/%d TUs (group %d, common=%d bytes, prefix=%d bytes)" % (
+                                    pch_path, len(matches), len(good), groups_used, common, len(prefix)), file=sys.stderr)
+                        if not groups_used:
+                            log_pch_skip("no PCH snapshot could be built (prefix=0 bytes)")
     steal_thread = None
     if opts.get("work_steal") and cl_path is not None:
         steal_thread = threading.Thread(target=steal_worker_loop, daemon=True)
@@ -2881,6 +3051,9 @@ def main(argv=None):
 
     if len(cl_info["sources"]) > 1 and (opts.get("jobs", 1) > 1 or opts.get("pch")):
         return compile_many_parallel(cl_info["sources"], cl_info, opts, tools, env)
+    if len(cl_info["sources"]) == 1 and opts.get("pch") and opts.get("verbose"):
+        print("gpu2exe-driver: PCH skipped: single-source invocation has no shared batch prefix (prefix=0 bytes)",
+              file=sys.stderr)
 
     overall = 0
     for source in cl_info["sources"]:

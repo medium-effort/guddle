@@ -62,6 +62,51 @@ static bool read_file(const char* path, std::string& out) {
     return good;
 }
 
+// True when text before a PCH anchor produces no front-end tokens and leaves no
+// persistent lexer state: only whitespace, comments, #line, and non-pack pragmas.
+static bool leading_is_inert(const char* s, size_t n) {
+    size_t i = 0;
+    auto word_at = [&](size_t q, size_t e, const char* w) -> bool {
+        const size_t l = strlen(w);
+        if (q + l > e || memcmp(s + q, w, l) != 0) return false;
+        if (q + l < e) {
+            const char d = s[q + l];
+            if ((d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9') || d == '_') return false;
+        }
+        return true;
+    };
+    while (i < n) {
+        const char c = s[i];
+        if (c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { i++; continue; }
+        if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            if (i + 1 < n) i += 2;
+            else return false;
+            continue;
+        }
+        if (c == '#') {
+            size_t e = i;
+            while (e < n && s[e] != '\n') e++;
+            size_t p = i + 1;
+            while (p < e && (s[p] == ' ' || s[p] == '\t')) p++;
+            if (word_at(p, e, "pragma")) {
+                p += 6;
+                while (p < e && (s[p] == ' ' || s[p] == '\t')) p++;
+                if (word_at(p, e, "pack")) return false;
+            }
+            i = e < n ? e + 1 : n;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 struct Header {
     const u8* payload = nullptr;
     size_t payload_size = 0;
@@ -241,11 +286,15 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     size_t prefix_at = 0;
     bool full = starts_with_prefix(0);
     if (!full) {
-        // cl /P prefixes each TU with per-TU declarations and headers before the
-        // shared snapshot prefix. Keep that leading text in the compile input and
-        // shift the saved token/lexer offsets so output matches the non-PCH path.
+        // cl /P prefixes each TU with per-TU text before the shared snapshot prefix.
+        // Keep that leading text for #line/main-file attribution and shift offsets,
+        // but only when it is token-free; declarations in it would otherwise vanish.
         const size_t pos = input.find(prefix, 0, h.prefix_len);
         if (pos != std::string::npos && starts_with_prefix(pos)) {
+            if (!pch_io::leading_is_inert(input.data(), pos)) {
+                fprintf(stderr, "PCH: leading text before prefix is not token-free\n");
+                return false;
+            }
             prefix_at = pos;
             full = true;
         }
@@ -322,6 +371,7 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     LexState st = h.lex;
     st.pos += prefix_at32;
     st.end += prefix_at32;
+    if (st.attr) st.attr += prefix_at32;
     f.h.cap_tok = token_cap;
     f.m.put(f.d, &f.h, 1);
     Lexer lx; lx.D = f.d;
