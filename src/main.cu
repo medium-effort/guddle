@@ -1462,7 +1462,6 @@ int main(int argc, char** argv) {
         if (a == "--info") {
             printf("Build           commit %s%s, built %s, cuda %s, msvc %s, arch %s\n", TOOL_BUILD_COMMIT,
                    TOOL_BUILD_DIRTY ? "-dirty" : "", TOOL_BUILD_TIME, TOOL_BUILD_CUDA, TOOL_BUILD_MSVC, TOOL_BUILD_ARCH);
-            self_install::print_running_exe_hash_status();
             return host_info::print(GPU2EXE_VERSION);
         }
         if (a == "--server-stop") return host_server::stop() ? 0 : 1;
