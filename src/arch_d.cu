@@ -70,9 +70,20 @@ __global__ void k_compact_and_seed_d(
             uint32_t sym_id = __ldg(&src[i].sym_id);
             uint32_t fflags = __ldg(&src[i].func_flags);
             if (sym_id < nsyms) my_s2j[sym_id] = gidx;
-            alive = ((fflags & 1u) == 0u);
+            // Entry points must stay live even if they were classified as inline
+            // helpers and are not referenced by any other function.
+            bool is_entry = false;
+            if (sym_id < nsyms) {
+                uint64_t nh = __ldg(&env.syms[sym_id].name_hash);
+                is_entry = (nh == fnv1a_hash("main", 4)) ||
+                           (nh == fnv1a_hash("wmain", 5)) ||
+                           (nh == fnv1a_hash("WinMain", 7)) ||
+                           (nh == fnv1a_hash("wWinMain", 8)) ||
+                           (nh == fnv1a_hash("DllMain", 7));
+            }
+            alive = ((fflags & 1u) == 0u) || is_entry;
             if (!alive && sym_id < nsyms) {
-                alive = (__ldg(&env.syms[sym_id].is_referenced) != 0);
+                alive = (__ldg(&env.syms[sym_id].is_referenced) != 0) || is_entry;
             }
             d_job_alive[gidx] = alive ? 1u : 0u;
         }
