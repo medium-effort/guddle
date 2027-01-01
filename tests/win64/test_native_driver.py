@@ -2082,6 +2082,11 @@ if __name__ == "__main__":
               (db_proc.returncode, db_proc.stderr, db_budget, db_expected))
 
     failed = [r for r in results if not r[1]]
+    for name, ok, detail in results:
+        if not ok:
+            print("FAIL: %s :: %s" % (name, str(detail)[:600]))
+    print("%d/%d checks passed" % (len(results) - len(failed), len(results)))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
