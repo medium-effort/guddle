@@ -1615,7 +1615,7 @@ def main():
         work = make_work(base, "pch_parallel_determinism")
         labels4 = ["alpha", "bravo", "charl", "delta"]
         sources, cfg = make_pch_clusters(work, labels4, delay_ms=30)
-        results = {}
+        det_results = {}
         for job_count in (1, 4):
             outdir = work / ("objs_j%d" % job_count)
             outdir.mkdir()
@@ -1634,15 +1634,16 @@ def main():
                 for rec in recs
             )
             cache_names = sorted(p.name for p in (cache_dir / "gpu2exe_pch_cache").glob("*.pch"))
-            results[job_count] = (r.returncode, len(emit), emit_overlap(traces),
-                                  assignment, cache_names)
+            det_results[job_count] = (r.returncode, len(emit), emit_overlap(traces),
+                                      assignment, cache_names)
         check("--pch parallel emit matches serial assignment and cache keys",
-              results[1][0] == 0 and results[4][0] == 0
-              and results[1][1] == 4 and results[4][1] == 4
-              and results[1][2] <= 1 and results[4][2] >= 1
-              and results[1][3] == results[4][3]
-              and results[1][4] == results[4][4] and len(results[1][4]) == 4,
-              results)
+              det_results[1][0] == 0 and det_results[4][0] == 0
+              and det_results[1][1] == 4 and det_results[4][1] == 4
+              and det_results[1][2] <= 1 and det_results[4][2] >= 1
+              and det_results[1][3] == det_results[4][3]
+              and det_results[1][4] == det_results[4][4]
+              and len(det_results[1][4]) == 4,
+              det_results)
 
         def obj_cache_entries(work_dir):
             root = work_dir / "gpu2exe_obj_cache"
