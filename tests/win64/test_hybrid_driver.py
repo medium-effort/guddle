@@ -24,6 +24,7 @@ import os
 import pathlib
 import struct
 import sys
+import time
 
 
 def write_coff(path, empty=False, bad_magic=False):
@@ -157,12 +158,46 @@ def main():
             sys.stderr.write("ir-bundle: 2 lowering gap(s), 0 validation error(s)\n")
             return 1
         if "--emit-pch" in argv:
+            out = argv[argv.index("--emit-pch") + 1]
+            inp = argv[-1]
+            trace = {"tool": "emit_trace", "name": name, "pid": os.getpid(),
+                     "input": inp, "output": out}
+            if log_path:
+                record = dict(trace)
+                record.update({"event": "start", "ts": time.time()})
+                append_log(log_path, record)
+            delay_ms = float(fcfg.get("emit_delay_ms", 0) or 0)
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+            fail_marker = fcfg.get("fail_emit_contains")
+            if fail_marker:
+                try:
+                    text = pathlib.Path(inp).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    text = ""
+                if str(fail_marker) in text:
+                    if log_path:
+                        record = dict(trace)
+                        record.update({"event": "end", "ts": time.time(), "rc": 1})
+                        append_log(log_path, record)
+                    sys.stderr.write("pch: fake selective emit failure\n")
+                    return 1
             if fcfg.get("fail_emit_pch"):
+                if log_path:
+                    record = dict(trace)
+                    record.update({"event": "end", "ts": time.time(), "rc": 1})
+                    append_log(log_path, record)
                 sys.stderr.write("pch: fake emit failure\n")
                 return 1
-            out = argv[argv.index("--emit-pch") + 1]
             pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True)
-            pathlib.Path(out).write_bytes(fake_pch_bytes())
+            payload = fake_pch_bytes()
+            if fcfg.get("emit_truncated"):
+                payload = payload[:20]
+            pathlib.Path(out).write_bytes(payload)
+            if log_path:
+                record = dict(trace)
+                record.update({"event": "end", "ts": time.time(), "rc": 0})
+                append_log(log_path, record)
             return 0
         if "--use-pch" in argv and fcfg.get("fail_use_pch"):
             sys.stderr.write("pch: fake use failure\n")
@@ -1407,6 +1442,208 @@ def main():
               and all(rec["route"] == "gpu_cpp" for rec in recs)
               and all((outdir / (n + ".obj")).is_file() for n in ("p1", "p2")),
               (r.returncode, r.stderr, front, recs))
+
+        def make_pch_clusters(work, labels, delay_ms=0, fail_contains=None, suffix=""):
+            pre_by_src = {}
+            sources = []
+            for label in labels:
+                header = "cluster_%s.hpp" % label
+                decl = (
+                    "int cluster_%s_decl_0 = 1;\n"
+                    "int cluster_%s_decl_1 = 2;\n" % (label.upper(), label.upper())
+                )
+                for side in ("a", "b"):
+                    fname = "c_%s_%s%s.cpp" % (label, side, suffix)
+                    stem = fname[:-4]
+                    (work / fname).write_text(
+                        "int %s_fn() { return 1; }\n" % stem, encoding="utf-8")
+                    sources.append(fname)
+                    pre_by_src[fname] = (
+                        '#line 1 "%s"\n#line 1 "%s"\n%s#line 2 "%s"\n'
+                        "int %s_body = %d;\n"
+                        % (fname, header, decl, fname, stem, 1 if side == "a" else 2)
+                    )
+            front_cfg = {"emit_delay_ms": delay_ms}
+            if fail_contains:
+                front_cfg["fail_emit_contains"] = fail_contains
+            return sources, {"cl": {"preprocess_by_source": pre_by_src}, "front": front_cfg}
+
+        def emit_overlap(traces):
+            events = []
+            for rec in traces:
+                if rec.get("tool") != "emit_trace":
+                    continue
+                events.append((float(rec.get("ts", 0.0)), 0 if rec.get("event") == "end" else 1))
+            events.sort()
+            active = 0
+            peak = 0
+            for _ts, kind in events:
+                if kind == 1:
+                    active += 1
+                    peak = max(peak, active)
+                else:
+                    active = max(0, active - 1)
+            return peak
+
+        # 40a. Parallel PCH emit overlaps for 9 clusters and uses unique attempts.
+        shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+        work = make_work(base, "pch_parallel_9")
+        labels9 = ["alpha", "bravo", "charl", "delta", "echoo", "foxtr", "golff", "hotel", "india"]
+        sources, cfg = make_pch_clusters(work, labels9, delay_ms=120)
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_parallel_9.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", *sources],
+                      cfg, driver_opts=["--jobs", "4", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        emit = [c for c in front if "--emit-pch" in c["argv"]]
+        use = [c for c in front if "--use-pch" in c["argv"]]
+        traces = h.calls("emit_trace")
+        cache_files = list((h.tmp / "gpu2exe_pch_cache").glob("*.pch"))
+        emit_out = [c["argv"][c["argv"].index("--emit-pch") + 1] for c in emit]
+        emit_in = [c["argv"][-1] for c in emit]
+        recs = h.read_state(state)
+        check("--pch parallel emit overlaps 9 clusters with unique attempts",
+              r.returncode == 0 and len(recs) == 18 and len(emit) == 9 and len(use) == 18
+              and len(cache_files) == 9 and emit_overlap(traces) >= 2
+              and len(set(emit_out)) == 9 and len(set(emit_in)) == 9
+              and len({str(pathlib.Path(p).parent) for p in emit_out}) == 9
+              and all(p.read_bytes().startswith(b"GXPCH001") for p in cache_files)
+              and all(rec.get("pch_used") for rec in recs)
+              and all((outdir / (pathlib.Path(n).stem + ".obj")).is_file() for n in sources),
+              (r.returncode, r.stderr, len(emit), len(use), emit_overlap(traces),
+               emit_out, recs))
+        emit_peak_jobs4 = emit_overlap(traces)
+
+        # 40b. Warm rerun uses all cached snapshots with zero emit calls.
+        outdir2 = work / "objs2"
+        outdir2.mkdir()
+        state2 = base / "pch_parallel_9_warm.jsonl"
+        r = h.compile(work, state2,
+                      ["/nologo", "/c", "/Fo" + str(outdir2) + "/", "/std:c++20", *sources],
+                      cfg, driver_opts=["--jobs", "4", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        emit = [c for c in front if "--emit-pch" in c["argv"]]
+        use = [c for c in front if "--use-pch" in c["argv"]]
+        recs = h.read_state(state2)
+        check("--pch parallel warm rerun emits nothing and marks cache hits",
+              r.returncode == 0 and len(recs) == 18 and len(emit) == 0 and len(use) == 18
+              and all(rec.get("pch_used") and rec.get("pch_cache_hit") is True for rec in recs)
+              and all((outdir2 / (pathlib.Path(n).stem + ".obj")).is_file() for n in sources),
+              (r.returncode, r.stderr, front, recs))
+
+        # 40c. Mixed cache hit and miss only emits the new cluster.
+        shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+        work = make_work(base, "pch_parallel_mixed")
+        sources_a, cfg_a = make_pch_clusters(work, ["soloo"])
+        out_a = work / "objs_a"
+        out_a.mkdir()
+        r = h.compile(work, base / "pch_mixed_a.jsonl",
+                      ["/nologo", "/c", "/Fo" + str(out_a) + "/", "/std:c++20", *sources_a],
+                      cfg_a, driver_opts=["--jobs", "2", "--pch", "--direct-ir"])
+        sources_ab, cfg_ab = make_pch_clusters(work, ["soloo", "tange"])
+        out_ab = work / "objs_ab"
+        out_ab.mkdir()
+        state_ab = base / "pch_mixed_ab.jsonl"
+        r = h.compile(work, state_ab,
+                      ["/nologo", "/c", "/Fo" + str(out_ab) + "/", "/std:c++20", *sources_ab],
+                      cfg_ab, driver_opts=["--jobs", "2", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        emit = [c for c in front if "--emit-pch" in c["argv"]]
+        use = [c for c in front if "--use-pch" in c["argv"]]
+        recs = h.read_state(state_ab)
+        soloo_hits = [rec for rec in recs if "soloo" in rec["tu"]]
+        tange_hits = [rec for rec in recs if "tange" in rec["tu"]]
+        check("--pch mixed warm/cold clusters only emit the new snapshot",
+              r.returncode == 0 and len(emit) == 1 and len(use) == 4
+              and len(soloo_hits) == 2 and len(tange_hits) == 2
+              and all(rec.get("pch_used") and rec.get("pch_cache_hit") is True for rec in soloo_hits)
+              and all(rec.get("pch_used") and rec.get("pch_cache_hit") is False for rec in tange_hits)
+              and len({c["argv"][c["argv"].index("--use-pch") + 1] for c in use}) == 2,
+              (r.returncode, r.stderr, emit, use, recs))
+
+        # 40d. A selective parallel emit failure only drops PCH for that cluster.
+        shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+        work = make_work(base, "pch_parallel_fail")
+        sources, cfg = make_pch_clusters(
+            work, ["alpha", "bravo", "charl", "delta"], delay_ms=20,
+            fail_contains="cluster_BRAVO_decl")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_parallel_fail.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", *sources],
+                      cfg, driver_opts=["--jobs", "3", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        emit = [c for c in front if "--emit-pch" in c["argv"]]
+        use = [c for c in front if "--use-pch" in c["argv"]]
+        recs = h.read_state(state)
+        bravo = [rec for rec in recs if "bravo" in rec["tu"]]
+        others = [rec for rec in recs if "bravo" not in rec["tu"]]
+        cache_files = list((h.tmp / "gpu2exe_pch_cache").glob("*.pch"))
+        check("--pch partial parallel emit failure falls back only failed cluster",
+              r.returncode == 0 and len(emit) == 4 and len(use) == 6
+              and len(cache_files) == 3 and len(recs) == 8
+              and all(rec.get("pch_used") and rec["route"] == "gpu_direct_ir" for rec in others)
+              and all(not rec.get("pch_used") and rec["route"] == "gpu_direct_ir" for rec in bravo)
+              and all((outdir / (pathlib.Path(n).stem + ".obj")).is_file() for n in sources),
+              (r.returncode, r.stderr, emit, use, recs))
+
+        # 40e. Invalid emitted snapshot is rejected by full validation.
+        shutil.rmtree(h.tmp / "gpu2exe_pch_cache", ignore_errors=True)
+        work = make_work(base, "pch_parallel_truncated")
+        sources, cfg = make_pch_clusters(work, ["alpha"])
+        cfg["front"]["emit_truncated"] = True
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "pch_parallel_truncated.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", *sources],
+                      cfg, driver_opts=["--jobs", "2", "--pch", "--direct-ir"])
+        front = h.calls("front")
+        emit = [c for c in front if "--emit-pch" in c["argv"]]
+        use = [c for c in front if "--use-pch" in c["argv"]]
+        recs = h.read_state(state)
+        cache_files = list((h.tmp / "gpu2exe_pch_cache").glob("*.pch"))
+        check("--pch rejects truncated emitted snapshot and uses normal path",
+              r.returncode == 0 and len(emit) == 1 and len(use) == 0
+              and len(cache_files) == 0 and len(recs) == 2
+              and all(rec["route"] == "gpu_direct_ir" and not rec.get("pch_used") for rec in recs),
+              (r.returncode, r.stderr, emit, use, recs))
+
+        # 40f. Parallel and serial assignment/cache keys are deterministic.
+        work = make_work(base, "pch_parallel_determinism")
+        labels4 = ["alpha", "bravo", "charl", "delta"]
+        sources, cfg = make_pch_clusters(work, labels4, delay_ms=30)
+        results = {}
+        for job_count in (1, 4):
+            outdir = work / ("objs_j%d" % job_count)
+            outdir.mkdir()
+            cache_dir = work / ("work_j%d" % job_count)
+            state = base / ("pch_det_j%d.jsonl" % job_count)
+            r = h.compile(work, state,
+                          ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", *sources],
+                          cfg, driver_opts=["--jobs", str(job_count), "--pch", "--direct-ir",
+                                            "--work-dir", str(cache_dir)])
+            front = h.calls("front")
+            emit = [c for c in front if "--emit-pch" in c["argv"]]
+            traces = h.calls("emit_trace")
+            recs = h.read_state(state)
+            assignment = sorted(
+                (rec["tu"], rec.get("pch_anchor"), rec.get("pch_prefix_len"))
+                for rec in recs
+            )
+            cache_names = sorted(p.name for p in (cache_dir / "gpu2exe_pch_cache").glob("*.pch"))
+            results[job_count] = (r.returncode, len(emit), emit_overlap(traces),
+                                  assignment, cache_names)
+        check("--pch parallel emit matches serial assignment and cache keys",
+              results[1][0] == 0 and results[4][0] == 0
+              and results[1][1] == 4 and results[4][1] == 4
+              and results[1][2] <= 1 and emit_peak_jobs4 >= 2
+              and results[1][3] == results[4][3]
+              and results[1][4] == results[4][4] and len(results[1][4]) == 4,
+              (results, emit_peak_jobs4))
 
         def obj_cache_entries(work_dir):
             root = work_dir / "gpu2exe_obj_cache"

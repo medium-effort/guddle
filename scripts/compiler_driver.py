@@ -40,11 +40,12 @@ Optional CPU shared-header PCH snapshots (--pch, default off): for multi-source
 C++ builds the driver preprocesses candidates with the same cl.exe /P command
 as the normal path, finds shared #line include anchors across candidate clusters
 (for example godot-cpp TUs vs compression TUs), emits or reuses up to twelve
-content/frontend-keyed GXPCH001 snapshots with front.cpu.exe --emit-pch, and
-runs matching TUs (including --direct-ir bundles) with --use-pch when the text
-before the anchor is token-free. Trivial, non-inert, or unmatched prefixes are
-skipped; any PCH emit or use failure falls back to the normal path; GPU
-frontend builds and single-source invocations skip PCH.
+content/frontend-keyed GXPCH001 snapshots with front.cpu.exe --emit-pch (cold
+snapshots are emitted by up to four parallel workers with private attempt
+directories), and runs matching TUs (including --direct-ir bundles) with
+--use-pch when the text before the anchor is token-free. Trivial, non-inert,
+or unmatched prefixes are skipped; any PCH emit or use failure falls back to
+the normal path; GPU frontend builds and single-source invocations skip PCH.
 
 Optional warm per-TU object cache (enabled by default; disable with
 --no-obj-cache or GPU2EXE_OBJ_CACHE=0): caches final COFF objects under
@@ -1309,6 +1310,12 @@ def pch_prefix_is_meaningful(prefix):
 PCH_MAX_GROUPS = 12
 PCH_MARKER_SCAN = 256
 PCH_CANDIDATE_LIMIT = 24
+PCH_EMIT_MAX_PARALLEL = 4
+PCH_EMIT_MEM_UNIT_MB = 512
+
+
+def pch_emit_reserve_mb(prefix):
+    return max(300, int((len(prefix) / (1024 * 1024)) * 110))
 
 
 def pch_plan_groups(files, marker_lists=None):
@@ -1375,82 +1382,86 @@ def pch_plan_groups(files, marker_lists=None):
     return [(p[1], p[2], p[3], p[4], p[5]) for p in plans]
 
 
-def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=False, meta=None):
+def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=False, meta=None,
+                     *, front_fingerprint=None, log=None):
     """Return a cached GXPCH001 path for prefix_bytes, or None on any PCH error."""
+    def say(message):
+        if not verbose:
+            return
+        if log is not None:
+            log(message)
+        else:
+            print(message, file=sys.stderr)
+
     skip_reason = pch_prefix_skip_reason(prefix_bytes)
     if skip_reason:
-        if verbose:
-            print("gpu2exe-driver: PCH skipped: %s (%d bytes prefix)" % (skip_reason, len(prefix_bytes)), file=sys.stderr)
+        say("gpu2exe-driver: PCH skipped: %s (%d bytes prefix)" % (skip_reason, len(prefix_bytes)))
         return None
     key = hashlib.sha256()
     key.update(PCH_MAGIC)
     key.update(hashlib.sha256(prefix_bytes).digest())
-    key.update(pch_front_fingerprint(front_path).encode("ascii"))
+    key.update((front_fingerprint or pch_front_fingerprint(front_path)).encode("ascii"))
     digest = key.hexdigest()
     base_dir = opts.get("work_dir") or tempfile.gettempdir()
     cache_dir = os.path.join(base_dir, "gpu2exe_pch_cache")
     try:
         os.makedirs(cache_dir, exist_ok=True)
     except OSError:
-        if verbose:
-            print("gpu2exe-driver: PCH skipped: cannot create cache directory (%d bytes prefix)" % len(prefix_bytes), file=sys.stderr)
+        say("gpu2exe-driver: PCH skipped: cannot create cache directory (%d bytes prefix)" % len(prefix_bytes))
         return None
     cache_path = os.path.join(cache_dir, "pch_" + digest[:32] + ".pch")
     if pch_cache_file_valid(cache_path):
         if meta is not None:
             meta["cache_hit"] = True
             meta["digest"] = digest
-        if verbose:
-            print("gpu2exe-driver: PCH cache hit %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)), file=sys.stderr)
+        say("gpu2exe-driver: PCH cache hit %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)))
         return cache_path
     if not front_path:
-        if verbose:
-            print("gpu2exe-driver: PCH skipped: frontend path unavailable (%d bytes prefix)" % len(prefix_bytes), file=sys.stderr)
+        say("gpu2exe-driver: PCH skipped: frontend path unavailable (%d bytes prefix)" % len(prefix_bytes))
         return None
     try:
         os.makedirs(tmp_root, exist_ok=True)
+        attempt_dir = tempfile.mkdtemp(prefix="pch_", dir=tmp_root)
     except OSError:
-        if verbose:
-            print("gpu2exe-driver: PCH skipped: cannot create temporary directory (%d bytes prefix)" % len(prefix_bytes), file=sys.stderr)
+        say("gpu2exe-driver: PCH skipped: cannot create temporary directory (%d bytes prefix)" % len(prefix_bytes))
         return None
-    prefix_path = os.path.join(tmp_root, "prefix_" + digest[:16] + ".i")
-    tmp_pch = os.path.join(tmp_root, "pch_" + digest[:16] + ".tmp.%d" % os.getpid())
+    prefix_path = os.path.join(attempt_dir, "prefix.i")
+    tmp_pch = os.path.join(attempt_dir, "out.pch")
     result = None
+    publish_failed = False
     try:
         with open(prefix_path, "wb") as f:
             f.write(prefix_bytes)
         cmd = tool_command(front_path) + ["--cpu", "--emit-pch", tmp_pch, prefix_path]
         result = run_tool(cmd, opts["front_timeout"], env=env)
-        good = os.path.isfile(tmp_pch) and os.path.getsize(tmp_pch) >= len(PCH_MAGIC)
-        if good:
-            with open(tmp_pch, "rb") as f:
-                good = f.read(len(PCH_MAGIC)) == PCH_MAGIC
+        good = pch_cache_file_valid(tmp_pch)
         if result["rc"] == 0 and not result["timed_out"] and good:
-            os.replace(tmp_pch, cache_path)
+            try:
+                os.replace(tmp_pch, cache_path)
+            except OSError:
+                if not pch_cache_file_valid(cache_path):
+                    publish_failed = True
+                    raise
             if meta is not None:
                 meta["cache_hit"] = False
                 meta["digest"] = digest
-            if verbose:
-                print("gpu2exe-driver: PCH built %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)), file=sys.stderr)
+            say("gpu2exe-driver: PCH built %s (%d bytes prefix)" % (cache_path, len(prefix_bytes)))
             return cache_path
     except OSError:
         pass
     finally:
-        for p in (tmp_pch, prefix_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-    if verbose:
-        detail = ""
-        if result is not None:
-            detail = " rc=%s" % result["rc"]
-            if result["timed_out"]:
-                detail += " timeout"
-            log_lines = [ln.strip() for ln in result.get("log", "").splitlines() if ln.strip()]
-            if log_lines:
-                detail += ": " + log_lines[-1][:200]
-        print("gpu2exe-driver: PCH emit failed%s; using normal frontend path (%d bytes prefix)" % (detail, len(prefix_bytes)), file=sys.stderr)
+        shutil.rmtree(attempt_dir, ignore_errors=True)
+    detail = ""
+    if result is not None:
+        detail = " rc=%s" % result["rc"]
+        if result["timed_out"]:
+            detail += " timeout"
+        log_lines = [ln.strip() for ln in result.get("log", "").splitlines() if ln.strip()]
+        if log_lines:
+            detail += ": " + log_lines[-1][:200]
+    elif publish_failed:
+        detail = " publish failed"
+    say("gpu2exe-driver: PCH emit failed%s; using normal frontend path (%d bytes prefix)" % (detail, len(prefix_bytes)))
     return None
 
 
@@ -1462,6 +1473,19 @@ def read_prefix_bytes(path, limit, offset=0):
             return f.read(limit)
     except OSError:
         return None
+
+
+def pch_group_eligible(files, plan):
+    """Return [(idx, skip)] whose prefix matches and prelude is inert."""
+    _anchor, idxs, offsets, prefix, _common = plan
+    out = []
+    for idx, skip in zip(idxs, offsets):
+        if read_prefix_bytes(files[idx], len(prefix), skip) != prefix:
+            continue
+        if not pch_prelude_is_inert(files[idx], skip):
+            continue
+        out.append((idx, skip))
+    return out
 
 
 def run_front_tool(front_path, is_gpu, cmd, opts, env):
@@ -3357,42 +3381,126 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                 if len(good) < 2:
                     log_pch_skip("only %d of %d preprocessed candidate(s) remain eligible (prefix=0 bytes)" % (len(good), len(candidates)))
                 else:
-                    plans = pch_plan_groups([it["pre"] for it in good])
+                    files = [it["pre"] for it in good]
+                    plans = pch_plan_groups(files)
                     if not plans:
                         log_pch_skip("preprocessed TUs share no meaningful prefix (prefix=0 bytes)")
                     else:
-                        remaining = set(range(len(good)))
-                        groups_used = 0
-                        pch_tmp_failed = False
-                        for anchor, idxs, offsets, prefix, common in plans:
-                            if len(remaining) < 2 or groups_used >= PCH_MAX_GROUPS:
+                        optimistic = set(range(len(good)))
+                        eligible_by_plan = {}
+                        requests = []
+                        for plan_idx, plan in enumerate(plans):
+                            if len(optimistic) < 2 or len(requests) >= PCH_MAX_GROUPS:
                                 break
-                            matches = []
-                            for idx, skip in zip(idxs, offsets):
-                                if idx not in remaining:
-                                    continue
-                                if read_prefix_bytes(good[idx]["pre"], len(prefix), skip) != prefix:
-                                    continue
-                                if not pch_prelude_is_inert(good[idx]["pre"], skip):
-                                    continue
-                                matches.append((idx, skip))
+                            eligible = pch_group_eligible(files, plan)
+                            matches = [(idx, skip) for idx, skip in eligible if idx in optimistic]
                             if len(matches) < 2:
                                 continue
-                            if pch_tmp_root is None and not pch_tmp_failed:
+                            eligible_by_plan[plan_idx] = eligible
+                            requests.append((plan_idx, plan[3], pch_emit_reserve_mb(plan[3])))
+                            optimistic.difference_update(idx for idx, _ in matches)
+
+                        attempts = {}
+                        front_fp = None
+                        if requests:
+                            try:
+                                pch_tmp_root = tempfile.mkdtemp(prefix="gpu2exe_pch_", dir=tmp_root)
+                            except OSError:
+                                pch_tmp_root = None
+                                log_pch_skip("cannot create temporary PCH directory")
+                        if requests and pch_tmp_root is not None:
+                            front_fp = pch_front_fingerprint(front_path)
+                            emit_workers = min(jobs, PCH_EMIT_MAX_PARALLEL, len(requests))
+                            if mem_budget is not None:
+                                emit_workers = min(
+                                    emit_workers,
+                                    max(1, mem_budget // PCH_EMIT_MEM_UNIT_MB),
+                                )
+                            emit_workers = max(1, emit_workers)
+
+                            def emit_one(plan_idx, prefix, reserve_mb):
+                                meta = {}
+                                messages = []
+                                path = None
                                 try:
-                                    pch_tmp_root = tempfile.mkdtemp(prefix="gpu2exe_pch_", dir=tmp_root)
-                                except OSError:
-                                    pch_tmp_failed = True
-                            pch_meta = {}
-                            pch_path = None
-                            if pch_tmp_root is not None:
+                                    with memory_slot(reserve_mb):
+                                        path = build_cached_pch(
+                                            prefix, front_path, opts, env, pch_tmp_root,
+                                            pch_verbose, meta,
+                                            front_fingerprint=front_fp,
+                                            log=messages.append,
+                                        )
+                                except Exception:
+                                    meta["failed"] = True
+                                    path = None
+                                return plan_idx, {
+                                    "path": path,
+                                    "meta": meta,
+                                    "messages": messages,
+                                }
+
+                            if emit_workers <= 1:
+                                for request in requests:
+                                    plan_idx, result = emit_one(*request)
+                                    attempts[plan_idx] = result
+                            else:
+                                with ThreadPoolExecutor(max_workers=emit_workers) as emit_pool:
+                                    future_map = {
+                                        emit_pool.submit(emit_one, *request): request[0]
+                                        for request in requests
+                                    }
+                                    for future, plan_idx in future_map.items():
+                                        try:
+                                            result_idx, result = future.result()
+                                            attempts[result_idx] = result
+                                        except Exception:
+                                            attempts[plan_idx] = {
+                                                "path": None,
+                                                "meta": {"failed": True},
+                                                "messages": [],
+                                            }
+
+                        remaining = set(range(len(good)))
+                        groups_used = 0
+                        for plan_idx, plan in enumerate(plans):
+                            if len(remaining) < 2 or groups_used >= PCH_MAX_GROUPS:
+                                break
+                            anchor, _idxs, _offsets, prefix, common = plan
+                            eligible = eligible_by_plan.get(plan_idx)
+                            if eligible is None:
+                                eligible = pch_group_eligible(files, plan)
+                                eligible_by_plan[plan_idx] = eligible
+                            matches = [(idx, skip) for idx, skip in eligible if idx in remaining]
+                            if len(matches) < 2:
+                                continue
+                            result = attempts.get(plan_idx)
+                            if result is None:
+                                if pch_tmp_root is None:
+                                    log_pch_skip("snapshot unavailable (common=%d bytes, prefix=%d bytes)" % (common, len(prefix)))
+                                    continue
+                                if front_fp is None:
+                                    front_fp = pch_front_fingerprint(front_path)
+                                meta = {}
+                                messages = []
+                                pch_path = None
                                 try:
-                                    pch_path = build_cached_pch(prefix, front_path, opts, env, pch_tmp_root, pch_verbose, pch_meta)
-                                except OSError:
+                                    pch_path = build_cached_pch(
+                                        prefix, front_path, opts, env, pch_tmp_root,
+                                        pch_verbose, meta,
+                                        front_fingerprint=front_fp,
+                                        log=messages.append,
+                                    )
+                                except Exception:
                                     pch_path = None
+                                result = {"path": pch_path, "meta": meta, "messages": messages}
+                                attempts[plan_idx] = result
+                            for message in result.get("messages") or []:
+                                print(message, file=sys.stderr)
+                            pch_path = result.get("path")
                             if not pch_path:
                                 log_pch_skip("snapshot unavailable (common=%d bytes, prefix=%d bytes)" % (common, len(prefix)))
                                 continue
+                            pch_meta = result.get("meta") or {}
                             if anchor and pch_verbose:
                                 print("gpu2exe-driver: PCH anchor %s (skip offsets %s)" % (
                                     anchor, [skip for _, skip in matches]), file=sys.stderr)
