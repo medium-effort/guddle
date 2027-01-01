@@ -222,7 +222,9 @@ bool build_elf(const std::vector<BSymbol>& syms,
             return false;
         }
         for (const BReloc& br : s.relocs) {
-            if (br.offset > s.bytes.size() || s.bytes.size() - br.offset < 8) {
+            const bool rva32 = (br.offset & (1ull << 63)) != 0;
+            const uint64_t roff = br.offset & ~(1ull << 63);
+            if (roff > s.bytes.size() || s.bytes.size() - roff < (rva32 ? 4u : 8u)) {
                 err = "ir-bundle: data relocation out of bounds in " + s.name;
                 return false;
             }
@@ -230,12 +232,12 @@ bool build_elf(const std::vector<BSymbol>& syms,
                 err = "ir-bundle: data relocation target out of range in " + s.name;
                 return false;
             }
-            uint64_t off = place[i].value + br.offset;
+            uint64_t off = place[i].value + roff;
             if (off > 0xFFFFFFFFull) { err = "ir-bundle: data section offset overflow"; return false; }
             RelocEntry re;
             re.offset = (uint32_t)off;
             re.sym = elf_index[br.target];
-            re.type = 1; // R_X86_64_64
+            re.type = rva32 ? 12u : 1u; // 12: 32-bit image-relative RVA, 1: R_X86_64_64
             re.addend = br.addend;
             rel_data_entries.push_back(re);
         }

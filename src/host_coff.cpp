@@ -318,6 +318,7 @@ bool elf_to_coff(const uint8_t* d, size_t size, std::vector<uint8_t>& out, std::
                     at[-2] = 0x8D; v += 4; ct = REL_REL32;
                 } else if (type == 10 || type == 11)
                     ct = (t->name == ".rdata$r" || t->name == ".data$rs") ? REL_ADDR32NB : REL_ADDR32;
+                else if (type == 12) ct = REL_ADDR32NB; // direct-IR image-relative 32-bit RVA (RTTI)
                 else return fail("unsupported relocation type " + std::to_string(type));
                 const int32_t v32 = (int32_t)v;
                 if (v32 != v) return fail("relocation addend out of range");

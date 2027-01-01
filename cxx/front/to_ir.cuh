@@ -224,6 +224,7 @@ private:
         std::unordered_map<uint32_t, int64_t> local_off;
         std::unordered_map<uint32_t, uint32_t> local_size;
         std::unordered_map<uint32_t, uint32_t> local_static_sym;
+        std::unordered_map<uint32_t, int64_t> local_maybe_off;
         std::unordered_map<uint32_t, bool> local_indirect;
         int64_t low = 0;        // positive byte magnitude used by locals below rbp
         int64_t local_bytes = 0;
@@ -922,14 +923,20 @@ private:
         const Ent& x = D->ent[ent];
         return x.kind == E_FUNC && x.h == h_main && x.scope == GLOBAL;
     }
-    bool skip_fn_body(const Inst& I) const {
+    bool skip_fn_body(const Inst& I) {
         if (I.args >= Sema::SPECIAL || !I.root) return false;
         uint32_t ent = (uint32_t)I.ent & ~(uint32_t)(EMIT | RESULT | PICK);
         if (ent >= D->cnt[C_ENT]) return false;
         const Ent& x = D->ent[ent];
         if (!x.body) return false;
-        // Match print.cuh skip_tls_body: UCRT's inline wmemcmp uses unsupported AVX2 intrinsics.
-        return (x.flags & (F_EXTC | F_INLINE)) == (F_EXTC | F_INLINE) && x.h == H("wmemcmp");
+        // Match print.cuh skip_tls_body: UCRT's inline wmemcmp uses unsupported AVX2 intrinsics,
+        // and inline functions with thread_local statics need real TLS storage (use the MSVC/
+        // libgodot-cpp COMDAT definition instead of lowering a non-TLS private local).
+        if ((x.flags & (F_EXTC | F_INLINE)) == (F_EXTC | F_INLINE) && x.h == H("wmemcmp")) return true;
+        bool tls = false;
+        for (u32 l = I.vars; l; l = nd(l).e)
+            if (nd(l).op == L_VAR && (nd(l).c & LF_TLS)) { tls = true; break; }
+        return tls && is_export_fn(I);
     }
     std::string msvc_name(const Ent& x, const Inst& I, bool is_var) {
         if (x.flags & F_EXTC) return ntext(x.name);
@@ -1011,6 +1018,124 @@ private:
         prepare_data_symbol(id, inst);
         return id;
     }
+    // MSVC RTTI descriptors and complete object locators for classes with vtables in this TU.
+    // The IR data-relocation high bit marks a 32-bit image-relative RVA field (COFF ADDR32NB).
+    static constexpr uint64_t DREL_RVA32 = 0x8000000000000000ull;
+    static void data_put32(std::string& b, size_t off, uint32_t v) {
+        for (int i = 0; i < 4; i++) b[off + (size_t)i] = (char)((v >> (8 * i)) & 0xFF);
+    }
+    static DataReloc rva_reloc(size_t off, uint32_t target) {
+        return DataReloc{ (uint64_t)off | DREL_RVA32, target, 0 };
+    }
+    uint32_t rtti_sym(const std::string& name) {
+        std::string key = "RTTI:" + name;
+        auto it = sym_index_.find(key);
+        if (it != sym_index_.end()) return it->second;
+        uint32_t id = intern_symbol(SYM_DATA, key, name, 0, "");
+        symbols_[id].fixed = true;
+        symbols_[id].flags = 2; // undefined external global until defined below
+        symbols_[id].size = 0; symbols_[id].align = 1;
+        return id;
+    }
+    void rtti_define(uint32_t id, const std::string& bytes, uint32_t align, std::vector<DataReloc> relocs) {
+        Symbol& s = symbols_[id];
+        s.kind = SYM_DATA; s.bytes = bytes; s.size = (uint32_t)bytes.size();
+        s.align = align; s.flags = 7; s.fixed = true; s.relocs = std::move(relocs);
+    }
+    std::string rtti_class_str(u32 t) {
+        bool old = mg_bad; mg_bad = false;
+        MNames m{}; std::string o;
+        const u32 cl = nocv(t); const Type x = ty(cl);
+        mg_m_class((i32)x.a, x.own, x.list, cl, m, o);
+        if (mg_bad) o.clear();
+        mg_bad = old;
+        return o;
+    }
+    std::string rtti_type_str(u32 t) {
+        bool old = mg_bad; mg_bad = false;
+        MNames m{}; std::string o;
+        mg_m_type(nocv(t), m, o);
+        if (mg_bad) o.clear();
+        mg_bad = old;
+        return o;
+    }
+    bool rtti_class_ok(u32 t) {
+        const u32 cl = nocv(t);
+        if (ty(cl).k != K_CLASS) return false;
+        const i32 d = def_of(cl);
+        if (d < 0 || !poly(cl)) return false;
+        const Type o = ty(cl);
+        return m_ok_cls((i32)o.a, o.own, o.list);
+    }
+    bool vtable_col_ok(const Inst& I) {
+        if (!is_vtable_inst(I) || !I.cls || !rtti_class_ok(I.cls)) return false;
+        return !rtti_class_str(I.cls).empty() && !rtti_type_str(I.cls).empty();
+    }
+    void rtti_collect_bases(u32 t, std::vector<u32>& out) {
+        u32 b[8]; u8 vf[8];
+        const u32 nb = vb_bases_v(nocv(t), b, vf);
+        for (u32 i = 0; i < nb; i++) {
+            const u32 c = nocv(b[i]);
+            if (!poly(c)) continue;
+            const Type o = ty(c);
+            if (!m_ok_cls((i32)o.a, o.own, o.list)) continue;
+            bool seen = false;
+            for (u32 k = 0; k < out.size(); k++) if (out[k] == c) { seen = true; break; }
+            if (!seen && out.size() < 64) out.push_back(c);
+            rtti_collect_bases(c, out);
+        }
+    }
+    uint32_t rtti_define_class(u32 t) {
+        const u32 cl = nocv(t);
+        if (!rtti_class_ok(cl)) return UINT32_MAX;
+        const std::string cn = rtti_class_str(cl);
+        const std::string tn = rtti_type_str(cl);
+        if (cn.empty() || tn.empty()) return UINT32_MAX;
+        const std::string nm_td = "??_R0?A" + tn + "@8";
+        const std::string nm_bcd = "??_R1A@?0A@EA@" + cn + "8";
+        const std::string nm_chd = "??_R3" + cn + "8";
+        const std::string nm_bca = "??_R2" + cn + "8";
+        const std::string nm_col = "??_R4" + cn + "6B@";
+        const uint32_t td_id = rtti_sym(nm_td);
+        const uint32_t bcd_id = rtti_sym(nm_bcd);
+        const uint32_t chd_id = rtti_sym(nm_chd);
+        const uint32_t bca_id = rtti_sym(nm_bca);
+        const uint32_t col_id = rtti_sym(nm_col);
+        if (symbols_[col_id].flags & 1) return col_id;
+        const uint32_t ti_vft = rtti_sym("??_7type_info@@6B@");
+        std::vector<u32> bases;
+        rtti_collect_bases(cl, bases);
+        const uint32_t nb = (uint32_t)bases.size();
+        // TypeDescriptor: vftable pointer, spare, then a 512-byte inline name buffer.
+        std::string td(528, '\0');
+        const std::string full = ".?A" + tn;
+        if (full.size() < 512) memcpy(&td[16], full.data(), full.size());
+        rtti_define(td_id, td, 8, { DataReloc{ 0, ti_vft, 0 } });
+        // ClassHierarchyDescriptor: attrs, attrs, num_base_classes, base_class_array RVA.
+        std::string chd(16, '\0');
+        data_put32(chd, 8, (uint32_t)(nb + 1));
+        rtti_define(chd_id, chd, 4, { rva_reloc(12, bca_id) });
+        // BaseClassArray: self BCD, base BCDs, terminator.
+        std::string bca((size_t)(nb + 2) * 4, '\0');
+        std::vector<DataReloc> bca_rel;
+        bca_rel.push_back(rva_reloc(0, bcd_id));
+        for (u32 k = 0; k < nb; k++) {
+            const std::string bn = "??_R1A@?0A@EA@" + rtti_class_str(bases[k]) + "8";
+            bca_rel.push_back(rva_reloc((size_t)(k + 1) * 4, rtti_sym(bn)));
+        }
+        rtti_define(bca_id, bca, 4, std::move(bca_rel));
+        // BaseClassDescriptor: type_descriptor, num_contained_bases, mdisp, pdisp, vdisp, attrs, chd.
+        std::string bcd(28, '\0');
+        data_put32(bcd, 4, nb);
+        data_put32(bcd, 12, 0xFFFFFFFFu);
+        data_put32(bcd, 20, 0x40u);
+        rtti_define(bcd_id, bcd, 4, { rva_reloc(0, td_id), rva_reloc(24, chd_id) });
+        // CompleteObjectLocator: signature, offset, cd_offset, td, chd, self RVAs.
+        std::string col(24, '\0');
+        data_put32(col, 0, 1u);
+        rtti_define(col_id, col, 4, { rva_reloc(12, td_id), rva_reloc(16, chd_id), rva_reloc(20, col_id) });
+        return col_id;
+    }
     bool type_layout(u32 t, uint32_t& out_size, uint32_t& out_align) {
         if (isref(t)) { out_size = 8; out_align = 8; return true; }
         bool sb = bad; bad = false; u32 al = 1;
@@ -1028,6 +1153,9 @@ private:
     void prepare_data_symbol(uint32_t id, uint32_t inst) {
         const Inst& I = D->inst[inst];
         if (is_vtable_inst(I)) {
+            const bool has_col = vtable_col_ok(I);
+            const uint32_t col_id = has_col ? rtti_define_class(I.cls) : UINT32_MAX;
+            const bool col = col_id != UINT32_MAX;
             std::vector<uint32_t> targets;
             for (u32 n = I.root; n; n = nd(n).next) {
                 const Node& x = nd(n);
@@ -1035,11 +1163,13 @@ private:
                 else targets.push_back(UINT32_MAX);
             }
             std::vector<DataReloc> relocs;
+            const size_t base = col ? 1u : 0u;
+            if (col) relocs.push_back(DataReloc{ 0, col_id, 0 });
             for (size_t i = 0; i < targets.size(); i++)
-                if (targets[i] != UINT32_MAX) relocs.push_back(DataReloc{ (uint64_t)i * 8, targets[i], 0 });
+                if (targets[i] != UINT32_MAX) relocs.push_back(DataReloc{ (uint64_t)(i + base) * 8, targets[i], 0 });
             Symbol& s = symbols_[id];
             s.kind = SYM_DATA; s.name = "vtable@" + std::to_string(inst);
-            s.bytes.assign((targets.size() + 1) * 8, 0);
+            s.bytes.assign((targets.size() + 1 + base) * 8, 0);
             s.size = (uint32_t)s.bytes.size(); s.align = 8; s.flags = 1; s.fixed = true;
             s.relocs.swap(relocs);
             return;
@@ -1575,6 +1705,13 @@ private:
             ok = lower_value(f, x.a);
             break;
         case X_LOCAL: {
+            if (x.b) {
+                auto mi = f.local_maybe_off.find(x.a);
+                if (mi == f.local_maybe_off.end()) { ok = gap(f, "X_LOCAL", "maybe-built flag local has no stack slot"); break; }
+                emit_lea(f, RAX, RBP, mi->second);
+                ok = true;
+                break;
+            }
             auto its = f.local_static_sym.find(x.a);
             if (its != f.local_static_sym.end()) {
                 emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, its->second, 0);
@@ -1780,6 +1917,13 @@ private:
             break;
         }
         case X_LOCAL: {
+            if (x.b) {
+                auto mi = f.local_maybe_off.find(x.a);
+                if (mi == f.local_maybe_off.end()) { ok = gap(f, "X_LOCAL", "maybe-built flag local has no stack slot"); break; }
+                emit(f, IR_MOVZX_RM8, RAX, RBP, (uint64_t)(int64_t)mi->second, 0);
+                ok = true;
+                break;
+            }
             const Node& lv = nd(x.a);
             auto its = f.local_static_sym.find(x.a);
             if (its != f.local_static_sym.end()) {
@@ -1843,10 +1987,12 @@ private:
             if (x.b && nd(x.b).op == X_HOLE && nd(x.b).a) ok = lower_addr(f, x.b);
             else ok = true;
             break;
-        case X_VTABLE:
+        case X_VTABLE: {
             emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, sym_data(x.a), 0);
+            if (x.a < D->cnt[C_INST] && vtable_col_ok(D->inst[x.a])) emit_add_ri64(f, RAX, 8);
             ok = true;
             break;
+        }
         case X_VPTR:
             ok = lower_addr(f, x.a);
             if (ok) { emit(f, IR_MOV_RM64, RAX, RAX, 0, 0); ok = true; }
@@ -2530,7 +2676,19 @@ private:
             if (s == UINT32_MAX) return gap(f, "X_CALL", "unknown library call index");
             call_sym = s; direct = true;
         } else if (nd(x.a).op == X_FN) {
-            call_sym = sym_func(nd(x.a).a); direct = true;
+            const uint32_t callee = nd(x.a).a;
+            call_sym = sym_func(callee);
+            const Inst& CI = D->inst[callee];
+            uint32_t ce = (uint32_t)CI.ent & ~(uint32_t)(EMIT | RESULT | PICK);
+            const bool imported = !CI.root && ce < D->cnt[C_ENT] &&
+                (D->ent[ce].dll & 2) && !(D->ent[ce].flags & F_CTOR);
+            if (imported) {
+                // dllimport call target is a pointer slot (__imp_...): load it, then call indirectly.
+                emit(f, IR_LEA_RIP_RELOC, RAX, REL_SYM, call_sym, 0);
+                emit(f, IR_MOV_RM64, RAX, RAX, 0, 0);
+                if (!alloc_scratch(f, target_slot)) return false;
+                save_rax(f, target_slot); use_slot = true;
+            } else direct = true;
         } else if (nd(x.a).op == X_SLOT) {
             if (!lower_value(f, x.a)) return false;
             if (!alloc_scratch(f, target_slot)) return false;
@@ -3020,6 +3178,10 @@ private:
             f.low += sz;
             f.local_off[l] = -f.low;
             f.local_size[l] = (uint32_t)sz;
+            if (v.c & LF_MAYBE) {
+                f.low += 8;
+                f.local_maybe_off[l] = -f.low;
+            }
         }
         return true;
     }
@@ -3036,7 +3198,10 @@ private:
             f.ret_void = false; f.ret_fp = false; f.ret_kind = RET_INT;
         } else if (is_class(ret)) {
             if (sret_type(ret)) {
-                f.ret_byptr = true; f.ret_void = true; f.ret_kind = RET_VOID;
+                // Hidden sret returns must leave the return-buffer pointer in RAX.
+                // The IR optimizer only keeps RAX live at IR_RET for RET_INT/RET_FP,
+                // so mark the sret return as RET_INT while still using ret_byptr/ret_void.
+                f.ret_byptr = true; f.ret_void = true; f.ret_kind = RET_INT;
             } else if (trivial(ret, 0) && trivial(ret, F_DTOR)) {
                 int64_t sz = 0;
                 bool sb = bad; bad = false; u32 al = 1; u32 z = sizeof_type(ret, 1, al); bool failed = bad != 0; bad = sb;
@@ -3066,7 +3231,7 @@ private:
             u32 ent = (u32)I.ent & ~(u32)(EMIT | RESULT | PICK);
             if (ent < D->cnt[C_ENT]) {
                 const Ent& e = D->ent[ent];
-                if (e.flags & F_CTOR) f.is_ctor = true;
+                if (e.flags & F_CTOR) { f.is_ctor = true; f.ret_kind = RET_INT; }
                 if (I.cls && !(e.flags & (F_STATIC | F_FRIEND))) self_cls = I.cls;
             }
         }
@@ -3158,6 +3323,10 @@ private:
             }
             if (!store_incoming_gp(pos, lid, slot_off, small_class, csz)) return false;
             pos++;
+        }
+        for (const auto& mi : f.local_maybe_off) {
+            emit_mov_ri64(f, RAX, 0);
+            emit(f, IR_MOV_MR8, RBP, RAX, (uint64_t)mi.second, 0);
         }
         return true;
     }
@@ -3743,10 +3912,26 @@ inline JsonReport ToIr::lower_all(Db* db) {
                 const Tok& xt = D->tok[xe.name];
                 const char* nm = D->src + xt.off;
                 const bool is_helper = (xt.len == 37 && std::memcmp(nm, "_gde_engine_class_registration_helper", 37) == 0);
+                const bool is_callbacks = (xt.len == 22 && std::memcmp(nm, "_gde_binding_callbacks", 22) == 0);
+                // constexpr/inline data members (e.g. hash_table_size_primes, MAX_OCCUPANCY) have no
+                // separate static initializer emitted elsewhere; keep their runtime initializers so
+                // they do not remain zeroed BSS.
+                const bool is_constexpr = (xe.flags & F_CONSTEXPR) != 0;
                 if (xe.parent >= 0 && xe.parent < (i32)D->cnt[C_ENT]) {
                     // Side-effect class static members pulled in by class instantiation are not emitted
-                    // as global init entries; keep only the EngineClassRegistration helpers.
-                    if (!is_helper) { dup = true; }
+                    // as global init entries; keep EngineClassRegistration helpers and the callbacks
+                    // they register (direct-IR emits the callback table as runtime-initialized data).
+                    if (is_constexpr) {
+                        // keep constexpr data member initializers
+                    }
+                    else if (!is_helper && !is_callbacks) {
+                        // Keep out-of-line static data member definitions from this TU (mangled
+                        // external symbols); drop header class-instantiation artifacts.
+                        if (!is_export_var(I)) dup = true;
+                    }
+                    else if (is_callbacks) {
+                        // Each class has its own callback table; keep every unique one.
+                    }
                     else {
                         const u64 ph = D->ent[xe.parent].h;
                         for (uint32_t prev : starts) {
@@ -3761,10 +3946,9 @@ inline JsonReport ToIr::lower_all(Db* db) {
                         }
                     }
                 } else {
-                    // Global (non-member) var init: keep only ds_resource_format_loader to
-                    // match baseline register_types init set.
-                    const bool keep_global = (xt.len == 25 && std::memcmp(nm, "ds_resource_format_loader", 25) == 0);
-                    if (!keep_global) dup = true;
+                    // Keep all non-member global initializers: user TUs rely on them for
+                    // static containers and constexpr tables (e.g. s_key_scopes,
+                    // hash_table_size_primes, ds_resource_format_loader).
                 }
             }
         }
