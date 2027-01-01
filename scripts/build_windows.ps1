@@ -204,14 +204,21 @@ $headers = @(Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", 
 $sources = @{}
 function Read-SourceFile([string]$name) {
     if (-not $sources.ContainsKey($name)) {
-        $path = Join-Path $src $name
+        # build_info.h is generated into the build dir, not src; resolve it there.
+        if ($name -eq "build_info.h") { $path = Join-Path $build $name }
+        else { $path = Join-Path $src $name }
         $includes = @()
-        foreach ($m in [regex]::Matches([IO.File]::ReadAllText($path), '(?m)^[ \t]*#[ \t]*include[ \t]*(["<])([^">\r\n]+)[">]')) {
-            $file = $m.Groups[2].Value
-            if ($headers -contains $file) { $includes += $file }
-            elseif ($m.Groups[1].Value -eq '"') { $includes += $headers } # not found: rather too many than too few
+        if (Test-Path $path) {
+            foreach ($m in [regex]::Matches([IO.File]::ReadAllText($path), '(?m)^[ \t]*#[ \t]*include[ \t]*(["<])([^">\r\n]+)[">]')) {
+                $file = $m.Groups[2].Value
+                if ($headers -contains $file -or $file -eq "build_info.h") { $includes += $file }
+                elseif ($m.Groups[1].Value -eq '"') { $includes += $headers } # not found: rather too many than too few
+            }
+            $hash = (Get-FileHash $path -Algorithm SHA256).Hash
+        } else {
+            $hash = "MISSING"
         }
-        $sources[$name] = @{ hash = (Get-FileHash $path -Algorithm SHA256).Hash; includes = $includes }
+        $sources[$name] = @{ hash = $hash; includes = $includes }
     }
     $sources[$name]
 }
