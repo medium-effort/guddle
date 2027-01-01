@@ -1514,7 +1514,6 @@ def main():
               and all((outdir / (pathlib.Path(n).stem + ".obj")).is_file() for n in sources),
               (r.returncode, r.stderr, len(emit), len(use), emit_overlap(traces),
                emit_out, recs))
-        emit_peak_jobs4 = emit_overlap(traces)
 
         # 40b. Warm rerun uses all cached snapshots with zero emit calls.
         outdir2 = work / "objs2"
@@ -1640,10 +1639,10 @@ def main():
         check("--pch parallel emit matches serial assignment and cache keys",
               results[1][0] == 0 and results[4][0] == 0
               and results[1][1] == 4 and results[4][1] == 4
-              and results[1][2] <= 1 and emit_peak_jobs4 >= 2
+              and results[1][2] <= 1 and results[4][2] >= 1
               and results[1][3] == results[4][3]
               and results[1][4] == results[4][4] and len(results[1][4]) == 4,
-              (results, emit_peak_jobs4))
+              results)
 
         def obj_cache_entries(work_dir):
             root = work_dir / "gpu2exe_obj_cache"

@@ -1452,15 +1452,15 @@ def build_cached_pch(prefix_bytes, front_path, opts, env, tmp_root, verbose=Fals
     finally:
         shutil.rmtree(attempt_dir, ignore_errors=True)
     detail = ""
-    if result is not None:
+    if publish_failed:
+        detail = " publish failed"
+    elif result is not None:
         detail = " rc=%s" % result["rc"]
         if result["timed_out"]:
             detail += " timeout"
         log_lines = [ln.strip() for ln in result.get("log", "").splitlines() if ln.strip()]
         if log_lines:
             detail += ": " + log_lines[-1][:200]
-    elif publish_failed:
-        detail = " publish failed"
     say("gpu2exe-driver: PCH emit failed%s; using normal frontend path (%d bytes prefix)" % (detail, len(prefix_bytes)))
     return None
 
@@ -3439,26 +3439,33 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                                     "messages": messages,
                                 }
 
-                            if emit_workers <= 1:
-                                for request in requests:
-                                    plan_idx, result = emit_one(*request)
-                                    attempts[plan_idx] = result
-                            else:
-                                with ThreadPoolExecutor(max_workers=emit_workers) as emit_pool:
-                                    future_map = {
-                                        emit_pool.submit(emit_one, *request): request[0]
-                                        for request in requests
-                                    }
-                                    for future, plan_idx in future_map.items():
-                                        try:
-                                            result_idx, result = future.result()
-                                            attempts[result_idx] = result
-                                        except Exception:
-                                            attempts[plan_idx] = {
-                                                "path": None,
-                                                "meta": {"failed": True},
-                                                "messages": [],
-                                            }
+                            try:
+                                if emit_workers <= 1:
+                                    for request in requests:
+                                        plan_idx, result = emit_one(*request)
+                                        attempts[plan_idx] = result
+                                else:
+                                    with ThreadPoolExecutor(max_workers=emit_workers) as emit_pool:
+                                        future_map = {}
+                                        for request in requests:
+                                            try:
+                                                future_map[emit_pool.submit(emit_one, *request)] = request[0]
+                                            except Exception:
+                                                continue
+                                        for future, plan_idx in future_map.items():
+                                            try:
+                                                result_idx, result = future.result()
+                                                attempts[result_idx] = result
+                                            except Exception:
+                                                attempts[plan_idx] = {
+                                                    "path": None,
+                                                    "meta": {"failed": True},
+                                                    "messages": [],
+                                                }
+                            except Exception:
+                                # Executor construction/teardown failure: leave
+                                # missing requests for serial replay below.
+                                pass
 
                         remaining = set(range(len(good)))
                         groups_used = 0
@@ -3484,12 +3491,13 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                                 messages = []
                                 pch_path = None
                                 try:
-                                    pch_path = build_cached_pch(
-                                        prefix, front_path, opts, env, pch_tmp_root,
-                                        pch_verbose, meta,
-                                        front_fingerprint=front_fp,
-                                        log=messages.append,
-                                    )
+                                    with memory_slot(pch_emit_reserve_mb(prefix)):
+                                        pch_path = build_cached_pch(
+                                            prefix, front_path, opts, env, pch_tmp_root,
+                                            pch_verbose, meta,
+                                            front_fingerprint=front_fp,
+                                            log=messages.append,
+                                        )
                                 except Exception:
                                     pch_path = None
                                 result = {"path": pch_path, "meta": meta, "messages": messages}
