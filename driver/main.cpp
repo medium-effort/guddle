@@ -28,7 +28,7 @@ static void print_help() {
         "  --front-timeout SEC --gpu-timeout SEC --cl-timeout SEC\n"
         "  --verbose --keep-temp --no-abi-normalize --no-guard --guard\n"
         "  --summary --reset-summary --no-obj-cache --obj-cache-limit-mb N\n"
-        "  --obj-cache-limit-bytes N --help\n"
+        "  --obj-cache-limit-bytes N --obj-cache-dir PATH --help\n"
         "\n"
         "Reference implementation and full contract: scripts/compiler_driver.py and driver/DESIGN.md\n");
     std::fflush(stdout);

@@ -25,6 +25,7 @@ struct Options {
     std::optional<std::string> cl;
     std::optional<std::string> state_file;
     std::optional<std::string> work_dir;
+    std::optional<std::string> obj_cache_dir;
     std::optional<double> timeout;
     std::optional<double> preprocess_timeout;
     std::optional<double> front_timeout;

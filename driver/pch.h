@@ -56,23 +56,26 @@ struct PchBuildOutcome {
     std::string path;
 };
 
-// Hook boundary for PCH snapshot emission. The default implementation ports the
-// serial build_cached_pch from main 6e272e9; Agent 03's staged parallel emitter can
-// replace it (stage eligible plans, emit concurrently, replay deterministically)
-// without changing the TU pipeline in parallel.cpp.
+// Hook boundary for PCH snapshot emission. CachedPchEmitter ports build_cached_pch
+// from main 8d560a4 (private attempt directory, full GXPCH001 validation, concurrent
+// publish recheck, shared front fingerprint, buffered verbose messages). parallel.cpp
+// stages eligible plans, calls emit() from up to four workers, then replays results
+// deterministically.
 class PchEmitter {
 public:
     virtual ~PchEmitter() = default;
     virtual PchBuildOutcome emit(const std::string& prefix_bytes, const std::string& front_path,
                                  const Options& opts, const std::string& tmp_root, bool verbose,
-                                 PchMeta& meta) = 0;
+                                 PchMeta& meta, const std::string& front_fingerprint,
+                                 std::vector<std::string>& messages) = 0;
 };
 
 class CachedPchEmitter : public PchEmitter {
 public:
     PchBuildOutcome emit(const std::string& prefix_bytes, const std::string& front_path,
                          const Options& opts, const std::string& tmp_root, bool verbose,
-                         PchMeta& meta) override;
+                         PchMeta& meta, const std::string& front_fingerprint,
+                         std::vector<std::string>& messages) override;
 };
 
 }  // namespace drv

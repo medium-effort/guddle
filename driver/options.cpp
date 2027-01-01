@@ -19,9 +19,9 @@ static const char* kDefaultCpuO2Tus[] = {
 static const char* kValueOptions[] = {
     "--cpu-o2-list", "--front", "--front-gpu", "--gpu2exe", "--cl",
     "--state-file", "--timeout", "--preprocess-timeout", "--front-timeout",
-    "--gpu-timeout", "--cl-timeout", "--work-dir", "--jobs", "--gpu-batch-size",
-    "--max-gpu-c-bytes", "--max-gpu-preprocessed-bytes", "--steal-min-bytes",
-    "--obj-cache-limit-mb", "--obj-cache-limit-bytes",
+    "--gpu-timeout", "--cl-timeout", "--work-dir", "--obj-cache-dir", "--jobs",
+    "--gpu-batch-size", "--max-gpu-c-bytes", "--max-gpu-preprocessed-bytes",
+    "--steal-min-bytes", "--obj-cache-limit-mb", "--obj-cache-limit-bytes",
 };
 
 static const char* kBoolOptions[] = {
@@ -266,6 +266,8 @@ std::pair<Options, std::vector<std::string>> parse_driver_args(
                 opts.state_file = value;
             } else if (arg == "--work-dir") {
                 opts.work_dir = value;
+            } else if (arg == "--obj-cache-dir") {
+                opts.obj_cache_dir = value;
             } else if (arg == "--jobs" || arg == "--gpu-batch-size") {
                 bool ok = false;
                 int v = parse_python_int(value, ok);

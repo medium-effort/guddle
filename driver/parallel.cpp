@@ -35,6 +35,15 @@ namespace drv {
 
 namespace {
 
+constexpr size_t kPchEmitMaxParallel = 4;
+constexpr long long kPchEmitMemUnitMb = 512;
+
+long long pch_emit_reserve_mb(const std::string& prefix) {
+    double mb = (static_cast<double>(prefix.size()) / (1024.0 * 1024.0)) * 110.0;
+    long long value = static_cast<long long>(mb);
+    return std::max(300LL, value);
+}
+
 struct Item {
     size_t idx = 0;
     std::string source;
@@ -1663,49 +1672,177 @@ private:
             log_pch_skip("preprocessed TUs share no meaningful prefix (prefix=0 bytes)");
             return;
         }
-        std::set<size_t> remaining;
-        for (size_t i = 0; i < good.size(); ++i) remaining.insert(i);
-        size_t groups_used = 0;
-        bool pch_tmp_failed = false;
-        for (const PchPlan& plan : plans) {
-            if (remaining.size() < 2 || groups_used >= kPchMaxGroups) break;
-            std::vector<std::pair<size_t, uint64_t>> matches;
+
+        auto pch_group_eligible = [&](const PchPlan& plan) {
+            std::vector<std::pair<size_t, uint64_t>> out;
             for (size_t k = 0; k < plan.idxs.size() && k < plan.offsets.size(); ++k) {
                 size_t idx = plan.idxs[k];
                 uint64_t skip = plan.offsets[k];
-                if (remaining.find(idx) == remaining.end()) continue;
                 auto data = read_prefix_bytes(good[idx]->pre, plan.prefix.size(), skip);
                 if (!data || *data != plan.prefix) continue;
                 if (!pch_prelude_is_inert(good[idx]->pre, skip)) continue;
-                matches.emplace_back(idx, skip);
+                out.emplace_back(idx, skip);
+            }
+            return out;
+        };
+
+        struct PchAttempt {
+            std::string path;
+            PchMeta meta;
+            std::vector<std::string> messages;
+        };
+        struct PchRequest {
+            size_t plan_idx = 0;
+            long long reserve_mb = 0;
+        };
+
+        // Stage up to PCH_MAX_GROUPS plans optimistically in deterministic order.
+        std::set<size_t> optimistic;
+        for (size_t i = 0; i < good.size(); ++i) optimistic.insert(i);
+        std::map<size_t, std::vector<std::pair<size_t, uint64_t>>> eligible_by_plan;
+        std::vector<PchRequest> requests;
+        for (size_t plan_idx = 0; plan_idx < plans.size(); ++plan_idx) {
+            if (optimistic.size() < 2 || requests.size() >= kPchMaxGroups) break;
+            const PchPlan& plan = plans[plan_idx];
+            auto eligible = pch_group_eligible(plan);
+            std::vector<std::pair<size_t, uint64_t>> matches;
+            for (const auto& m : eligible) {
+                if (optimistic.find(m.first) != optimistic.end()) matches.push_back(m);
             }
             if (matches.size() < 2) continue;
-            if (pch_tmp_root_.empty() && !pch_tmp_failed) {
-                pch_tmp_root_ = make_temp_dir("gpu2exe_pch_", tmp_root_);
-                if (pch_tmp_root_.empty()) pch_tmp_failed = true;
+            eligible_by_plan[plan_idx] = eligible;
+            requests.push_back({plan_idx, pch_emit_reserve_mb(plan.prefix)});
+            for (const auto& m : matches) optimistic.erase(m.first);
+        }
+
+        // Emit staged snapshots concurrently with a local worker pool (bounded by jobs,
+        // 4 workers, and the memory budget); replay below stays deterministic.
+        std::map<size_t, PchAttempt> attempts;
+        std::optional<std::string> front_fp;
+        if (!requests.empty()) {
+            pch_tmp_root_ = make_temp_dir("gpu2exe_pch_", tmp_root_);
+            if (pch_tmp_root_.empty()) log_pch_skip("cannot create temporary PCH directory");
+        }
+        if (!requests.empty() && !pch_tmp_root_.empty()) {
+            front_fp = pch_front_fingerprint(*tools_.front);
+            int emit_workers = static_cast<int>(
+                std::min({static_cast<size_t>(jobs_), kPchEmitMaxParallel, requests.size()}));
+            if (mem_budget_ >= 0) {
+                long long cap = std::max(1LL, mem_budget_ / kPchEmitMemUnitMb);
+                emit_workers = static_cast<int>(std::min<long long>(emit_workers, cap));
             }
-            PchMeta meta;
-            PchBuildOutcome outcome;
-            if (!pch_tmp_root_.empty()) {
+            emit_workers = std::max(1, emit_workers);
+            auto emit_one = [&](const PchRequest& request) {
+                PchAttempt attempt;
                 try {
-                    outcome = pch_emitter_->emit(plan.prefix, *tools_.front, opts_, pch_tmp_root_,
-                                                 pch_verbose_, meta);
+                    MemorySlot slot(*this, request.reserve_mb);
+                    PchBuildOutcome outcome = pch_emitter_->emit(
+                        plans[request.plan_idx].prefix, *tools_.front, opts_, pch_tmp_root_,
+                        pch_verbose_, attempt.meta, *front_fp, attempt.messages);
+                    if (outcome.ok) attempt.path = outcome.path;
                 } catch (...) {
-                    outcome.ok = false;
+                    attempt.path.clear();
                 }
+                return attempt;
+            };
+            try {
+                if (emit_workers <= 1) {
+                    for (const auto& request : requests) {
+                        attempts[request.plan_idx] = emit_one(request);
+                    }
+                } else {
+                    ThreadPool emit_pool(emit_workers);
+                    std::vector<std::optional<PchAttempt>> results(requests.size());
+                    std::vector<bool> submitted(requests.size(), false);
+                    std::vector<std::future<void>> futs;
+                    for (size_t i = 0; i < requests.size(); ++i) {
+                        try {
+                            futs.push_back(emit_pool.submit([&emit_one, &requests, &results, i]() {
+                                results[i] = emit_one(requests[i]);
+                            }));
+                            submitted[i] = true;
+                        } catch (...) {
+                            // Leave this request missing for serial replay below.
+                        }
+                    }
+                    for (auto& fut : futs) {
+                        try {
+                            fut.get();
+                        } catch (...) {
+                        }
+                    }
+                    for (size_t i = 0; i < requests.size(); ++i) {
+                        if (!submitted[i]) continue;
+                        if (results[i].has_value()) {
+                            attempts[requests[i].plan_idx] = *results[i];
+                        } else {
+                            attempts[requests[i].plan_idx] = PchAttempt();
+                        }
+                    }
+                    emit_pool.shutdown();
+                }
+            } catch (...) {
+                // Executor construction/teardown failure: missing requests replay serially.
             }
-            if (!outcome.ok) {
-                log_pch_skip("snapshot unavailable (common=" + std::to_string(plan.common) +
-                             " bytes, prefix=" + std::to_string(plan.prefix.size()) + " bytes)");
+        }
+
+        auto log_snapshot_unavailable = [&](const PchPlan& plan) {
+            log_pch_skip("snapshot unavailable (common=" + std::to_string(plan.common) +
+                         " bytes, prefix=" + std::to_string(plan.prefix.size()) + " bytes)");
+        };
+
+        // Deterministic replay in original plan order.
+        std::set<size_t> remaining;
+        for (size_t i = 0; i < good.size(); ++i) remaining.insert(i);
+        size_t groups_used = 0;
+        for (size_t plan_idx = 0; plan_idx < plans.size(); ++plan_idx) {
+            if (remaining.size() < 2 || groups_used >= kPchMaxGroups) break;
+            const PchPlan& plan = plans[plan_idx];
+            auto eligible_it = eligible_by_plan.find(plan_idx);
+            if (eligible_it == eligible_by_plan.end()) {
+                eligible_it = eligible_by_plan.emplace(plan_idx, pch_group_eligible(plan)).first;
+            }
+            std::vector<std::pair<size_t, uint64_t>> matches;
+            for (const auto& m : eligible_it->second) {
+                if (remaining.find(m.first) != remaining.end()) matches.push_back(m);
+            }
+            if (matches.size() < 2) continue;
+            auto attempt_it = attempts.find(plan_idx);
+            if (attempt_it == attempts.end()) {
+                if (pch_tmp_root_.empty()) {
+                    log_snapshot_unavailable(plan);
+                    continue;
+                }
+                if (!front_fp.has_value()) front_fp = pch_front_fingerprint(*tools_.front);
+                PchAttempt attempt;
+                try {
+                    MemorySlot slot(*this, pch_emit_reserve_mb(plan.prefix));
+                    PchBuildOutcome outcome = pch_emitter_->emit(
+                        plan.prefix, *tools_.front, opts_, pch_tmp_root_, pch_verbose_,
+                        attempt.meta, *front_fp, attempt.messages);
+                    if (outcome.ok) attempt.path = outcome.path;
+                } catch (...) {
+                    attempt.path.clear();
+                }
+                attempt_it = attempts.emplace(plan_idx, std::move(attempt)).first;
+            }
+            const PchAttempt& result = attempt_it->second;
+            for (const std::string& message : result.messages) {
+                std::fprintf(stderr, "%s\n", message.c_str());
+                std::fflush(stderr);
+            }
+            if (result.path.empty()) {
+                log_snapshot_unavailable(plan);
                 continue;
             }
+            const PchMeta& meta = result.meta;
             if (plan.anchor.has_value() && !plan.anchor->empty() && pch_verbose_) {
                 std::fprintf(stderr, "gpu2exe-driver: PCH anchor %s (skip offsets %s)\n",
                              plan.anchor->c_str(), format_skip_list(matches).c_str());
             }
             for (const auto& match : matches) {
                 auto& it = good[match.first];
-                it->pch_path = outcome.path;
+                it->pch_path = result.path;
                 it->has_pch_path = true;
                 it->pch_prefix_len = static_cast<long long>(plan.prefix.size());
                 it->pch_cache_hit = meta.cache_hit;
@@ -1718,7 +1855,7 @@ private:
             if (pch_verbose_) {
                 std::fprintf(stderr,
                              "gpu2exe-driver: PCH ready %s for %zu/%zu TUs (group %zu, common=%llu bytes, prefix=%zu bytes)\n",
-                             outcome.path.c_str(), matches.size(), good.size(), groups_used,
+                             result.path.c_str(), matches.size(), good.size(), groups_used,
                              static_cast<unsigned long long>(plan.common), plan.prefix.size());
             }
         }

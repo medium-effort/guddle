@@ -1,5 +1,10 @@
 # Driver overhead measurements (2027-01-02, main 6e272e9)
 
+Note: these results were captured before main 8d560a4 (staged parallel PCH emit and
+`--obj-cache-dir`). The native driver has since been rebased onto 8d560a4 with the
+staged 4-worker PCH emit ported; the multi-TU real-tool cold/warm comparison is queued
+for the next timing token.
+
 Tool: `scripts/measure_driver_overhead.py` (wrapped by `scripts/measure_driver_overhead.ps1`,
 which holds `scripts/perf_guard.ps1`). 12 trials per scenario, fake gpu2exe/front/cl
 tools (Python scripts), one SCons-style driver process per translation unit. Guard

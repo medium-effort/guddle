@@ -1,9 +1,10 @@
 # Native compiler driver design (gpu2exe_driver)
 
-Status: scaffold / prototype on main 6e272e9 (warm per-TU object cache merged). Reference
-implementation remains `scripts/compiler_driver.py`. This document is the CLI, env, state
-and module contract for the native replacement and its parity tests. Measured overhead
-results are in `driver/OVERHEAD.md`.
+Status: prototype on main 8d560a4 (warm per-TU object cache, staged parallel PCH emit and
+`--obj-cache-dir` merged). Reference implementation remains `scripts/compiler_driver.py`.
+This document is the CLI, env, state and module contract for the native replacement and
+its parity tests. Measured overhead results are in `driver/OVERHEAD.md` (multi-TU
+real-tool comparison after 8d560a4 pending the next timing token).
 
 ## 1. Motivation and measurement targets
 
@@ -66,8 +67,8 @@ Value options:
   `--steal-min-bytes` (integers, clamped as in Python)
 - `--timeout`, `--preprocess-timeout`, `--front-timeout`, `--gpu-timeout`, `--cl-timeout`
   (floats; `--timeout` fills any unset stage timeout; defaults 60/60/120/120)
-- Warm cache (Agent 03 `perf/warm-tu-cache`, accepted now, wired through hooks after
-  rebase): `--obj-cache-limit-mb`, `--obj-cache-limit-bytes` (non-negative floats/floats)
+- Object cache (main 6e272e9..8d560a4): `--obj-cache-limit-mb`,
+  `--obj-cache-limit-bytes`, `--obj-cache-dir` (base cache directory override)
 
 Bool options:
 
@@ -104,8 +105,8 @@ Existing Python driver env names (same precedence):
 - CPU-O2: `CPU_O2_TUS`, `GPU2EXE_CPU_O2_TUS`
 - Guard: `GPU2EXE_GUARD_HELD` (`1` disables in-process guard acquisition)
 - Temp: `TMPDIR`, `TEMP`, `TMP`
-- Warm cache (after rebase): `GPU2EXE_OBJ_CACHE`, `GPU2EXE_OBJ_CACHE_LIMIT_MB`,
-  `GPU2EXE_OBJ_CACHE_LIMIT_BYTES`
+- Object cache: `GPU2EXE_OBJ_CACHE`, `GPU2EXE_OBJ_CACHE_LIMIT_MB`,
+  `GPU2EXE_OBJ_CACHE_LIMIT_BYTES`, `GPU2EXE_OBJ_CACHE_DIR`
 
 Native-only shims (documented; not used by callers in production):
 
@@ -141,13 +142,20 @@ Implemented after main 6e272e9 landed (new files, covered by parity tests):
   queue and batch waves, batch failure matching/retry, memory slots, work-steal /
   CPU-steal worker, from-IR path, warm-cache prefetch, and PCH prepass + per-TU
   `--use-pch` fallback. `build.ps1` builds it into both driver executables.
-- `pch.h/.cpp`: `CachedPchEmitter` ports `build_cached_pch` (serial emit, cache key,
-  `GXPCH001` validation, atomic publish). `PchEmitter` is the hook boundary for Agent
-  03's staged parallel emitter (`--pch` plans/matches are prepared in `setup_pch`).
+- `pch.h/.cpp`: `CachedPchEmitter` ports `build_cached_pch` from main 8d560a4 (private
+  attempt directory, full `GXPCH001` validation before publish, concurrent publish
+  recheck when the destination already holds a valid snapshot, shared front fingerprint,
+  buffered verbose messages). `parallel.cpp` stages up to `PCH_MAX_GROUPS` eligible plan
+  requests optimistically, emits them with a local worker pool bounded by
+  `min(jobs, 4, requests, mem_budget / 512 MB)` through `PchEmitter`, then replays the
+  original deterministic greedy plan loop, printing buffered messages and falling back
+  to serial emit for missing/failed attempts.
+- `obj_cache.h/.cpp` honors `--obj-cache-dir` then `GPU2EXE_OBJ_CACHE_DIR` then
+  `--work-dir`/temp root, using the directory directly when its basename starts with
+  `gpu2exe_obj_cache`.
 
-Still open: integrate Agent 03's staged parallel PCH emit (stage eligible plans, emit
-concurrently, deterministic replay) behind `PchEmitter`, then measure real-tool multi-TU
-cold/warm and compare with the Python driver.
+Still open: measure real-tool multi-TU cold/warm with the native driver after 8d560a4
+and compare with the Python driver.
 
 ## 6. Windows process, job and timeout handling
 

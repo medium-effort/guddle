@@ -84,7 +84,7 @@ def clean_env(extra=None):
                 "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE", "GPU2EXE_STATE_FILE",
                 "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS", "GPU2EXE_GUARD_HELD",
                 "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
-                "GPU2EXE_OBJ_CACHE_LIMIT_BYTES"):
+                "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_OBJ_CACHE_DIR"):
         env.pop(key, None)
     if extra:
         env.update(extra)
@@ -119,8 +119,8 @@ class Harness:
     def write_config(self, config):
         self.config.write_text(json.dumps(config), encoding="utf-8")
 
-    def env(self):
-        env = clean_env()
+    def env(self, extra=None):
+        env = clean_env(extra)
         env["TEMP"] = str(self.tmp)
         env["TMP"] = str(self.tmp)
         env["FAKE_TOOL_LOG"] = str(self.log)
@@ -130,7 +130,7 @@ class Harness:
         return env
 
     def compile(self, driver, cwd, state, args, config=None, driver_opts=None,
-                work_dir=None, use_cache=False):
+                work_dir=None, use_cache=False, env_extra=None):
         self.clear()
         self.write_config(config if config is not None else {})
         if driver == "python":
@@ -152,8 +152,8 @@ class Harness:
         if driver_opts:
             cmd += list(driver_opts)
         cmd += list(args)
-        proc = subprocess.run(cmd, cwd=str(cwd), env=self.env(), capture_output=True, text=True,
-                              errors="replace", timeout=60)
+        proc = subprocess.run(cmd, cwd=str(cwd), env=self.env(env_extra), capture_output=True,
+                              text=True, errors="replace", timeout=60)
         calls = self.read_log()
         records = []
         if state.is_file():
@@ -172,12 +172,22 @@ def normalize_paths_token(value):
     value = PCH_RE.sub("gpu2exe_pch_X", value)
     value = TMPPID_RE.sub(".tmp.PID", value)
     value = re.sub(r"(gpu2exe_driver_X[\\/])b\d{4}", r"\1bXXXX", value)
+    value = re.sub(r"pch_[^\\/\s\"']+(?=[\\/])", "pch_X", value)
     return value
 
 
 def normalize_calls(calls):
     out = []
     for rec in calls:
+        if rec.get("tool") == "emit_trace":
+            out.append({
+                "tool": "emit_trace",
+                "event": rec.get("event"),
+                "name": rec.get("name"),
+                "input": normalize_paths_token(str(rec.get("input", ""))),
+                "output": normalize_paths_token(str(rec.get("output", ""))),
+            })
+            continue
         argv = [normalize_paths_token(a) for a in rec.get("argv", [])]
         out.append({"tool": rec.get("tool"), "argv": argv})
     return out
@@ -240,7 +250,7 @@ def main():
             ["--cpu-o2-list", "@names.txt", "/c", "src/bler_conditioner.cpp"],
             ["--timeout", "5", "--front-timeout", "2", "/c", "src/foo.cpp"],
             ["--no-obj-cache", "--obj-cache-limit-mb", "128", "--obj-cache-limit-bytes", "1024",
-             "/c", "src/foo.cpp"],
+             "--obj-cache-dir", "cache_custom", "/c", "src/foo.cpp"],
             ["--no-abi-normalize", "--jobs", "3", "--gpu-batch-size", "5",
              "--max-gpu-c-bytes", "123", "--max-gpu-preprocessed-bytes", "456",
              "--steal-min-bytes", "7", "--work-steal", "/c", "src/foo.cpp"],
@@ -655,6 +665,78 @@ def main():
               and nv_inv_recs[-1].get("route") != "cached_obj",
               (nv_inv_proc.stderr, nv_inv_recs))
 
+        # --obj-cache-dir and GPU2EXE_OBJ_CACHE_DIR root rules (main 8d560a4).
+        cd_case = base / "cache_dir_case"
+        (cd_case / "src").mkdir(parents=True)
+        (cd_case / "work").mkdir()
+        (cd_case / "src" / "foo.cpp").write_text("int foo() { return 1; }\n", encoding="utf-8")
+        cd_args = ["/nologo", "/c", "/Foout\\foo.obj", "/std:c++20", "src/foo.cpp"]
+        custom_base = cd_case / "custom_cache"
+        cd_state = cd_case / "state.jsonl"
+        cd_opts = ["--direct-ir", "--obj-cache-dir", str(custom_base)]
+        py_cd_proc, _, py_cd_recs = h.compile(
+            "python", cd_case, cd_state, cd_args, driver_opts=cd_opts,
+            work_dir=cd_case / "work", use_cache=True)
+        py_cd_entries = [p for p in (custom_base / "gpu2exe_obj_cache").iterdir()
+                         if p.is_dir()] if (custom_base / "gpu2exe_obj_cache").is_dir() else []
+        check("cache dir python creates custom/gpu2exe_obj_cache entry",
+              py_cd_proc.returncode == 0 and len(py_cd_entries) == 1,
+              (py_cd_proc.stderr, [p.name for p in py_cd_entries]))
+        try:
+            cd_state.unlink()
+        except OSError:
+            pass
+        nv_cd_proc, nv_cd_calls, nv_cd_recs = h.compile(
+            "native", cd_case, cd_state, cd_args, driver_opts=cd_opts,
+            work_dir=cd_case / "work", use_cache=True)
+        check("cache dir native warm reads python entry in custom dir",
+              nv_cd_proc.returncode == 0 and not nv_cd_calls
+              and bool(nv_cd_recs) and nv_cd_recs[-1].get("route") == "cached_obj",
+              (nv_cd_proc.stderr, nv_cd_calls, nv_cd_recs))
+
+        named_base = cd_case / "gpu2exe_obj_cache_custom"
+        try:
+            cd_state.unlink()
+        except OSError:
+            pass
+        nv_named_proc, _, nv_named_recs = h.compile(
+            "native", cd_case, cd_state, cd_args,
+            driver_opts=["--direct-ir", "--obj-cache-dir", str(named_base)],
+            work_dir=cd_case / "work", use_cache=True)
+        named_entries = [p for p in named_base.iterdir() if p.is_dir()] \
+            if named_base.is_dir() else []
+        check("cache dir basename starting gpu2exe_obj_cache is used directly",
+              nv_named_proc.returncode == 0 and len(named_entries) == 1
+              and not (named_base / "gpu2exe_obj_cache").exists(),
+              (nv_named_proc.stderr, [p.name for p in named_entries]))
+        try:
+            cd_state.unlink()
+        except OSError:
+            pass
+        py_named_proc, py_named_calls, py_named_recs = h.compile(
+            "python", cd_case, cd_state, cd_args,
+            driver_opts=["--direct-ir", "--obj-cache-dir", str(named_base)],
+            work_dir=cd_case / "work", use_cache=True)
+        check("cache dir python warm reads native entry in named dir",
+              py_named_proc.returncode == 0 and not py_named_calls
+              and bool(py_named_recs) and py_named_recs[-1].get("route") == "cached_obj",
+              (py_named_proc.stderr, py_named_calls, py_named_recs))
+
+        env_base = cd_case / "env_cache"
+        try:
+            cd_state.unlink()
+        except OSError:
+            pass
+        nv_env_proc, _, nv_env_recs = h.compile(
+            "native", cd_case, cd_state, cd_args, driver_opts=["--direct-ir"],
+            work_dir=cd_case / "work", use_cache=True,
+            env_extra={"GPU2EXE_OBJ_CACHE_DIR": str(env_base)})
+        env_entries = [p for p in (env_base / "gpu2exe_obj_cache").iterdir()
+                       if p.is_dir()] if (env_base / "gpu2exe_obj_cache").is_dir() else []
+        check("cache dir env GPU2EXE_OBJ_CACHE_DIR selects root",
+              nv_env_proc.returncode == 0 and len(env_entries) == 1,
+              (nv_env_proc.stderr, [p.name for p in env_entries]))
+
         # --- 5. Parallel multi-source parity (jobs, batches, PCH, failures). ---
         def wipe_parallel(case_dir, keep_work=False):
             if not keep_work:
@@ -718,7 +800,7 @@ def main():
             check("parallel %s stderr" % name,
                   sorted_lines(nv_proc.stderr) == sorted_lines(py_proc.stderr),
                   (py_proc.stderr, nv_proc.stderr))
-            return case_dir
+            return case_dir, py_recs_norm, nv_recs_norm
 
         cpp_files = {"a.cpp": "int a() { return 1; }\n",
                      "b.cpp": "int b() { return 2; }\n",
@@ -760,6 +842,85 @@ def main():
             ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/a.cpp", "src/b.cpp"],
             ["--pch", "--jobs", "2"],
             config={"front": {"fail_emit_pch": True}})
+
+        def pch_cluster_assets(labels, delay_ms=0, fail_contains=None):
+            files = {}
+            pre_by_src = {}
+            cl_args = ["/nologo", "/c", "/Foout\\", "/std:c++20"]
+            for label in labels:
+                header = "cluster_%s.hpp" % label
+                decl = ("int cluster_%s_decl_0 = 1;\n"
+                        "int cluster_%s_decl_1 = 2;\n" % (label.upper(), label.upper()))
+                for side in ("a", "b"):
+                    fname = "c_%s_%s.cpp" % (label, side)
+                    stem = fname[:-4]
+                    files[fname] = "int %s_fn() { return 1; }\n" % stem
+                    cl_args.append("src/" + fname)
+                    pre_by_src[fname] = (
+                        '#line 1 "%s"\n#line 1 "%s"\n%s#line 2 "%s"\n'
+                        "int %s_body = %d;\n"
+                        % (fname, header, decl, fname, stem, 1 if side == "a" else 2)
+                    )
+            front_cfg = {"emit_delay_ms": delay_ms}
+            if fail_contains:
+                front_cfg["fail_emit_contains"] = fail_contains
+            config = {"cl": {"preprocess_by_source": pre_by_src}, "front": front_cfg}
+            return files, cl_args, config
+
+        labels4 = ["alpha", "bravo", "charl", "delta"]
+        files4, cl_args4, cfg4 = pch_cluster_assets(labels4, delay_ms=40)
+        parallel_parity("pch_multi_cluster", files4, cl_args4,
+                        ["--pch", "--jobs", "4", "--direct-ir"], config=cfg4)
+
+        files2, cl_args2, cfg2 = pch_cluster_assets(
+            ["alpha", "bravo"], delay_ms=0, fail_contains="cluster_BRAVO")
+        _, _, nv_sel_recs = parallel_parity(
+            "pch_selective_fail", files2, cl_args2, ["--pch", "--jobs", "2", "--direct-ir"],
+            config=cfg2)
+        alpha_recs = [r for r in nv_sel_recs if "c_alpha_" in r.get("tu", "")]
+        bravo_recs = [r for r in nv_sel_recs if "c_bravo_" in r.get("tu", "")]
+        check("parallel pch selective emit failure keeps healthy cluster",
+              len(alpha_recs) == 2 and all(r.get("pch_used") is True for r in alpha_recs),
+              alpha_recs)
+        check("parallel pch selective emit failure falls back for failed cluster",
+              len(bravo_recs) == 2
+              and all("pch_used" not in r and r.get("route") == "gpu_direct_ir"
+                      for r in bravo_recs),
+              bravo_recs)
+
+        # Native staged parallel emit: four clusters with a delay must overlap and use
+        # private attempt directories.
+        overlap_dir = make_parallel_case("pch_parallel_overlap", files4)
+        overlap_work = overlap_dir / "work"
+        overlap_state = overlap_dir / "state.jsonl"
+        wipe_parallel(overlap_dir)
+        ov_proc, ov_calls, ov_recs = h.compile(
+            "native", overlap_dir, overlap_state, list(cl_args4), config=cfg4,
+            driver_opts=["--pch", "--jobs", "4", "--direct-ir"], work_dir=overlap_work)
+        emits = [c for c in ov_calls if c.get("tool") == "emit_trace"]
+        starts = [c for c in emits if c.get("event") == "start"]
+        events = []
+        for rec in emits:
+            events.append((float(rec.get("ts", 0.0)),
+                           0 if rec.get("event") == "end" else 1))
+        events.sort()
+        active = 0
+        peak = 0
+        for _ts, kind in events:
+            if kind == 1:
+                active += 1
+                peak = max(peak, active)
+            else:
+                active = max(0, active - 1)
+        check("parallel pch native emits all clusters concurrently",
+              ov_proc.returncode == 0 and len(starts) == 4 and peak >= 2
+              and all(r.get("pch_used") is True for r in ov_recs),
+              (ov_proc.returncode, ov_proc.stderr, len(starts), peak))
+        check("parallel pch native uses private attempt dirs",
+              len(set(c.get("input") for c in starts)) == 4
+              and len(set(c.get("output") for c in starts)) == 4,
+              starts)
+
         parallel_parity(
             "cache_cold_parallel",
             {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"},

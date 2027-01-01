@@ -45,6 +45,7 @@ static JsonValue options_json(const Options& opts) {
     o.set("cl", opt_string_or_null(opts.cl));
     o.set("state_file", opt_string_or_null(opts.state_file));
     o.set("work_dir", opt_string_or_null(opts.work_dir));
+    o.set("obj_cache_dir", opt_string_or_null(opts.obj_cache_dir));
     o.set("timeout", opt_number_or_null(opts.timeout));
     o.set("preprocess_timeout", opt_number_or_null(opts.preprocess_timeout));
     o.set("front_timeout", opt_number_or_null(opts.front_timeout));

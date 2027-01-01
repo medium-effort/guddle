@@ -246,8 +246,19 @@ ObjectCacheHook::ObjectCacheHook(const Options& opts, const Tools& tools,
       show_includes_(show_includes) {
     limit_bytes_ = obj_cache_limit_bytes(opts_);
     enabled_ = opts_.obj_cache && !obj_cache_env_disabled() && limit_bytes_ > 0;
-    std::string base = opts_.work_dir.has_value() ? *opts_.work_dir : temp_dir();
-    root_ = join_path(base, kObjCacheDirName);
+    std::string base;
+    if (opts_.obj_cache_dir.has_value() && !opts_.obj_cache_dir->empty()) {
+        base = *opts_.obj_cache_dir;
+    } else {
+        std::string env_dir = getenv_str("GPU2EXE_OBJ_CACHE_DIR");
+        if (!env_dir.empty()) base = env_dir;
+        else base = opts_.work_dir.has_value() ? *opts_.work_dir : temp_dir();
+    }
+    if (starts_with(lower_ascii(basename(base)), kObjCacheDirName)) {
+        root_ = base;
+    } else {
+        root_ = join_path(base, kObjCacheDirName);
+    }
     binary_ = std::make_unique<BinaryHashCache>(join_path(root_, ".tool_hash_cache.json"));
     if (enabled_) {
         std::string fp;
