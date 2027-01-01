@@ -59,7 +59,7 @@ if ($LASTEXITCODE -ne 0) { throw "subst $Drive failed" }
 $code = 1
 try {
     # The sccache server reads TMP/TEMP when it starts; restart it so compiler temp goes to D:.
-    & sccache --stop-server 2>$null | Out-Null
+    try { & sccache --stop-server 2>$null | Out-Null } catch { }
     & sccache --start-server 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "failed to start sccache server" }
     $script = if ($Target -eq "front") { "$Drive\cxx\build.ps1" } else { "$Drive\scripts\build_windows.ps1" }
