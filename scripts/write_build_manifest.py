@@ -95,7 +95,6 @@ def main():
         f'#define TOOL_VERSION "{args.version}"\n'
         f'#define TOOL_BUILD_COMMIT "{commit}"\n'
         f'#define TOOL_BUILD_DIRTY {dirty}\n'
-        f'#define TOOL_BUILD_TIME "{manifest["built_at"]}"\n'
         f'#define TOOL_BUILD_CUDA "{args.cuda}"\n'
         f'#define TOOL_BUILD_MSVC "{args.msvc}"\n'
         f'#define TOOL_BUILD_ARCH "{args.arch}"\n'

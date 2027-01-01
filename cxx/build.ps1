@@ -64,8 +64,33 @@ if ($HostOnly) {
     $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
     # sm_120 is made from the general code for sm_86. From its own, CUDA 12.8 was still busy with arch_d.cu after 25 minutes; this way takes 3.
     $target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
+    # Optional sccache wrapper: set GPU2EXE_SCCACHE=1 (or a path to sccache.exe).
+    $sccache = $null
+    if ($env:GPU2EXE_SCCACHE -and $env:GPU2EXE_SCCACHE -notin @("0", "false", "off")) {
+        if ($env:GPU2EXE_SCCACHE -in @("1", "true", "on")) {
+            $sc = Get-Command sccache.exe -ErrorAction SilentlyContinue
+            if (-not $sc) { throw "sccache.exe not found on PATH (set GPU2EXE_SCCACHE to its path)" }
+            $sccache = $sc.Source
+        } else {
+            $sccache = $env:GPU2EXE_SCCACHE
+            if (-not (Test-Path $sccache)) { throw "sccache not found: $sccache" }
+        }
+    }
     Push-Location $PSScriptRoot # only the file name: the program should not contain the folders of this computer
-    try { & $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$Name.cu"; $code = $LASTEXITCODE } finally { Pop-Location }
+    try {
+        if ($sccache) {
+            $obj = Join-Path $root "build\$Name.obj"
+            & $sccache $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -c "$Name.cu" -o "$obj"
+            $code = $LASTEXITCODE
+            if ($code -eq 0) {
+                & $nvcc @nvccCompat @target "$obj" -o "$root\build\$Name.exe"
+                $code = $LASTEXITCODE
+            }
+        } else {
+            & $nvcc @nvccCompat -O2 -std=c++17 @target --expt-relaxed-constexpr --expt-extended-lambda -o "$root\build\$Name.exe" "$Name.cu"
+            $code = $LASTEXITCODE
+        }
+    } finally { Pop-Location }
     exit $code
 }
 if ($HostOnly) {

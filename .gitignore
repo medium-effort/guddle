@@ -24,3 +24,4 @@ demo/work/
 .agents/
 .projectmem/
 .codegraph/
+.cache/

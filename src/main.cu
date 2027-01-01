@@ -142,9 +142,6 @@ static inline void make_obj_names(
 #ifndef TOOL_BUILD_DIRTY
 #define TOOL_BUILD_DIRTY 0
 #endif
-#ifndef TOOL_BUILD_TIME
-#define TOOL_BUILD_TIME "unknown"
-#endif
 #ifndef TOOL_BUILD_CUDA
 #define TOOL_BUILD_CUDA "unknown"
 #endif
@@ -157,6 +154,11 @@ static inline void make_obj_names(
 #ifndef GPU2EXE_VERSION
 #define GPU2EXE_VERSION TOOL_VERSION
 #endif
+
+static std::string current_build_time() {
+    std::string t = self_install::running_exe_build_time();
+    return t.empty() ? std::string("unknown") : t;
+}
 
 static void print_usage(FILE* fp) {
     fprintf(fp,
@@ -199,8 +201,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--version") {
             std::filesystem::path self(argv[0]);
+            const std::string built = current_build_time();
             printf("%s %s (commit %s%s, built %s)\n", self.stem().string().c_str(), GPU2EXE_VERSION,
-                   TOOL_BUILD_COMMIT, TOOL_BUILD_DIRTY ? "-dirty" : "", TOOL_BUILD_TIME);
+                   TOOL_BUILD_COMMIT, TOOL_BUILD_DIRTY ? "-dirty" : "", built.c_str());
             self_install::print_running_exe_hash_status();
             exit(0);
         }
@@ -1460,8 +1463,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (a == "--info") {
+            const std::string built = current_build_time();
             printf("Build           commit %s%s, built %s, cuda %s, msvc %s, arch %s\n", TOOL_BUILD_COMMIT,
-                   TOOL_BUILD_DIRTY ? "-dirty" : "", TOOL_BUILD_TIME, TOOL_BUILD_CUDA, TOOL_BUILD_MSVC, TOOL_BUILD_ARCH);
+                   TOOL_BUILD_DIRTY ? "-dirty" : "", built.c_str(), TOOL_BUILD_CUDA, TOOL_BUILD_MSVC, TOOL_BUILD_ARCH);
             return host_info::print(GPU2EXE_VERSION);
         }
         if (a == "--server-stop") return host_server::stop() ? 0 : 1;

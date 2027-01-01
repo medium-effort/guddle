@@ -916,6 +916,20 @@ static std::string manifest_hash_for(const fs::path& manifest, const std::string
     return std::string();
 }
 
+inline std::string running_exe_build_time() {
+    std::wstring exe_path;
+    if (!module_exe_path(exe_path)) return std::string();
+    const fs::path manifest = fs::path(exe_path).parent_path() / L"build-manifest.json";
+    if (!path_is_file(manifest)) return std::string();
+    std::ifstream f(manifest, std::ios::binary);
+    if (!f) return std::string();
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const std::regex re("\"built_at\"\\s*:\\s*\"([^\"]+)\"");
+    std::smatch m;
+    if (std::regex_search(content, m, re) && m.size() >= 2) return m.str(1);
+    return std::string();
+}
+
 inline void print_running_exe_hash_status() {
     std::wstring exe_path;
     if (!module_exe_path(exe_path)) return;

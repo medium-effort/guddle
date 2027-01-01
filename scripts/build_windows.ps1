@@ -120,6 +120,19 @@ if (-not $nvcc) {
 }
 if (-not $nvcc) { throw "nvcc.exe not found: install the CUDA Toolkit or add its bin folder to PATH" }
 
+# Optional sccache wrapper for nvcc compilations: set GPU2EXE_SCCACHE=1 (or a path to sccache.exe).
+$sccache = $null
+if ($env:GPU2EXE_SCCACHE -and $env:GPU2EXE_SCCACHE -notin @("0", "false", "off")) {
+    if ($env:GPU2EXE_SCCACHE -in @("1", "true", "on")) {
+        $sc = Get-Command sccache.exe -ErrorAction SilentlyContinue
+        if (-not $sc) { throw "sccache.exe not found on PATH (set GPU2EXE_SCCACHE to its path)" }
+        $sccache = $sc.Source
+    } else {
+        $sccache = $env:GPU2EXE_SCCACHE
+        if (-not (Test-Path $sccache)) { throw "sccache not found: $sccache" }
+    }
+}
+
 # ---- GPU architecture ----
 if (-not $Arch) {
     $Arch = @("sm_75")
@@ -146,6 +159,7 @@ $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 # sm_120 is made from the general code for sm_86. From its own, CUDA 12.8 was still busy with arch_d.cu after 25 minutes; this way takes 3.
 $target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
 Write-Host "gpu2exe build: $Arch, $nvcc"
+if ($sccache) { Write-Host "sccache: $sccache" }
 
 # Each split ptxas job needs roughly 1-2 GB; several units already compile in parallel,
 # so avoid a nested split-compile storm when free RAM is limited.
@@ -244,7 +258,13 @@ foreach ($u in $units) {
     # Only the file name, not its path: it ends up in error messages, and nobody else needs the folders of this computer.
     $nvArgs = @($common + $u.flags + @("-c", (Split-Path -Leaf $cu), "-o", "`"$obj`""))
     Write-Host "  compiling:  $($u.name)"
-    $p = Start-Process -FilePath $nvcc -ArgumentList $nvArgs -WorkingDirectory $src -NoNewWindow -PassThru `
+    $launcher = $nvcc
+    $launchArgs = $nvArgs
+    if ($sccache) {
+        $launcher = $sccache
+        $launchArgs = @("`"$nvcc`"") + $nvArgs
+    }
+    $p = Start-Process -FilePath $launcher -ArgumentList $launchArgs -WorkingDirectory $src -NoNewWindow -PassThru `
                        -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $null = $p.Handle  # Windows PowerShell 5.1 only reports ExitCode if the handle was opened early
     $procs += @{ name = $u.name; log = $log; p = $p; stamp = $stamp; madeFrom = $madeFrom }
