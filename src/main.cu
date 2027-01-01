@@ -16,6 +16,7 @@
 #include <mutex>
 #include <errno.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 static std::string self_exe_path() {
@@ -1302,7 +1303,7 @@ static void warm_up(DaemonState& state) {
 static bool from_ir_compile_only(const CliOpts& opt);
 static int run_from_ir_local(const CliOpts& opt, DaemonState* daemon);
 
-static int run_background_process() {
+static int run_background_process(unsigned long long idle_ms = 0) {
     for (int i = 0; i < 2; i++) {
         const std::string path = plat_temp_dir() + "/gpu2exe_" + std::to_string(::getpid()) + (i ? "_err.txt" : "_out.txt");
         g_capture[i] = _open(path.c_str(), _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY | _O_TEMPORARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
@@ -1335,7 +1336,7 @@ static int run_background_process() {
         const int left = _chdir(plat_temp_dir().c_str()); // do not keep the user's folder in use
         (void)left;
         return finish_response(code);
-    });
+    }, idle_ms);
     _exit(rc);
 }
 
@@ -1477,10 +1478,29 @@ static int run_from_ir_local(const CliOpts& opt, DaemonState* daemon) {
     return rc;
 }
 
+static bool from_ir_server_disabled() {
+    const char* raw = getenv("GPU2EXE_SERVER");
+    if (!raw) return false;
+    std::string v;
+    for (const char* p = raw; *p; ++p) {
+        char c = *p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        v.push_back(c);
+    }
+    return v == "0" || v == "false" || v == "off" || v == "no" || v == "disable" || v == "disabled";
+}
+
 static int run_from_ir(const CliOpts& opt) {
-    if (from_ir_compile_only(opt) && opt.emit_archive.empty()) {
+    if (from_ir_compile_only(opt) && opt.emit_archive.empty() && !from_ir_server_disabled()) {
         int rc = 0;
         if (compile_in_background(opt, rc, nullptr)) return rc;
+        // No resident server answered: start one quietly with a short idle timeout
+        // so repeated direct-IR calls reuse it and VRAM is released soon afterwards.
+        constexpr unsigned long long kAutoServerIdleMs = 2ULL * 60ULL * 1000ULL;
+        if (host_server::start_auto(kAutoServerIdleMs)) {
+            if (compile_in_background(opt, rc, nullptr)) return rc;
+        }
     }
     return run_from_ir_local(opt, nullptr);
 }
@@ -1495,12 +1515,18 @@ int main(int argc, char** argv) {
         else prefix = self_install::default_install_prefix();
         return self_install::verify_install(prefix, self_install::current_exe_stem());
     }
+    if (argc >= 2 && std::string(argv[1]) == "--server-run") {
+        unsigned long long idle_ms = 0;
+        if (argc >= 3) {
+            char* endp = nullptr;
+            unsigned long long parsed = std::strtoull(argv[2], &endp, 10);
+            if (endp && endp != argv[2] && *endp == '\0' && parsed >= 1000ULL) idle_ms = parsed;
+        }
+        setenv("CUDA_MODULE_LOADING", "LAZY", 0);
+        return run_background_process(idle_ms);
+    }
     if (argc == 2) { // no CUDA needed, except in the background process itself
         const std::string a = argv[1];
-        if (a == "--server-run") {
-            setenv("CUDA_MODULE_LOADING", "LAZY", 0);
-            return run_background_process();
-        }
         if (a == "--server-start") {
             if (!host_server::start()) return 1;
             printf("gpu2exe stays ready in the background. It stops after 15 idle minutes, or with --server-stop.\n");

@@ -587,13 +587,16 @@ bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_o
         !ck(cudaMemcpy(d_env, &henv, sizeof henv, cudaMemcpyHostToDevice), "copy env")) return false;
 
     uint32_t blocks = 4;
-    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next")) return false;
+    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
+        !ck(cudaMemset(d_scratch, 0, scratch_words * sizeof(uint32_t)), "memset scratch") ||
+        !ck(cudaMemset(d_ir2b, 0, (size_t)nuse * sizeof(uint32_t)), "memset ir2b")) return false;
     optimize_functions(d_jobs, nullptr, d_env, nfuncs, d_next, d_ops, d_meta, d_scratch, blocks);
     if (!ck(cudaGetLastError(), "optimize launch") || !ck(cudaDeviceSynchronize(), "optimize sync")) return false;
 
     if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
         !ck(cudaMemset(d_code_bump, 0, sizeof(uint32_t)), "memset code bump") ||
-        !ck(cudaMemset(d_reloc_bump, 0, sizeof(uint32_t)), "memset reloc bump")) return false;
+        !ck(cudaMemset(d_reloc_bump, 0, sizeof(uint32_t)), "memset reloc bump") ||
+        !ck(cudaMemset(d_code, 0, code_cap), "memset code")) return false;
     lower_functions(d_jobs, nullptr, nfuncs, d_next, d_ops, d_meta, d_ir2b, d_code, d_code_bump,
                     code_cap, d_reloc, d_reloc_bump, reloc_cap, blocks);
     if (!ck(cudaGetLastError(), "lower launch") || !ck(cudaDeviceSynchronize(), "lower sync")) return false;

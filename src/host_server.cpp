@@ -16,12 +16,13 @@
 namespace host_server {
 namespace {
 
-constexpr DWORD IDLE_MS = 15 * 60 * 1000;    // stop after 15 minutes without a compile
+constexpr unsigned long long IDLE_MS = 15ULL * 60ULL * 1000ULL; // manual --server-start idle stop
 constexpr DWORD MESSAGE_MS = 10 * 1000;      // a command must send its request, and read the answer, in this time
 constexpr DWORD START_MS = 30 * 1000;
 constexpr uint32_t MAX_MESSAGE = 256u << 20;
 
 HANDLE g_pipe = INVALID_HANDLE_VALUE;        // background process only
+unsigned long long g_idle_ms = IDLE_MS;      // this process's idle timeout (inherited by replacements)
 std::mutex g_answer_mutex;
 bool g_answered = true;
 
@@ -132,9 +133,10 @@ bool receive(HANDLE h, std::string& s, DWORD timeout) {
     return transfer(h, &s[0], n, false, timeout);
 }
 
-bool spawn(DWORD* pid, HANDLE* process) {
+bool spawn(DWORD* pid, HANDLE* process, unsigned long long idle_ms) {
     const std::string exe = exe_path();
     std::string cmd = "\"" + exe + "\" --server-run";
+    if (idle_ms > 0) cmd += " " + std::to_string(idle_ms);
     char temp[MAX_PATH + 1] = "";
     GetTempPathA(sizeof(temp), temp); // its current folder cannot be deleted, so do not use the user's
     STARTUPINFOA si{};
@@ -177,24 +179,32 @@ bool call(const std::string& request, std::string& response) {
     return ok;
 }
 
-bool start() {
+static bool start_impl(bool quiet, unsigned long long idle_ms) {
     if (is_elevated()) {
-        fprintf(stderr, "gpu2exe: error: the background process does not run as administrator; use a normal command prompt\n");
+        if (!quiet) fprintf(stderr, "gpu2exe: error: the background process does not run as administrator; use a normal command prompt\n");
         return false;
     }
     if (running()) return true;
+    if (idle_ms == 0) idle_ms = IDLE_MS;
     HANDLE process = nullptr;
-    if (!spawn(nullptr, &process)) { fprintf(stderr, "gpu2exe: error: cannot start the background process\n"); return false; }
+    if (!spawn(nullptr, &process, idle_ms)) {
+        if (!quiet) fprintf(stderr, "gpu2exe: error: cannot start the background process\n");
+        return false;
+    }
     const ULONGLONG t0 = GetTickCount64();
     bool ok = false;
     while (!(ok = running()) && GetTickCount64() - t0 < START_MS && WaitForSingleObject(process, 10) == WAIT_TIMEOUT) {}
     if (!ok) {
         TerminateProcess(process, 1);
-        fprintf(stderr, "gpu2exe: error: the background process did not start\n");
+        if (!quiet) fprintf(stderr, "gpu2exe: error: the background process did not start\n");
     }
     CloseHandle(process);
     return ok;
 }
+
+bool start() { return start_impl(false, IDLE_MS); }
+
+bool start_auto(unsigned long long idle_ms) { return start_impl(true, idle_ms); }
 
 bool stop() {
     HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, stop_event_name().c_str());
@@ -217,12 +227,16 @@ static DWORD WINAPI stop_thread(void* ev) {
     return 0;
 }
 
-int serve(const Handler& handler) {
+int serve(const Handler& handler, unsigned long long idle_ms) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); // no message boxes
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     if (is_elevated()) return 1;
     OwnerOnly access;
     if (!access.ok) return 1;
+    if (idle_ms == 0) idle_ms = IDLE_MS;
+    if (idle_ms < 1000ULL) idle_ms = 1000ULL;
+    if (idle_ms > 24ULL * 60ULL * 60ULL * 1000ULL) idle_ms = 24ULL * 60ULL * 60ULL * 1000ULL;
+    g_idle_ms = idle_ms;
 
     // The process that this one replaces may need a moment to disappear.
     for (int tries = 0; tries < 500; tries++) {
@@ -245,7 +259,7 @@ int serve(const Handler& handler) {
         if (!ConnectNamedPipe(g_pipe, &ov)) {
             const DWORD err = GetLastError();
             if (err == ERROR_IO_PENDING) {
-                if (WaitForSingleObject(ev, IDLE_MS) != WAIT_OBJECT_0) return 0; // idle for too long
+                if (WaitForSingleObject(ev, (DWORD)g_idle_ms) != WAIT_OBJECT_0) return 0; // idle for too long
                 DWORD n = 0;
                 if (!GetOverlappedResult(g_pipe, &ov, &n, FALSE)) { DisconnectNamedPipe(g_pipe); continue; }
             } else if (err != ERROR_PIPE_CONNECTED) {
@@ -263,7 +277,7 @@ int serve(const Handler& handler) {
 void answer_and_replace(const std::string& response) {
     answer(response);
     CloseHandle(g_pipe);
-    spawn(nullptr, nullptr);
+    spawn(nullptr, nullptr, g_idle_ms);
 }
 
 } // namespace host_server

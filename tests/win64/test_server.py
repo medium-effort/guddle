@@ -21,8 +21,12 @@ GPU2EXE = toolchain_paths.exe_path(ROOT / "build")
 TESTS = pathlib.Path(__file__).resolve().parent
 
 
-def run(d, *args, exe=GPU2EXE):
-    r = subprocess.run([str(exe), *map(str, args)], cwd=d, capture_output=True, text=True, timeout=60)
+def run(d, *args, exe=GPU2EXE, env_extra=None):
+    env = dict(os.environ)
+    env.pop("GPU2EXE_SERVER", None)
+    if env_extra:
+        env.update(env_extra)
+    r = subprocess.run([str(exe), *map(str, args)], cwd=d, capture_output=True, text=True, timeout=60, env=env)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -161,8 +165,14 @@ def main():
                                  str(ir_dir / "simple.i")], cwd=str(d), capture_output=True, text=True, timeout=60)
             check("from-ir bundle builds", fr.returncode == 0 and bundle.is_file(), fr.stdout + fr.stderr)
             cold_obj = ir_dir / "cold.obj"
-            rc, out = run(d, "-c", "--from-ir", str(bundle), "-o", str(cold_obj))
-            check("from-ir works locally without a server", rc == 0 and cold_obj.is_file(), out)
+            rc, out = run(d, "-c", "--from-ir", str(bundle), "-o", str(cold_obj),
+                          env_extra={"GPU2EXE_SERVER": "0"})
+            check("from-ir works locally when server is disabled", rc == 0 and cold_obj.is_file(), out)
+            auto_obj = ir_dir / "auto.obj"
+            rc, out = run(d, "-c", "--from-ir", str(bundle), "-o", str(auto_obj))
+            check("from-ir auto-starts server by default", rc == 0 and auto_obj.is_file(), out)
+            prc, pout = run(d, "--profile", "-c", "hello.c", "-o", "auto_check.obj")
+            check("auto-started server serves later compiles", prc == 0 and used_background(pout), pout)
             check("server starts for from-ir", run(d, "--server-start")[0] == 0)
             warm_obj = ir_dir / "warm.obj"
             warm2_obj = ir_dir / "warm2.obj"
@@ -170,9 +180,14 @@ def main():
             rc2, out2 = run(d, "-c", "--from-ir", str(bundle), "-o", str(warm2_obj))
             check("from-ir runs twice through server", rc == 0 and rc2 == 0 and warm_obj.is_file() and warm2_obj.is_file(),
                   out + out2)
+            ir_objs = (cold_obj, auto_obj, warm_obj, warm2_obj)
+            bytes_ok = all(p.is_file() for p in ir_objs) and all(
+                p.read_bytes() == cold_obj.read_bytes() for p in ir_objs[1:])
+            check("from-ir local and server objects are byte-identical", bytes_ok,
+                  [(p.name, p.stat().st_size if p.is_file() else -1) for p in ir_objs])
             prog_ok = True
             detail = ""
-            for tag, obj in (("cold", cold_obj), ("warm", warm_obj), ("warm2", warm2_obj)):
+            for tag, obj in (("cold", cold_obj), ("auto", auto_obj), ("warm", warm_obj), ("warm2", warm2_obj)):
                 exe = ir_dir / f"{tag}.exe"
                 lrc, lout = run(d, str(obj), "-o", str(exe))
                 if lrc != 0 or not exe.is_file():
@@ -190,8 +205,11 @@ def main():
                   out + out2)
             check("server stops for from-ir fallback", run(d, "--server-stop")[0] == 0)
             fb_obj = ir_dir / "fallback.obj"
-            rc, out = run(d, "-c", "--from-ir", str(bundle), "-o", str(fb_obj))
-            check("from-ir falls back locally when stopped", rc == 0 and fb_obj.is_file(), out)
+            rc, out = run(d, "-c", "--from-ir", str(bundle), "-o", str(fb_obj),
+                          env_extra={"GPU2EXE_SERVER": "0"})
+            check("from-ir falls back locally when disabled and stopped", rc == 0 and fb_obj.is_file(), out)
+            prc, pout = run(d, "--profile", "-c", "hello.c", "-o", "local_check.obj")
+            check("disabled from-ir leaves server stopped", prc == 0 and not used_background(pout), pout)
     check("temporary files are removed", not set(temp.glob("gpu2exe_*")) - before, set(temp.glob("gpu2exe_*")) - before)
     shutil.rmtree(temp, ignore_errors=True)
 

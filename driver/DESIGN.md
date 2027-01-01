@@ -157,6 +157,9 @@ Existing Python driver env names (same precedence):
   `GPU2EXE_OBJ_CACHE_LIMIT_BYTES`, `GPU2EXE_OBJ_CACHE_DIR`
 - Negative route cache: `GPU2EXE_ROUTE_CACHE` (`0`/`false`/`off`/`no` disables
   lookup and recording; enabled by default)
+- Direct-IR resident server: `GPU2EXE_SERVER` (`0`/`false`/`off`/`no`/`disable`
+  forces local compile-only `--from-ir` processes; default auto-starts and reuses
+  the quiet 2-minute-idle server)
 
 Native-only shims (documented; not used by callers in production):
 
