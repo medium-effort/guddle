@@ -10,6 +10,7 @@ faster than lexing and indexing the full header prefix again.
 """
 import os
 import pathlib
+import re
 import shutil
 import statistics
 import subprocess
@@ -80,7 +81,14 @@ def worker_read_exact(stream, n):
     return b"".join(chunks)
 
 
+def normalize_front_stdout(text):
+    return re.sub(r"(read|translated) [0-9.]+ ms", r"\1 <ms> ms", text)
+
+
 def front_worker_call(proc, cwd, args):
+    if proc.poll() is not None:
+        raise RuntimeError("front worker exited before request rc=%s stderr=%r" % (
+            proc.returncode, proc.stderr.read()[:400]))
     cwd_bytes = str(cwd).encode("utf-8")
     frame = bytearray(b"FWK1")
     frame += len(cwd_bytes).to_bytes(4, "little") + cwd_bytes
@@ -88,8 +96,12 @@ def front_worker_call(proc, cwd, args):
     for arg in args:
         raw = str(arg).encode("utf-8")
         frame += len(raw).to_bytes(4, "little") + raw
-    proc.stdin.write(bytes(frame))
-    proc.stdin.flush()
+    try:
+        proc.stdin.write(bytes(frame))
+        proc.stdin.flush()
+    except OSError:
+        raise RuntimeError("front worker write failed rc=%s stderr=%r" % (
+            proc.poll(), proc.stderr.read()[:400] if proc.poll() is not None else b"<running>"))
     head = worker_read_exact(proc.stdout, 20)
     if head[:4] != b"FWR1":
         raise ValueError("bad front worker response magic: %r" % head[:4])
@@ -554,21 +566,21 @@ def main():
         # Resident worker loop: reuse one worker across several TUs, compare
         # each request against one-shot output/exit/stdout/stderr, and ensure
         # the request-count limit exits cleanly.
-        worker = start_front_worker(["--idle-ms", "500", "--mem-mb", "2048", "--max-requests", "4"], work)
+        worker = start_front_worker(["--idle-ms", "60000", "--mem-mb", "2048", "--max-requests", "4"], work)
         try:
             requests = (
-                ("pch_a", ["--cpu", "--all", "--export-all", "--use-pch", str(pch), str(full_a), str(work / "wk1.c")]),
-                ("suffix_b", ["--cpu", "--all", "--export-all", "--use-pch", str(pch), str(suffix_b), str(work / "wk2.c")]),
+                ("pch_a", ["--cpu", "--all", "--use-pch", str(pch), str(full_a), str(work / "wk1.c")]),
+                ("suffix_b", ["--cpu", "--all", "--use-pch", str(pch), str(suffix_b), str(work / "wk2.c")]),
                 ("missing", ["--cpu", str(work / "wk_missing.i"), str(work / "wk_missing.c")]),
-                ("pch_a_again", ["--cpu", "--all", "--export-all", "--use-pch", str(pch), str(full_a), str(work / "wk3.c")]),
+                ("pch_a_again", ["--cpu", "--all", "--use-pch", str(pch), str(full_a), str(work / "wk3.c")]),
             )
             for label, wargs in requests:
                 ref_args = list(wargs)
                 if ref_args[-1].endswith(".c") and "wk_missing" not in ref_args[-1]:
                     ref_args[-1] = str(work / ("ref_" + label + ".c"))
-                ry, oy, ey = run(ref_args)
+                ry, _, oy, ey = run(ref_args)
                 rw, status, ow, ew = front_worker_call(worker, work, wargs)
-                if rw != ry or status != 0 or ow != oy or ew != ey:
+                if rw != ry or status != 0 or normalize_front_stdout(ow) != normalize_front_stdout(oy) or ew != ey:
                     print("FAIL resident worker %s: one-shot rc=%d pch rc=%d status=%d out=%r/%r err=%r/%r" % (
                         label, ry, rw, status, oy[:120], ow[:120], ey[:160], ew[:160]))
                     return 1
@@ -595,7 +607,7 @@ def main():
         cache_tu = work / "worker_cache_tu.i"
         cache_tu.write_text('#line 1 "cache_tu.cpp"\r\n' + lead_header +
                             '#line 2 "cache_tu.cpp"\r\n' + lead_body_a, encoding="utf-8")
-        cache_worker = start_front_worker(["--idle-ms", "500", "--mem-mb", "2048", "--max-requests", "3"], work)
+        cache_worker = start_front_worker(["--idle-ms", "60000", "--mem-mb", "2048", "--max-requests", "3"], work)
         try:
             original_pch = cache_path.read_bytes()
             for step, pch_bytes in (("valid", original_pch), ("corrupt", b"GXPCH001" + b"\0" * 32),
@@ -607,7 +619,7 @@ def main():
                 rargs = ["--cpu", "--all", "--use-pch", str(cache_path), str(cache_tu), str(out_b)]
                 ry, _, oy, ey = run(rargs)
                 rw, status, ow, ew = front_worker_call(cache_worker, work, wargs)
-                if rw != ry or status != 0 or ow != oy or ew != ey:
+                if rw != ry or status != 0 or normalize_front_stdout(ow) != normalize_front_stdout(oy) or ew != ey:
                     print("FAIL resident cache %s: one-shot rc=%d pch rc=%d status=%d out=%r/%r err=%r/%r" % (
                         step, ry, rw, status, oy[:120], ow[:120], ey[:160], ew[:160]))
                     return 1

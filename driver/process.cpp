@@ -957,10 +957,43 @@ private:
         si.hStdInput = in_read;
         si.hStdOutput = out_write;
         si.hStdError = err_nul;
+
+        HANDLE inherited_handles[3] = { in_read, out_write, err_nul };
+        SIZE_T attr_size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        std::vector<unsigned char> attr_storage;
+        LPPROC_THREAD_ATTRIBUTE_LIST attr_list = nullptr;
+        if (attr_size > 0) {
+            attr_storage.resize(attr_size);
+            attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_storage.data());
+            if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+                if (!UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                               inherited_handles, sizeof(inherited_handles),
+                                               nullptr, nullptr)) {
+                    DeleteProcThreadAttributeList(attr_list);
+                    attr_list = nullptr;
+                }
+            } else {
+                attr_list = nullptr;
+            }
+        }
         PROCESS_INFORMATION pi;
         ZeroMemory(&pi, sizeof(pi));
-        const BOOL created = CreateProcessW(application_name, command_buf.data(), nullptr, nullptr,
-                                            TRUE, 0, nullptr, nullptr, &si, &pi);
+        BOOL created = FALSE;
+        if (attr_list != nullptr) {
+            STARTUPINFOEXW siex;
+            ZeroMemory(&siex, sizeof(siex));
+            siex.StartupInfo = si;
+            siex.StartupInfo.cb = sizeof(siex);
+            siex.lpAttributeList = attr_list;
+            created = CreateProcessW(application_name, command_buf.data(), nullptr, nullptr, TRUE,
+                                     EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                                     &siex.StartupInfo, &pi);
+            DeleteProcThreadAttributeList(attr_list);
+        } else {
+            created = CreateProcessW(application_name, command_buf.data(), nullptr, nullptr,
+                                     TRUE, 0, nullptr, nullptr, &si, &pi);
+        }
         CloseHandle(in_read);
         CloseHandle(out_write);
         CloseHandle(err_nul);
