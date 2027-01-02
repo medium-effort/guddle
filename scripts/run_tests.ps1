@@ -5,7 +5,7 @@
 .DESCRIPTION
   Runs named test suites sequentially, times each one, and writes a standardized
   record (suite, EXITCODE, DURATION_SEC, timestamp, commit) to
-  .agents\scratch\runs\ as JSONL plus a human-readable summary.
+  .cache\test_runs\ as JSONL plus a human-readable summary.
 
 .PARAMETER Suite
   Suite name or 'quick' (default) / 'full'. Quick runs fast CPU tests; full runs all.
@@ -24,8 +24,11 @@ param(
 
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
-$runsDir = Join-Path $root ".agents\scratch\runs"
+$runsDir = Join-Path $root ".cache\test_runs"
 New-Item -ItemType Directory -Force $runsDir | Out-Null
+$env:TEMP = Join-Path $root ".cache\tmp\run_tests"
+$env:TMP = $env:TEMP
+New-Item -ItemType Directory -Force $env:TEMP | Out-Null
 
 # Make the MSVC toolchain (cl.exe / link.exe and their env vars) available to
 # every child suite, even when the runner is started from a plain shell.
@@ -86,6 +89,7 @@ foreach ($name in $selected) {
     $s = $suites[$name]
     Write-Host "=== $name ===" -ForegroundColor Cyan
     $timestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Get-Process gpu2exe -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Seconds 1
     $t0 = Get-Date
     $proc = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $s.cmd) -WorkingDirectory $root -NoNewWindow -PassThru
     $finished = $proc.WaitForExit($s.timeout * 1000)
