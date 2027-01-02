@@ -1,5 +1,3 @@
-# Runs for every pull request. GitHub's computers have no NVIDIA card, so this only tests what works without one:
-# the C++ front end on the CPU. Tests on a graphics card still have to be run by hand.
 name: Checks
 
 on:
@@ -7,6 +5,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -16,10 +15,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  without-gpu:
-    name: C++ front end on the CPU
-    runs-on: windows-2022 # has Visual Studio 2022; windows-latest has a newer one
-    timeout-minutes: 15
+  hygiene:
+    name: Hygiene
+    runs-on: windows-2022
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,11 +26,86 @@ jobs:
 
       - name: No personal data or keys in the files
         run: |
-          New-Item -ItemType File .git/private-terms.txt | Out-Null
+          New-Item -ItemType File .git/private-terms.txt -Force | Out-Null
           python scripts/check_public.py --all
 
-      - name: Build
+  native-driver:
+    name: Native driver
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve tool names
+        id: tools
+        run: |
+          $layout = python scripts/toolchain_paths.py --layout --json | ConvertFrom-Json
+          "selftest=$($layout.driver_selftest)" >> $env:GITHUB_OUTPUT
+
+      - name: Build native driver
+        run: powershell -ExecutionPolicy Bypass -File driver\build.ps1
+
+      - name: Native selftest
+        run: build\${{ steps.tools.outputs.selftest }}
+
+      - name: Native driver tests
+        run: |
+          python tests\win64\test_native_driver.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests\win64\test_hybrid_driver.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Summary
+        if: always()
+        run: |
+          "Native driver job finished" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-driver-logs
+          path: build\*.log
+          if-no-files-found: ignore
+
+  cxx-front-cpu:
+    name: C++ front end (CPU)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build front (CPU)
         run: powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -HostOnly
 
-      - name: Test types and constants
-        run: python cxx\test_meta.py --cpu
+      - name: C++ front CPU tests
+        run: |
+          python cxx\test_meta.py --cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python cxx\test_front_pch.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python cxx\test_to_ir.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python cxx\test_cxx20.py --cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python cxx\test_front_regressions.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python cxx\test.py --cpu --order 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Summary
+        if: always()
+        run: |
+          "C++ front CPU job finished" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cxx-front-cpu-logs
+          path: build\*.log
+          if-no-files-found: ignore

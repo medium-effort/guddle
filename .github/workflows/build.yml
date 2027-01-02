@@ -1,5 +1,3 @@
-# Builds everything for a graphics card, for every pull request that changes the code. GitHub's computers have no NVIDIA
-# card, so this shows that it compiles, not that it works: the tests on a card still have to be run by hand.
 name: Build
 
 on:
@@ -14,6 +12,15 @@ on:
     branches: [main]
     paths: *code
   workflow_dispatch:
+    inputs:
+      arch:
+        description: "GPU architecture list (comma-separated)"
+        required: false
+        default: "sm_61,sm_86"
+      part:
+        description: "Build part list (comma-separated)"
+        required: false
+        default: "compiler,cxx-front"
 
 permissions:
   contents: read
@@ -23,56 +30,99 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  resolve:
+    name: Resolve matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        run: |
+          arch="${{ github.event.inputs.arch }}"
+          part="${{ github.event.inputs.part }}"
+          [ -z "$arch" ] && arch="sm_61,sm_86"
+          [ -z "$part" ] && part="compiler,cxx-front"
+          arch_json=$(printf '%s' "$arch" | tr ',' '\n' | sed 's/^/"/;s/$/"/' | paste -sd, -)
+          part_json=$(printf '%s' "$part" | tr ',' '\n' | sed 's/^/"/;s/$/"/' | paste -sd, -)
+          echo "matrix={\"arch\":[$arch_json],\"part\":[$part_json]}" >> $GITHUB_OUTPUT
+
   build:
-    name: ${{ matrix.part }}
+    needs: resolve
+    name: ${{ matrix.part }} (${{ matrix.arch }})
     runs-on: windows-2022
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        part: [gpu2exe, C++ front end]
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # Only the parts of the CUDA Toolkit that the build uses, 137 MB instead of a few GB. Names and checksums are from
-      # https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.0.json
+      - name: Cache CUDA toolkit
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\cuda
+          key: cuda-12.8-5archives-${{ hashFiles('scripts/build_windows.ps1') }}
+
       - name: Get the CUDA compiler
         run: |
           $ErrorActionPreference = "Stop"
           $ProgressPreference = "SilentlyContinue"
           $cuda = "$env:RUNNER_TEMP\cuda"
-          New-Item -ItemType Directory $cuda | Out-Null
-          $parts = @(
-            @("cuda_nvcc", "12.8.61", "d0158c4dd6565c0c9bca50d2e0bd5fd944d40333725a1c6875ef1840b719abfc"),
-            @("cuda_cudart", "12.8.57", "2c7aa62a195d79229d4381c8bd0174a30502cf3d8124c6e94ee50a7fc8a1e9f4"),
-            @("cuda_cccl", "12.8.55", "e218372c742d1ff2df9fbef82803e36c4fb05cffb51e9f123b380ad9c51e6965"),
-            @("cuda_cuobjdump", "12.8.55", "66f91cfc3ff1042b3e7dfc2525c6f0074452f6a4da03f70bd291ed6f2292e0f3"),
-            @("cuda_nvdisasm", "12.8.55", "3262f23123490e66a6648e78c859665d3176fd64d341531224c7a3656ccd1056") # cuobjdump uses it
-          )
-          foreach ($p in $parts) {
-            $name, $version, $sha = $p
-            $zip = "$env:RUNNER_TEMP\$name.zip"
-            Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/redist/$name/windows-x86_64/$name-windows-x86_64-$version-archive.zip" -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 5
-            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha) { throw "$name is not the expected file" }
-            & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $cuda --strip-components=1
-            if ($LASTEXITCODE -ne 0) { throw "$name could not be unpacked" }
+          New-Item -ItemType Directory $cuda -Force | Out-Null
+          if (-not (Test-Path "$cuda\.ready")) {
+            $parts = @(
+              @("cuda_nvcc", "12.8.61", "d0158c4dd6565c0c9bca50d2e0bd5fd944d40333725a1c6875ef1840b719abfc"),
+              @("cuda_cudart", "12.8.57", "2c7aa62a195d79229d4381c8bd0174a30502cf3d8124c6e94ee50a7fc8a1e9f4"),
+              @("cuda_cccl", "12.8.55", "e218372c742d1ff2df9fbef82803e36c4fb05cffb51e9f123b380ad9c51e6965"),
+              @("cuda_cuobjdump", "12.8.55", "66f91cfc3ff1042b3e7dfc2525c6f0074452f6a4da03f70bd291ed6f2292e0f3"),
+              @("cuda_nvdisasm", "12.8.55", "3262f23123490e66a6648e78c859665d3176fd64d341531224c7a3656ccd1056")
+            )
+            foreach ($p in $parts) {
+              $name, $version, $sha = $p
+              $zip = "$env:RUNNER_TEMP\$name.zip"
+              Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/redist/$name/windows-x86_64/$name-windows-x86_64-$version-archive.zip" -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 5
+              if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha) { throw "$name is not the expected file" }
+              & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $cuda --strip-components=1
+              if ($LASTEXITCODE -ne 0) { throw "$name could not be unpacked" }
+            }
+            "ready" | Out-File "$cuda\.ready" -Encoding ascii
           }
           "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
 
-      - name: Build gpu2exe
-        if: matrix.part == 'gpu2exe'
-        run: powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Arch sm_86 -Jobs 4 -NoCard
+      - name: Build compiler
+        if: matrix.part == 'compiler'
+        run: powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Arch ${{ matrix.arch }} -Jobs 4 -NoCard
+
+      - name: Resolve tool name
+        id: tools
+        if: matrix.part == 'compiler'
+        run: |
+          $layout = python scripts/toolchain_paths.py --layout --json | ConvertFrom-Json
+          "exe=$($layout.tool)" >> $env:GITHUB_OUTPUT
 
       - name: It starts
-        if: matrix.part == 'gpu2exe'
-        run: build\gpu2exe.exe --help
+        if: matrix.part == 'compiler'
+        run: build\${{ steps.tools.outputs.exe }} --help
 
       - name: Look for mistakes of NVIDIA's compiler
-        if: matrix.part == 'gpu2exe'
+        if: matrix.part == 'compiler'
         run: python tests\win64\check_kernels.py
 
       - name: Build the C++ front end
-        if: matrix.part == 'C++ front end'
-        run: powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Arch sm_86
+        if: matrix.part == 'cxx-front'
+        run: powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Arch ${{ matrix.arch }}
+
+      - name: Summary
+        if: always()
+        run: |
+          "Build job finished" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ matrix.arch }}-${{ matrix.part }}
+          path: build\*.log
+          if-no-files-found: ignore

@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release"
+        required: false
+        default: "0.0.0-dryrun"
+      dry_run:
+        description: "Dry run (no GitHub Release)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+
+  release:
+    needs: checks
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve tool name
+        id: tools
+        run: |
+          $layout = python scripts/toolchain_paths.py --layout --json | ConvertFrom-Json
+          "stem=$($layout.stem)" >> $env:GITHUB_OUTPUT
+
+      - name: Determine version
+        run: |
+          $v = "${{ github.ref_name }}"
+          if ($v -like "v*") { $v = $v.Substring(1) }
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") { $v = "${{ inputs.version }}" }
+          if ([string]::IsNullOrWhiteSpace($v)) { $v = "0.0.0-dryrun" }
+          "VERSION=$v" >> $env:GITHUB_ENV
+
+      - name: Cache CUDA toolkit
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\cuda
+          key: cuda-12.8-5archives
+
+      - name: Get the CUDA compiler
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $cuda = "$env:RUNNER_TEMP\cuda"
+          New-Item -ItemType Directory $cuda -Force | Out-Null
+          if (-not (Test-Path "$cuda\.ready")) {
+            $parts = @(
+              @("cuda_nvcc", "12.8.61", "d0158c4dd6565c0c9bca50d2e0bd5fd944d40333725a1c6875ef1840b719abfc"),
+              @("cuda_cudart", "12.8.57", "2c7aa62a195d79229d4381c8bd0174a30502cf3d8124c6e94ee50a7fc8a1e9f4"),
+              @("cuda_cccl", "12.8.55", "e218372c742d1ff2df9fbef82803e36c4fb05cffb51e9f123b380ad9c51e6965"),
+              @("cuda_cuobjdump", "12.8.55", "66f91cfc3ff1042b3e7dfc2525c6f0074452f6a4da03f70bd291ed6f2292e0f3"),
+              @("cuda_nvdisasm", "12.8.55", "3262f23123490e66a6648e78c859665d3176fd64d341531224c7a3656ccd1056")
+            )
+            foreach ($p in $parts) {
+              $name, $version, $sha = $p
+              $zip = "$env:RUNNER_TEMP\$name.zip"
+              Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/redist/$name/windows-x86_64/$name-windows-x86_64-$version-archive.zip" -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 5
+              if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha) { throw "$name is not the expected file" }
+              & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $cuda --strip-components=1
+              if ($LASTEXITCODE -ne 0) { throw "$name could not be unpacked" }
+            }
+            "ready" | Out-File "$cuda\.ready" -Encoding ascii
+          }
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+
+      - name: Build and package
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version $env:VERSION -ExeName ${{ steps.tools.outputs.stem }}
+          $zip = "build\${{ steps.tools.outputs.stem }}-$env:VERSION-windows-x64.zip"
+          (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  " + (Split-Path $zip -Leaf) | Out-File "$zip.sha256" -Encoding ascii
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.tools.outputs.stem }}-release
+          path: |
+            build\${{ steps.tools.outputs.stem }}-*-windows-x64.zip
+            build\${{ steps.tools.outputs.stem }}-*-windows-x64.zip.sha256
+          if-no-files-found: ignore
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build\${{ steps.tools.outputs.stem }}-*-windows-x64.zip
+            build\${{ steps.tools.outputs.stem }}-*-windows-x64.zip.sha256
