@@ -2651,13 +2651,6 @@ if __name__ == "__main__":
                              config=pp2_cfg, driver_opts=pp2_opts, work_dir=pp2_work,
                              use_cache=True, env_extra={"GPU2EXE_ROUTE_CACHE": "0"})
         pp2_manifests = pp_manifest_files(pp2_work)
-        for entry in (pp2_work / "gpu2exe_obj_cache").iterdir() \
-                if (pp2_work / "gpu2exe_obj_cache").is_dir() else []:
-            if entry.is_dir():
-                try:
-                    (entry / "manifest.json").unlink()
-                except OSError:
-                    pass
         pp2_warm = h.compile("native", pp2_case, pp2_case / "warm.jsonl", pp2_args,
                              config=pp2_cfg, driver_opts=pp2_opts, work_dir=pp2_work,
                              use_cache=True)
