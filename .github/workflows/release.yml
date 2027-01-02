@@ -38,11 +38,18 @@ jobs:
           "stem=$($layout.stem)" >> $env:GITHUB_OUTPUT
 
       - name: Determine version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $v = "${{ github.ref_name }}"
+          $v = [string]$env:REF_NAME
           if ($v -like "v*") { $v = $v.Substring(1) }
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") { $v = "${{ inputs.version }}" }
+          if ($env:EVENT_NAME -eq "workflow_dispatch") { $v = [string]$env:INPUT_VERSION }
           if ([string]::IsNullOrWhiteSpace($v)) { $v = "0.0.0-dryrun" }
+          if ($v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$') {
+            throw "Invalid version format: $v"
+          }
           "VERSION=$v" >> $env:GITHUB_ENV
 
       - name: Cache CUDA toolkit
@@ -78,9 +85,11 @@ jobs:
           "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
 
       - name: Build and package
+        env:
+          TOOL_STEM: ${{ steps.tools.outputs.stem }}
         run: |
-          powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version $env:VERSION -ExeName ${{ steps.tools.outputs.stem }}
-          $zip = "build\${{ steps.tools.outputs.stem }}-$env:VERSION-windows-x64.zip"
+          powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version $env:VERSION -ExeName $env:TOOL_STEM
+          $zip = "build\$env:TOOL_STEM-$env:VERSION-windows-x64.zip"
           (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  " + (Split-Path $zip -Leaf) | Out-File "$zip.sha256" -Encoding ascii
 
       - name: Upload workflow artifact

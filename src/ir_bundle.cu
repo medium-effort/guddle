@@ -632,6 +632,10 @@ bool IrBundleMemo::enabled() const {
 
 namespace {
 
+// Upper bound on ops across one bundle or one compile wave. Keeps arena sizing
+// (ops * 64 + 4096) comfortably inside 32-bit device buffer capacities.
+constexpr size_t kMaxTotalOps = 1u << 25;
+
 struct ParsedIrBundleBatch {
     std::vector<BSymbol> syms;
     std::vector<BFunc> funcs;
@@ -660,7 +664,7 @@ bool parse_bundle_for_batch(const std::string& path, ParsedIrBundleBatch& out, s
     uint32_t version = 0, nsyms = 0, nfuncs = 0, total_ops = 0, reserved = 0;
     if (!buf.u32(version) || version != 2) { err = "ir-bundle: unsupported version"; return false; }
     if (!buf.u32(nsyms) || !buf.u32(nfuncs) || !buf.u32(total_ops) || !buf.u32(reserved)) { err = "ir-bundle: truncated header"; return false; }
-    if (nsyms > 1000000u || nfuncs > 1000000u || total_ops > 50000000u) { err = "ir-bundle: unreasonable sizes"; return false; }
+    if (nsyms > 1000000u || nfuncs > 1000000u || total_ops > (uint32_t)kMaxTotalOps) { err = "ir-bundle: unreasonable sizes"; return false; }
 
     out.syms.resize(nsyms);
     for (uint32_t i = 0; i < nsyms; i++) {
@@ -692,6 +696,7 @@ bool parse_bundle_for_batch(const std::string& path, ParsedIrBundleBatch& out, s
         memset(out.jobs.data(), 0, out.jobs.size() * sizeof(FuncJob));
         memset(out.metas.data(), 0, out.metas.size() * sizeof(IrFuncMeta));
     }
+    size_t cumulative_ops = 0;
     for (uint32_t i = 0; i < nfuncs; i++) {
         uint32_t sym = 0, flags = 0, num_ops = 0, frame = 0, ret_kind = 0, inst = 0;
         if (!buf.u32(sym) || !buf.u32(flags) || !buf.u32(num_ops) || !buf.u32(frame) ||
@@ -699,6 +704,10 @@ bool parse_bundle_for_batch(const std::string& path, ParsedIrBundleBatch& out, s
             err = "ir-bundle: truncated function record"; return false;
         }
         if (num_ops > total_ops) { err = "ir-bundle: function op count too large"; return false; }
+        if (cumulative_ops > (size_t)total_ops - num_ops || cumulative_ops + num_ops > kMaxTotalOps) {
+            err = "ir-bundle: total op count too large"; return false;
+        }
+        cumulative_ops += num_ops;
         if (out.ops.size() + num_ops > 0xFFFFFFFFu) { err = "ir-bundle: too many ops"; return false; }
         BFunc& f = out.funcs[i];
         f.sym = sym; f.flags = flags; f.num_ops = num_ops; f.frame = frame; f.ret_kind = ret_kind; f.inst = inst;
@@ -1041,7 +1050,7 @@ static bool ir_bundle_compile_impl(const std::vector<std::string>& paths,
             if (fp.kind != 0 && fp.kind != 1) continue;
             const IrFuncMeta& fm = pb.metas[lj];
             if ((size_t)fm.ir_off > pb.ops.size() || (size_t)fm.ir_len > pb.ops.size() - fm.ir_off ||
-                all_ops.size() + fm.ir_len > 0xFFFFFFFFu ||
+                all_ops.size() > kMaxTotalOps || (size_t)fm.ir_len > kMaxTotalOps - all_ops.size() ||
                 all_jobs.size() + 1 > 0xFFFFFFFFu || all_metas.size() + 1 > 0xFFFFFFFFu) {
                 bw.failed = true;
                 bw.error = "ir-bundle: server batch is too large";
@@ -1096,8 +1105,6 @@ static bool ir_bundle_compile_impl(const std::vector<std::string>& paths,
         uint8_t*& d_code = ws->d_code; uint32_t*& d_code_bump = ws->d_code_bump;
         RelocRec*& d_reloc = ws->d_reloc; uint32_t*& d_reloc_bump = ws->d_reloc_bump;
         TuEnv*& d_env = ws->d_env; TypeRec*& d_types = ws->d_types;
-        uint32_t code_cap = (uint32_t)std::max<size_t>(1u << 20, all_ops.size() * 64u + 4096u);
-        uint32_t reloc_cap = (uint32_t)std::max<size_t>(4096u, all_ops.size() * 2u + 64u);
         size_t scratch_words = (size_t)nuse + 32u;
         std::string cuda_err;
         auto ck = [&](cudaError_t e, const char* what) -> bool {
@@ -1113,6 +1120,18 @@ static bool ir_bundle_compile_impl(const std::vector<std::string>& paths,
             print_stats();
             return false;
         };
+        if (all_ops.size() > kMaxTotalOps) {
+            fail_wave("ir-bundle: total op count exceeds safe arena limit");
+            return false;
+        }
+        const size_t code_bytes = std::max<size_t>(1u << 20, all_ops.size() * 64u + 4096u);
+        const size_t reloc_count = std::max<size_t>(4096u, all_ops.size() * 2u + 64u);
+        if (code_bytes > 0xFFFFFFFFu || reloc_count > 0xFFFFFFFFu) {
+            fail_wave("ir-bundle: arena capacity overflow");
+            return false;
+        }
+        const uint32_t code_cap = (uint32_t)code_bytes;
+        const uint32_t reloc_cap = (uint32_t)reloc_count;
         if (!ck(ensure_ws_buffer(d_ops, ws->cap_ops, all_ops.size() * sizeof(IrOp)), "alloc ops") ||
             !ck(ensure_ws_buffer(d_jobs, ws->cap_jobs, all_jobs.size() * sizeof(FuncJob)), "alloc jobs") ||
             !ck(ensure_ws_buffer(d_meta, ws->cap_meta, all_metas.size() * sizeof(IrFuncMeta)), "alloc meta") ||

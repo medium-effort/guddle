@@ -37,14 +37,16 @@ jobs:
       matrix: ${{ steps.set.outputs.matrix }}
     steps:
       - id: set
+        env:
+          INPUT_ARCH: ${{ github.event.inputs.arch }}
+          INPUT_PART: ${{ github.event.inputs.part }}
         run: |
-          arch="${{ github.event.inputs.arch }}"
-          part="${{ github.event.inputs.part }}"
-          [ -z "$arch" ] && arch="sm_61,sm_86"
-          [ -z "$part" ] && part="compiler,cxx-front"
-          arch_json=$(printf '%s' "$arch" | tr ',' '\n' | sed 's/^/"/;s/$/"/' | paste -sd, -)
-          part_json=$(printf '%s' "$part" | tr ',' '\n' | sed 's/^/"/;s/$/"/' | paste -sd, -)
-          echo "matrix={\"arch\":[$arch_json],\"part\":[$part_json]}" >> $GITHUB_OUTPUT
+          arch="${INPUT_ARCH:-sm_61,sm_86}"
+          part="${INPUT_PART:-compiler,cxx-front}"
+          [[ "$arch" =~ ^sm_[0-9]+(,sm_[0-9]+)*$ ]] || { echo "invalid arch"; exit 1; }
+          [[ "$part" =~ ^(compiler|cxx-front)(,(compiler|cxx-front))*$ ]] || { echo "invalid part"; exit 1; }
+          matrix=$(jq -cn --arg a "$arch" --arg p "$part" '{arch:($a|split(",")),part:($p|split(","))}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
@@ -94,9 +96,11 @@ jobs:
       - name: Build compiler
         id: build_compiler
         if: matrix.part == 'compiler'
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           New-Item -ItemType Directory -Force build | Out-Null
-          powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Arch ${{ matrix.arch }} -Jobs 4 -NoCard 2>&1 | Tee-Object -FilePath build\ci-build_compiler.log
+          powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Arch $env:ARCH -Jobs 4 -NoCard 2>&1 | Tee-Object -FilePath build\ci-build_compiler.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Resolve tool name
@@ -109,9 +113,11 @@ jobs:
       - name: It starts
         id: smoke
         if: matrix.part == 'compiler'
+        env:
+          TOOL_EXE: ${{ steps.tools.outputs.exe }}
         run: |
           New-Item -ItemType Directory -Force build | Out-Null
-          & "build\${{ steps.tools.outputs.exe }}" --help 2>&1 | Tee-Object -FilePath build\ci-smoke.log
+          & "build\$env:TOOL_EXE" --help 2>&1 | Tee-Object -FilePath build\ci-smoke.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Look for mistakes of NVIDIA's compiler
@@ -125,22 +131,31 @@ jobs:
       - name: Build the C++ front end
         id: build_front
         if: matrix.part == 'cxx-front'
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           New-Item -ItemType Directory -Force build | Out-Null
-          powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Arch ${{ matrix.arch }} 2>&1 | Tee-Object -FilePath build\ci-build_front.log
+          powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Arch $env:ARCH 2>&1 | Tee-Object -FilePath build\ci-build_front.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Summary
         if: always()
+        env:
+          MATRIX_PART: ${{ matrix.part }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          BUILD_COMPILER_OUTCOME: ${{ steps.build_compiler.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          CHECK_KERNELS_OUTCOME: ${{ steps.check_kernels.outcome }}
+          BUILD_FRONT_OUTCOME: ${{ steps.build_front.outcome }}
         run: |
           $rows = @(
-            @{ id = "build_compiler"; label = "scripts\build_windows.ps1"; outcome = "${{ steps.build_compiler.outcome }}" },
-            @{ id = "smoke"; label = "smoke (--help)"; outcome = "${{ steps.smoke.outcome }}" },
-            @{ id = "check_kernels"; label = "tests\win64\check_kernels.py"; outcome = "${{ steps.check_kernels.outcome }}" },
-            @{ id = "build_front"; label = "cxx\build.ps1"; outcome = "${{ steps.build_front.outcome }}" }
+            @{ id = "build_compiler"; label = "scripts\build_windows.ps1"; outcome = $env:BUILD_COMPILER_OUTCOME },
+            @{ id = "smoke"; label = "smoke (--help)"; outcome = $env:SMOKE_OUTCOME },
+            @{ id = "check_kernels"; label = "tests\win64\check_kernels.py"; outcome = $env:CHECK_KERNELS_OUTCOME },
+            @{ id = "build_front"; label = "cxx\build.ps1"; outcome = $env:BUILD_FRONT_OUTCOME }
           )
           $lines = @(
-            "### Build Summary (${{ matrix.part }} / ${{ matrix.arch }})",
+            "### Build Summary ($env:MATRIX_PART / $env:MATRIX_ARCH)",
             "| Step | Outcome |",
             "| --- | --- |"
           )
