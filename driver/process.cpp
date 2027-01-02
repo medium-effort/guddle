@@ -3,6 +3,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -12,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "state.h"
 #include "tool_env.h"
@@ -408,15 +412,75 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout,
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     HANDLE std_in = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdInput = (std_in == nullptr || std_in == INVALID_HANDLE_VALUE) ? nullptr : std_in;
+    if (std_in == INVALID_HANDLE_VALUE) std_in = nullptr;
+    HANDLE child_std_in = std_in;
+    HANDLE inherited_std_in = nullptr;
+    bool close_child_std_in = false;
+    if (std_in != nullptr) {
+        DWORD inherit_flags = 0;
+        if (GetHandleInformation(std_in, &inherit_flags) &&
+            (inherit_flags & HANDLE_FLAG_INHERIT)) {
+            inherited_std_in = std_in;
+        } else {
+            HANDLE duplicate = nullptr;
+            if (DuplicateHandle(GetCurrentProcess(), std_in, GetCurrentProcess(), &duplicate,
+                                0, TRUE, DUPLICATE_SAME_ACCESS)) {
+                inherited_std_in = duplicate;
+                child_std_in = duplicate;
+                close_child_std_in = true;
+            }
+        }
+    }
+    si.hStdInput = child_std_in;
     si.hStdOutput = out_write;
     si.hStdError = err_write;
+
+    HANDLE inherited_handles[3];
+    DWORD inherited_count = 0;
+    inherited_handles[inherited_count++] = out_write;
+    inherited_handles[inherited_count++] = err_write;
+    if (inherited_std_in != nullptr) inherited_handles[inherited_count++] = inherited_std_in;
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<unsigned char> attr_storage;
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = nullptr;
+    if (attr_size > 0) {
+        attr_storage.resize(attr_size);
+        attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_storage.data());
+        if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+            if (!UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                           inherited_handles,
+                                           inherited_count * sizeof(HANDLE), nullptr, nullptr)) {
+                DeleteProcThreadAttributeList(attr_list);
+                attr_list = nullptr;
+            }
+        } else {
+            attr_list = nullptr;
+        }
+    }
+
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
     const double launch_start = prof ? perf_counter() : 0.0;
-    BOOL ok = CreateProcessW(application_name, cmdline_buf.data(), nullptr, nullptr, TRUE, 0,
-                             nullptr, nullptr, &si, &pi);
+    BOOL ok = FALSE;
+    if (attr_list != nullptr) {
+        STARTUPINFOEXW siex;
+        ZeroMemory(&siex, sizeof(siex));
+        siex.StartupInfo = si;
+        siex.StartupInfo.cb = sizeof(siex);
+        siex.lpAttributeList = attr_list;
+        ok = CreateProcessW(application_name, cmdline_buf.data(), nullptr, nullptr, TRUE,
+                            EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                            &siex.StartupInfo, &pi);
+        DeleteProcThreadAttributeList(attr_list);
+    } else {
+        // Fallback: preserve the prior behavior when attribute list setup fails.
+        ok = CreateProcessW(application_name, cmdline_buf.data(), nullptr, nullptr, TRUE, 0,
+                            nullptr, nullptr, &si, &pi);
+    }
     if (prof) result.launch_ms = (perf_counter() - launch_start) * 1000.0;
+    if (close_child_std_in) CloseHandle(child_std_in);
     if (!ok) {
         DWORD e = GetLastError();
         CloseHandle(out_read);
