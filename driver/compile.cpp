@@ -644,6 +644,10 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                                  {"gpu2exe", JsonValue::make_number(round3(gpu2exe_seconds))},
                                  {"cl", JsonValue::make_number(cl_seconds)}}));
         route_cache.record(source, kind, fail_reason);
+        if (cache_enabled) {
+            cache->store(source, kind, obj_abs, pre_path, pre_summary, "", normalized_flags,
+                         show_includes);
+        }
         append_record(state_file, record);
         return {true, "", 0};
     }
