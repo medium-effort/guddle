@@ -1,10 +1,18 @@
 #include "options.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <cwchar>
 
 #include "state.h"
 #include "tool_env.h"
@@ -25,6 +33,7 @@ static const char* kValueOptions[] = {
     "--gpu-batch-size", "--from-ir-batch-max", "--from-ir-batch-wait-ms",
     "--max-gpu-c-bytes", "--max-gpu-preprocessed-bytes",
     "--steal-min-bytes", "--obj-cache-limit-mb", "--obj-cache-limit-bytes",
+    "--clear-env-prefix", "--set-env",
 };
 
 static const char* kBoolOptions[] = {
@@ -58,6 +67,108 @@ std::string python_repr_string(const std::string& value) {
     }
     out.push_back(quote);
     return out;
+}
+
+std::pair<std::string, std::string> parse_env_assignment(const std::string& raw) {
+    size_t eq = raw.find('=');
+    if (eq == std::string::npos || eq == 0) {
+        throw DriverError("option --set-env needs KEY=VALUE, got " + python_repr_string(raw));
+    }
+    std::string key = raw.substr(0, eq);
+    std::string value = raw.substr(eq + 1);
+    if (key.find('\0') != std::string::npos || value.find('\0') != std::string::npos) {
+        throw DriverError("option --set-env contains an embedded NUL character");
+    }
+    return {key, value};
+}
+
+void apply_env_overrides(const std::vector<std::string>& clear_prefixes,
+                         const std::vector<std::pair<std::string, std::string>>& set_env) {
+#ifdef _WIN32
+    auto unset_both = [](const std::wstring& wkey) {
+        SetEnvironmentVariableW(wkey.c_str(), nullptr);
+        _wputenv_s(wkey.c_str(), L"");
+    };
+    auto set_both = [](const std::wstring& wkey, const std::wstring& wval) {
+        if (wval.empty()) {
+            SetEnvironmentVariableW(wkey.c_str(), nullptr);
+            _wputenv_s(wkey.c_str(), L"");
+            return;
+        }
+        SetEnvironmentVariableW(wkey.c_str(), wval.c_str());
+        _wputenv_s(wkey.c_str(), wval.c_str());
+    };
+    if (!clear_prefixes.empty()) {
+        std::vector<std::wstring> wprefixes;
+        wprefixes.reserve(clear_prefixes.size());
+        for (const std::string& prefix : clear_prefixes) {
+            if (!prefix.empty()) wprefixes.push_back(wide_from_utf8(prefix));
+        }
+        if (!wprefixes.empty()) {
+            std::vector<std::wstring> to_clear;
+            LPWCH block = GetEnvironmentStringsW();
+            if (block != nullptr) {
+                for (LPCWSTR entry = block; *entry != L'\0'; entry += std::wcslen(entry) + 1) {
+                    const wchar_t* eq = std::wcschr(entry, L'=');
+                    if (eq == nullptr || eq == entry) continue;
+                    size_t name_len = static_cast<size_t>(eq - entry);
+                    for (const std::wstring& wp : wprefixes) {
+                        if (name_len >= wp.size() &&
+                            _wcsnicmp(entry, wp.c_str(), wp.size()) == 0) {
+                            to_clear.emplace_back(entry, name_len);
+                            break;
+                        }
+                    }
+                }
+                FreeEnvironmentStringsW(block);
+            }
+            for (const std::wstring& wkey : to_clear) unset_both(wkey);
+        }
+    }
+    for (const auto& kv : set_env) {
+        set_both(wide_from_utf8(kv.first), wide_from_utf8(kv.second));
+    }
+#else
+    (void)clear_prefixes;
+    (void)set_env;
+#endif
+}
+
+void collect_env_override_args(const std::vector<std::string>& argv,
+                               std::vector<std::string>& clear_prefixes,
+                               std::vector<std::pair<std::string, std::string>>& set_env) {
+    std::vector<std::string> args = expand_response_files(argv);
+    size_t i = 0;
+    while (i < args.size()) {
+        const std::string& arg = args[i];
+        if (arg == "--") break;
+        if (arg == "--clear-env-prefix") {
+            if (i + 1 >= args.size()) {
+                throw DriverError("option --clear-env-prefix needs a value");
+            }
+            const std::string& value = args[i + 1];
+            if (value.empty()) {
+                throw DriverError("option --clear-env-prefix needs a non-empty prefix");
+            }
+            clear_prefixes.push_back(value);
+            i += 2;
+            continue;
+        }
+        if (arg == "--set-env") {
+            if (i + 1 >= args.size()) {
+                throw DriverError("option --set-env needs a value");
+            }
+            set_env.push_back(parse_env_assignment(args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if (in_list(kValueOptions, arg)) {
+            if (i + 1 >= args.size()) break;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
 }
 
 std::vector<std::string> parse_name_list(const std::string& value) {
@@ -274,6 +385,13 @@ std::pair<Options, std::vector<std::string>> parse_driver_args(
                     throw DriverError("option --depfile needs a non-empty path");
                 }
                 opts.depfile = value;
+            } else if (arg == "--clear-env-prefix") {
+                if (value.empty()) {
+                    throw DriverError("option --clear-env-prefix needs a non-empty prefix");
+                }
+                opts.clear_env_prefixes.push_back(value);
+            } else if (arg == "--set-env") {
+                opts.set_env.push_back(parse_env_assignment(value));
             } else if (arg == "--work-dir") {
                 opts.work_dir = value;
             } else if (arg == "--obj-cache-dir") {

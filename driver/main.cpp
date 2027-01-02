@@ -39,7 +39,8 @@ static void print_help() {
         "  --front-timeout SEC --gpu-timeout SEC --cl-timeout SEC\n"
         "  --verbose --keep-temp --no-abi-normalize --no-guard --guard\n"
         "  --summary --reset-summary --no-obj-cache --obj-cache-limit-mb N\n"
-        "  --obj-cache-limit-bytes N --obj-cache-dir PATH --help\n"
+        "  --obj-cache-limit-bytes N --obj-cache-dir PATH\n"
+        "  --clear-env-prefix PREFIX --set-env KEY=VALUE --help\n"
         "\n"
         "Tool roles are read from build-manifest.json next to this driver (or derived\n"
         "from its own stem). CLI options and %s/%s/%s/%s env vars override discovery.\n"
@@ -105,6 +106,22 @@ int wmain(int argc, wchar_t** wargv) {
         if (arg == L"--internal-daemon-stop") return driver_daemon_stop();
         if (arg == L"--internal-daemon-status") return driver_daemon_status();
     }
+    std::vector<std::string> argv;
+    argv.reserve(argc > 1 ? static_cast<size_t>(argc - 1) : 0);
+    for (int i = 1; i < argc; ++i) argv.push_back(utf8_from_wide(wargv[i]));
+    // Apply --clear-env-prefix and --set-env before any tool_env, daemon, or
+    // cache reads so ambient environment variables cannot leak into routing.
+    std::vector<std::string> clear_env_prefixes;
+    std::vector<std::pair<std::string, std::string>> set_env;
+    try {
+        collect_env_override_args(argv, clear_env_prefixes, set_env);
+        if (!clear_env_prefixes.empty() || !set_env.empty()) {
+            apply_env_overrides(clear_env_prefixes, set_env);
+        }
+    } catch (const DriverError& exc) {
+        std::fprintf(stderr, "gpu2exe-driver: %s\n", exc.what());
+        return 2;
+    }
     std::string root = repo_root_from_exe();
     std::string exe_dir = exe_directory();
     int delegated = maybe_run_python_driver(argc, wargv, root, exe_dir);
@@ -122,8 +139,6 @@ int wmain(int argc, wchar_t** wargv) {
     // single-TU resident daemon IPC hop.
     int daemon_rc = has_batch_manifest ? -1 : driver_daemon_try_client(argc, wargv);
     if (daemon_rc >= 0) return daemon_rc;
-    std::vector<std::string> argv;
-    for (int i = 1; i < argc; ++i) argv.push_back(utf8_from_wide(wargv[i]));
 
     Options opts;
     std::vector<std::string> cl_args;

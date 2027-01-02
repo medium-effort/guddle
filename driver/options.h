@@ -60,6 +60,8 @@ struct Options {
     bool obj_cache = true;
     std::optional<double> obj_cache_limit_mb;
     std::optional<double> obj_cache_limit_bytes;
+    std::vector<std::string> clear_env_prefixes;
+    std::vector<std::pair<std::string, std::string>> set_env;
 };
 
 struct ClInfo {
@@ -73,6 +75,12 @@ struct ClInfo {
 };
 
 std::vector<std::string> parse_name_list(const std::string& value);
+std::pair<std::string, std::string> parse_env_assignment(const std::string& raw);
+void apply_env_overrides(const std::vector<std::string>& clear_prefixes,
+                         const std::vector<std::pair<std::string, std::string>>& set_env);
+void collect_env_override_args(const std::vector<std::string>& argv,
+                               std::vector<std::string>& clear_prefixes,
+                               std::vector<std::pair<std::string, std::string>>& set_env);
 std::vector<std::string> expand_response_files(const std::vector<std::string>& args);
 std::vector<BatchTarget> load_batch_manifest(const std::string& path);
 std::pair<Options, std::vector<std::string>> parse_driver_args(

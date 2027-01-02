@@ -182,3 +182,101 @@ TEST_CASE("batch manifest loads optional depfile per target") {
         CHECK(message.find("non-empty string") != std::string::npos);
     }
 }
+
+TEST_CASE("parse_env_assignment accepts KEY=VALUE and rejects malformed input") {
+    const auto kv = drv::parse_env_assignment("G2E_TEST_KEY=val=ue");
+    CHECK(kv.first == "G2E_TEST_KEY");
+    CHECK(kv.second == "val=ue");
+
+    const auto empty_val = drv::parse_env_assignment("G2E_TEST_EMPTY=");
+    CHECK(empty_val.first == "G2E_TEST_EMPTY");
+    CHECK(empty_val.second.empty());
+
+    for (const char* bad : {"", "NO_EQUALS", "=VALUE"}) {
+        bool threw = false;
+        try {
+            (void)drv::parse_env_assignment(bad);
+        } catch (const drv::DriverError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
+TEST_CASE("parse_driver_args handles repeatable --clear-env-prefix and --set-env") {
+    const auto parsed = drv::parse_driver_args({
+        "--clear-env-prefix", "G2E_A_",
+        "--set-env", "G2E_A_KEEP=1",
+        "--clear-env-prefix", "G2E_B_",
+        "--set-env", "G2E_B_VAL=two=2",
+        "/c", "src\\a.cpp",
+    });
+    REQUIRE(parsed.first.clear_env_prefixes.size() == 2);
+    CHECK(parsed.first.clear_env_prefixes[0] == "G2E_A_");
+    CHECK(parsed.first.clear_env_prefixes[1] == "G2E_B_");
+    REQUIRE(parsed.first.set_env.size() == 2);
+    CHECK(parsed.first.set_env[0].first == "G2E_A_KEEP");
+    CHECK(parsed.first.set_env[0].second == "1");
+    CHECK(parsed.first.set_env[1].first == "G2E_B_VAL");
+    CHECK(parsed.first.set_env[1].second == "two=2");
+    REQUIRE(parsed.second.size() == 2);
+    CHECK(parsed.second[0] == "/c");
+
+    for (const std::vector<std::string>& bad_args : std::vector<std::vector<std::string>>{
+             {"--clear-env-prefix"},
+             {"--clear-env-prefix", ""},
+             {"--set-env"},
+             {"--set-env", "NO_EQUALS"},
+             {"--set-env", "=NO_KEY"},
+         }) {
+        bool threw = false;
+        try {
+            (void)drv::parse_driver_args(bad_args);
+        } catch (const drv::DriverError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
+TEST_CASE("collect_env_override_args stops at -- and preserves order") {
+    std::vector<std::string> clears;
+    std::vector<std::pair<std::string, std::string>> sets;
+    drv::collect_env_override_args(
+        {"--set-env", "G2E_TMP_1=after", "--clear-env-prefix", "G2E_TMP_",
+         "--", "--set-env", "SHOULD_IGNORE=1"},
+        clears, sets);
+    REQUIRE(clears.size() == 1);
+    CHECK(clears[0] == "G2E_TMP_");
+    REQUIRE(sets.size() == 1);
+    CHECK(sets[0].first == "G2E_TMP_1");
+    CHECK(sets[0].second == "after");
+}
+
+#ifdef _WIN32
+TEST_CASE("apply_env_overrides clears prefixes first then applies set-env overrides") {
+    const std::string kPrefix = "G2E_DOCTEST_ENV_";
+    const std::string kDrop = kPrefix + "DROP";
+    const std::string kKeep = kPrefix + "KEEP";
+    const std::string kClearByEmpty = kPrefix + "EMPTY";
+    const std::string kOther = "G2E_DOCTEST_OTHER_KEEP";
+
+    // Seed initial state through apply_env_overrides so Win32 and CRT agree.
+    drv::apply_env_overrides({}, {{kDrop, "1"}, {kKeep, "old"}, {kClearByEmpty, "x"}, {kOther, "ok"}});
+    CHECK(drv::getenv_str(kDrop.c_str()) == "1");
+    CHECK(drv::getenv_str(kKeep.c_str()) == "old");
+    CHECK(drv::getenv_str(kOther.c_str()) == "ok");
+
+    // Prefix clear must run before set-env regardless of argument order.
+    drv::apply_env_overrides({kPrefix}, {{kKeep, "new"}, {kClearByEmpty, ""}});
+    CHECK(drv::getenv_str(kDrop.c_str()).empty());
+    CHECK(drv::getenv_str(kKeep.c_str()) == "new");
+    CHECK(drv::getenv_str(kClearByEmpty.c_str()).empty());
+    CHECK(drv::getenv_str(kOther.c_str()) == "ok");
+
+    // Also verify case-insensitive prefix clearing on Windows.
+    drv::apply_env_overrides({"g2e_doctest_env_", "g2e_doctest_other_"}, {});
+    CHECK(drv::getenv_str(kKeep.c_str()).empty());
+    CHECK(drv::getenv_str(kOther.c_str()).empty());
+}
+#endif
