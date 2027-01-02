@@ -640,7 +640,7 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
     if (!source_field || !source_field->is_array() || source_field->arr.size() != 3) {
         return invalid();
     }
-    const JsonValue& src = source_field->arr;
+    const std::vector<JsonValue>& src = source_field->arr;
     if (!src[0].is_string() || !is_abs_path(src[0].s)) return invalid();
     if (normcase_path(src[0].s) != source_norm) return invalid();
     long long src_mtime = 0;
@@ -784,7 +784,6 @@ ObjCacheHit ObjectCacheHook::lookup_restore(const std::string& source, const std
     (void)show_includes;
     ObjCacheHit out;
     if (!enabled_) return out;
-    if (pp_env_disabled_) return out;
     if (pp_enabled_) {
         Hit hit = lookup_manifest(source, kind);
         if (hit.hit) {

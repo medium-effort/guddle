@@ -158,10 +158,11 @@ Existing Python driver env names (same precedence):
 - Object cache: `GPU2EXE_OBJ_CACHE`, `GPU2EXE_OBJ_CACHE_LIMIT_MB`,
   `GPU2EXE_OBJ_CACHE_LIMIT_BYTES`, `GPU2EXE_OBJ_CACHE_DIR`
 - Preprocess dependency manifest shortcut: `GPU2EXE_PP_CACHE`
-  (`0`/`false`/`off`/`no` disables cached-object shortcut hits so runs take the
-  normal `cl /P` pipeline; `GPU2EXE_PREPROCESS_CACHE` is an equivalent disable
-  alias). `GPU2EXE_PREPROCESS_CACHE_DIR` / `GPU2EXE_PP_CACHE_DIR` override the
-  manifest root; otherwise manifests live under
+  (`0`/`false`/`off`/`no` disables only the stat/mtime manifest shortcut; the
+  content-hash object cache lookup/store path stays active while
+  `GPU2EXE_OBJ_CACHE` is enabled; `GPU2EXE_PREPROCESS_CACHE` is an equivalent
+  disable alias). `GPU2EXE_PREPROCESS_CACHE_DIR` / `GPU2EXE_PP_CACHE_DIR`
+  override the manifest root; otherwise manifests live under
   `<cache-base>/gpu2exe_preprocess_cache`.
 - Negative route cache: `GPU2EXE_ROUTE_CACHE` (`0`/`false`/`off`/`no` disables
   lookup and recording; enabled by default)
@@ -203,8 +204,9 @@ Implemented after main 6e272e9 landed (new files, covered by parity tests):
   under `<cache-base>/gpu2exe_preprocess_cache` restores a cached object straight from
   a manifest lookup (source + tracked header stats, flags, INCLUDE env, mode and tool
   stamp) before the content-keyed object cache path; any mismatch, missing dependency,
-  untracked dependency, corrupt manifest, object error or `GPU2EXE_PP_CACHE=0` removes
-  the manifest and falls back to the normal `cl /P` pipeline.
+  untracked dependency, corrupt manifest or object error removes the manifest and falls
+  back to the content-keyed cache/normal `cl /P` pipeline. `GPU2EXE_PP_CACHE=0` skips
+  only this stat-keyed shortcut so the content-hash object cache path remains usable.
 - `parallel.h/.cpp`: `compile_many_parallel` port with the CPU thread pool, shared GPU
   queue and batch waves, batch failure matching/retry, memory slots, work-steal /
   CPU-steal worker, from-IR path, warm-cache prefetch, and PCH prepass + per-TU

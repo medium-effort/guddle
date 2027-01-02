@@ -1001,28 +1001,55 @@ def main():
               and bool(cl_prep_calls(miss_d[1])),
               (cold_d[0].stderr, warm_d[1], miss_d[0].stderr, miss_d[1], miss_d[2]))
 
-        # Disable env bypasses the shortcut and runs the normal cl /P pipeline.
+        # GPU2EXE_PP_CACHE=0 disables only the stat manifest shortcut; the content-hash
+        # object cache hit path stays available.
         case_e, work_e, src_e, hdr_e, cfg_e, args_e, opts_e = make_pp_case("disable_env")
         cold_e = compile_pp(case_e, work_e, "cold.jsonl", args_e, cfg_e, opts_e)
         warm_e = compile_pp(case_e, work_e, "warm.jsonl", args_e, cfg_e, opts_e)
+        for manifest in pp_manifest_files(work_e):
+            try:
+                manifest.unlink()
+            except OSError:
+                pass
         disable_e = compile_pp(case_e, work_e, "off.jsonl", args_e, cfg_e, opts_e,
                                env_extra={"GPU2EXE_PP_CACHE": "0"})
+        disable_alias_e = compile_pp(case_e, work_e, "off_alias.jsonl", args_e, cfg_e, opts_e,
+                                     env_extra={"GPU2EXE_PREPROCESS_CACHE": "0"})
         disable_obj_e = compile_pp(case_e, work_e, "off_obj.jsonl", args_e, cfg_e, opts_e,
                                    env_extra={"GPU2EXE_OBJ_CACHE": "0"})
-        check("pp manifest disable env bypasses shortcut and reruns cl /P",
+        check("pp disable env skips shortcut but keeps object-cache hits",
               cold_e[0].returncode == 0 and warm_e[0].returncode == 0
               and not warm_e[1] and bool(warm_e[2])
               and warm_e[2][-1].get("route") == "cached_obj"
-              and disable_e[0].returncode == 0 and bool(disable_e[2])
-              and disable_e[2][-1].get("cache_hit") is False
-              and disable_e[2][-1].get("route") != "cached_obj"
-              and bool(cl_prep_calls(disable_e[1]))
+              and disable_e[0].returncode == 0 and not disable_e[1] and bool(disable_e[2])
+              and disable_e[2][-1].get("cache_hit") is True
+              and disable_e[2][-1].get("route") == "cached_obj"
+              and disable_alias_e[0].returncode == 0 and not disable_alias_e[1]
+              and bool(disable_alias_e[2])
+              and disable_alias_e[2][-1].get("cache_hit") is True
+              and disable_alias_e[2][-1].get("route") == "cached_obj"
               and disable_obj_e[0].returncode == 0 and bool(disable_obj_e[2])
               and disable_obj_e[2][-1].get("cache_hit") is False
               and disable_obj_e[2][-1].get("route") != "cached_obj"
               and bool(cl_prep_calls(disable_obj_e[1])),
               (cold_e[0].stderr, warm_e[1], disable_e[0].stderr, disable_e[1], disable_e[2],
+               disable_alias_e[0].stderr, disable_alias_e[1], disable_alias_e[2],
                disable_obj_e[0].stderr, disable_obj_e[1], disable_obj_e[2]))
+
+        # With the manifest shortcut disabled and no content-hash entry, cl /P runs.
+        case_f, work_f, src_f, hdr_f, cfg_f, args_f, opts_f = make_pp_case("disable_manifest_only")
+        cold_f = compile_pp(case_f, work_f, "cold.jsonl", args_f, cfg_f, opts_f)
+        shutil.rmtree(work_f / "gpu2exe_obj_cache", ignore_errors=True)
+        disable_f = compile_pp(case_f, work_f, "off.jsonl", args_f, cfg_f, opts_f,
+                               env_extra={"GPU2EXE_PP_CACHE": "0"})
+        check("pp disable env skips manifest when content cache is absent",
+              cold_f[0].returncode == 0 and bool(pp_manifest_files(work_f))
+              and disable_f[0].returncode == 0 and bool(disable_f[2])
+              and disable_f[2][-1].get("cache_hit") is False
+              and disable_f[2][-1].get("route") != "cached_obj"
+              and bool(cl_prep_calls(disable_f[1])),
+              (cold_f[0].stderr, disable_f[0].stderr, disable_f[1], disable_f[2],
+               pp_manifest_files(work_f)))
 
         # --- 5. Parallel multi-source parity (jobs, batches, PCH, failures). ---
         def wipe_parallel(case_dir, keep_work=False):
