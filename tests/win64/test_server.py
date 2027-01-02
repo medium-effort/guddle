@@ -310,6 +310,121 @@ def main():
             rc, out = run(d, "-c", "--from-ir-list", local_manifest, "--from-ir-status", local_status,
                           "-o", str(batch_local / "blocked.obj"))
             check("from-ir-list rejects output/link options", rc != 0 and "compile-only" in out, out)
+
+            # Server-side cross-client micro-batching: concurrent single-TU --from-ir requests.
+            def make_bundle(name, value):
+                src = ir_dir / (name + ".i")
+                src.write_text(f"int main() {{ return {value}; }}\n", encoding="utf-8")
+                bun = ir_dir / (name + ".gxir")
+                fr = subprocess.run([str(front_cpu), "--cpu", "--export-all", "--ir-bundle", str(bun),
+                                     str(src)], cwd=str(d), capture_output=True, text=True, timeout=60)
+                return bun, fr
+
+            mb_bundles = []
+            mb_build_ok = True
+            for value in range(11, 17):
+                bun, fr = make_bundle(f"mb{value}", value)
+                if fr.returncode != 0 or not bun.is_file():
+                    mb_build_ok = False
+                mb_bundles.append((bun, value))
+            check("microbatch bundles build", mb_build_ok, "")
+
+            def concurrent_from_ir(specs):
+                def one(item):
+                    bun, obj = item
+                    return run(d, "-c", "--from-ir", str(bun), "-o", str(obj))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as pool:
+                    return list(pool.map(one, specs))
+
+            def check_mb_objects(specs, results, expected_returns, compare_local=None):
+                ok = True
+                detail = []
+                for i, ((bun, obj), (rc, out)) in enumerate(zip(specs, results)):
+                    want = expected_returns[i]
+                    if rc != 0 or not obj.is_file():
+                        ok = False
+                        detail.append((i, rc, out))
+                        continue
+                    if compare_local and i in compare_local:
+                        if obj.read_bytes() != compare_local[i]:
+                            ok = False
+                            detail.append((i, "bytes"))
+                    exe = obj.with_suffix(".exe")
+                    lrc, lout = run(d, str(obj), "-o", str(exe))
+                    if lrc != 0 or not exe.is_file():
+                        ok = False
+                        detail.append((i, "link", lrc, lout))
+                        continue
+                    rrc = subprocess.run([str(exe)], cwd=d, timeout=20).returncode
+                    if rrc != want:
+                        ok = False
+                        detail.append((i, "run", rrc, want))
+                return ok, detail
+
+            # Flag-configured server, 8 concurrent single-TU requests.
+            run(d, "--server-stop")
+            check("microbatch server starts with flag",
+                  run(d, "--server-start", "--server-microbatch-ms", "500")[0] == 0)
+            mb_dir = ir_dir / "microbatch"
+            mb_dir.mkdir()
+            mb_specs = [(bundle, mb_dir / "mb7.obj"), (bundle2, mb_dir / "mb9.obj")]
+            mb_wants = [7, 9]
+            for bun, value in mb_bundles:
+                mb_specs.append((bun, mb_dir / f"mb{value}.obj"))
+                mb_wants.append(value)
+            mb_res = concurrent_from_ir(mb_specs)
+            local_bytes = {0: local_obj0.read_bytes() if local_obj0.is_file() else b"",
+                           1: local_obj1.read_bytes() if local_obj1.is_file() else b""}
+            ok, detail = check_mb_objects(mb_specs, mb_res, mb_wants, local_bytes)
+            check("server microbatch handles 8 concurrent from-ir clients", ok, detail)
+            check("microbatch server stops cleanly", run(d, "--server-stop")[0] == 0)
+
+            # Env-configured server with a positive window, 4 concurrent requests.
+            check("microbatch server starts with env window",
+                  run(d, "--server-start", env_extra={"GPU2EXE_SERVER_MICROBATCH_MS": "300"})[0] == 0)
+            mb_env_dir = ir_dir / "microbatch_env"
+            mb_env_dir.mkdir()
+            env_specs = [(bundle, mb_env_dir / "e7a.obj"), (bundle2, mb_env_dir / "e9a.obj"),
+                         (bundle, mb_env_dir / "e7b.obj"), (bundle2, mb_env_dir / "e9b.obj")]
+            env_res = concurrent_from_ir(env_specs)
+            env_local = {0: local_obj0.read_bytes() if local_obj0.is_file() else b"",
+                         1: local_obj1.read_bytes() if local_obj1.is_file() else b"",
+                         2: local_obj0.read_bytes() if local_obj0.is_file() else b"",
+                         3: local_obj1.read_bytes() if local_obj1.is_file() else b""}
+            ok, detail = check_mb_objects(env_specs, env_res, [7, 9, 7, 9], env_local)
+            check("server microbatch env window serves concurrent clients", ok, detail)
+            check("microbatch env server stops cleanly", run(d, "--server-stop")[0] == 0)
+
+            # Env disable (0) still serves concurrent clients.
+            check("microbatch server starts with env disabled",
+                  run(d, "--server-start", env_extra={"GPU2EXE_SERVER_MICROBATCH_MS": "0"})[0] == 0)
+            mb_off_dir = ir_dir / "microbatch_off"
+            mb_off_dir.mkdir()
+            off_specs = [(bundle, mb_off_dir / "o7a.obj"), (bundle2, mb_off_dir / "o9a.obj"),
+                         (bundle, mb_off_dir / "o7b.obj"), (bundle2, mb_off_dir / "o9b.obj")]
+            off_res = concurrent_from_ir(off_specs)
+            ok, detail = check_mb_objects(off_specs, off_res, [7, 9, 7, 9], env_local)
+            check("server microbatch disabled env=0 handles concurrent clients", ok, detail)
+            check("microbatch disabled server stops cleanly", run(d, "--server-stop")[0] == 0)
+
+            # One bad bundle in a concurrent group must not poison the good clients.
+            mb_bad_dir = ir_dir / "microbatch_bad"
+            mb_bad_dir.mkdir()
+            bad_obj_good1 = mb_bad_dir / "good1.obj"
+            bad_obj_bad = mb_bad_dir / "bad.obj"
+            bad_obj_good2 = mb_bad_dir / "good2.obj"
+            bad_obj_good3 = mb_bad_dir / "good3.obj"
+            check("microbatch server starts for bad-bundle isolation",
+                  run(d, "--server-start", "--server-microbatch-ms", "500")[0] == 0)
+            bad_specs = [(bundle, bad_obj_good1), (bad_bundle, bad_obj_bad),
+                         (bundle2, bad_obj_good2), (bundle, bad_obj_good3)]
+            bad_res = concurrent_from_ir(bad_specs)
+            bad_ok = (bad_res[0][0] == 0 and bad_obj_good1.is_file()
+                      and bad_res[1][0] != 0 and not bad_obj_bad.exists()
+                      and bad_res[2][0] == 0 and bad_obj_good2.is_file()
+                      and bad_res[3][0] == 0 and bad_obj_good3.is_file())
+            check("server microbatch isolates one bad bundle per client", bad_ok, (bad_res,))
+            check("microbatch isolation server stops cleanly", run(d, "--server-stop")[0] == 0)
     check("temporary files are removed", not set(temp.glob("gpu2exe_*")) - before, set(temp.glob("gpu2exe_*")) - before)
     shutil.rmtree(temp, ignore_errors=True)
 

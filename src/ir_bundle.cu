@@ -620,3 +620,348 @@ bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_o
     if (reloc_used && !ck(cudaMemcpy(relocs.data(), d_reloc, (size_t)reloc_used * sizeof(RelocRec), cudaMemcpyDeviceToHost), "copy relocs")) return false;
     return build_elf(syms, funcs, out_jobs, code_arena, relocs, elf_out, err);
 }
+
+namespace {
+
+struct ParsedIrBundleBatch {
+    std::vector<BSymbol> syms;
+    std::vector<BFunc> funcs;
+    std::vector<IrOp> ops;
+    std::vector<FuncJob> jobs;
+    std::vector<IrFuncMeta> metas;
+    size_t sym_base = 0;
+    size_t job_base = 0;
+    size_t op_base = 0;
+    bool included = false;
+};
+
+bool parse_bundle_for_batch(const std::string& path, ParsedIrBundleBatch& out, std::string& err) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { err = "ir-bundle: cannot open " + path; return false; }
+    Buf buf;
+    in.seekg(0, std::ios::end);
+    std::streamoff sz = in.tellg();
+    if (sz <= 0) { err = "ir-bundle: empty file " + path; return false; }
+    in.seekg(0, std::ios::beg);
+    buf.b.resize((size_t)sz);
+    if (!in.read((char*)buf.b.data(), sz)) { err = "ir-bundle: cannot read " + path; return false; }
+
+    char magic[8] = {};
+    if (!buf.bytes(magic, 8) || memcmp(magic, "GXIRBND1", 8) != 0) { err = "ir-bundle: bad magic"; return false; }
+    uint32_t version = 0, nsyms = 0, nfuncs = 0, total_ops = 0, reserved = 0;
+    if (!buf.u32(version) || version != 2) { err = "ir-bundle: unsupported version"; return false; }
+    if (!buf.u32(nsyms) || !buf.u32(nfuncs) || !buf.u32(total_ops) || !buf.u32(reserved)) { err = "ir-bundle: truncated header"; return false; }
+    if (nsyms > 1000000u || nfuncs > 1000000u || total_ops > 50000000u) { err = "ir-bundle: unreasonable sizes"; return false; }
+
+    out.syms.resize(nsyms);
+    for (uint32_t i = 0; i < nsyms; i++) {
+        uint32_t kind, name_len, data_len, inst, size, align, flags, res;
+        if (!buf.u32(kind) || !buf.u32(name_len) || !buf.u32(data_len) || !buf.u32(inst) ||
+            !buf.u32(size) || !buf.u32(align) || !buf.u32(flags) || !buf.u32(res)) {
+            err = "ir-bundle: truncated symbol record"; return false;
+        }
+        if (name_len > (1u << 20) || data_len > (1u << 26)) { err = "ir-bundle: symbol string too large"; return false; }
+        BSymbol& s = out.syms[i];
+        if (res > 1000000u) { err = "ir-bundle: too many data relocations"; return false; }
+        s.kind = kind; s.inst = inst; s.size = size; s.align = align; s.flags = flags;
+        if (!buf.str(s.name, name_len)) { err = "ir-bundle: truncated symbol name"; return false; }
+        s.bytes.resize(data_len);
+        if (data_len && !buf.bytes(s.bytes.data(), data_len)) { err = "ir-bundle: truncated symbol data"; return false; }
+        s.relocs.resize(res);
+        for (uint32_t k = 0; k < res; k++) {
+            uint64_t off = 0; uint32_t tgt = 0, add = 0;
+            if (!buf.u64(off) || !buf.u32(tgt) || !buf.u32(add)) { err = "ir-bundle: truncated data relocation"; return false; }
+            BReloc& br = s.relocs[k];
+            br.offset = off; br.target = tgt; br.addend = (int32_t)add;
+        }
+    }
+    out.funcs.resize(nfuncs);
+    out.ops.reserve(total_ops);
+    out.jobs.resize(nfuncs);
+    out.metas.resize(nfuncs);
+    if (nfuncs) {
+        memset(out.jobs.data(), 0, out.jobs.size() * sizeof(FuncJob));
+        memset(out.metas.data(), 0, out.metas.size() * sizeof(IrFuncMeta));
+    }
+    for (uint32_t i = 0; i < nfuncs; i++) {
+        uint32_t sym = 0, flags = 0, num_ops = 0, frame = 0, ret_kind = 0, inst = 0;
+        if (!buf.u32(sym) || !buf.u32(flags) || !buf.u32(num_ops) || !buf.u32(frame) ||
+            !buf.u32(ret_kind) || !buf.u32(inst)) {
+            err = "ir-bundle: truncated function record"; return false;
+        }
+        if (num_ops > total_ops) { err = "ir-bundle: function op count too large"; return false; }
+        if (out.ops.size() + num_ops > 0xFFFFFFFFu) { err = "ir-bundle: too many ops"; return false; }
+        BFunc& f = out.funcs[i];
+        f.sym = sym; f.flags = flags; f.num_ops = num_ops; f.frame = frame; f.ret_kind = ret_kind; f.inst = inst;
+        FuncJob& job = out.jobs[i];
+        job.tu_id = 0;
+        job.sym_id = sym;
+        job.func_flags = 0;
+        job.type_id = ret_kind == 1 ? 3u : (ret_kind == 3 ? 5u : 4u);
+        IrFuncMeta& fm = out.metas[i];
+        fm.ir_off = (uint32_t)out.ops.size();
+        fm.ir_len = num_ops;
+        fm.used_callee_mask = 0; fm.used_xmm = 0; fm.callee_save_base = 0;
+        for (uint32_t k = 0; k < num_ops; k++) {
+            uint64_t lo = 0, imm = 0;
+            if (!buf.u64(lo) || !buf.u64(imm)) { err = "ir-bundle: truncated op"; return false; }
+            IrOp o;
+            o.op = (uint8_t)(lo & 0xFF); o.r1 = (uint8_t)((lo >> 8) & 0xFF); o.r2 = (uint8_t)((lo >> 16) & 0xFF);
+            o.flags = (uint8_t)((lo >> 24) & 0xFF); o.aux = (uint32_t)(lo >> 32); o.imm = imm;
+            out.ops.push_back(o);
+        }
+    }
+    if (buf.p != buf.b.size()) { err = "ir-bundle: trailing bytes"; return false; }
+    if (out.ops.empty()) { err = "ir-bundle: no functions"; return false; }
+    return true;
+}
+
+bool rewrite_bundle_symbol_ids(ParsedIrBundleBatch& pb, size_t sym_base, std::string& err) {
+    const size_t nsyms = pb.syms.size();
+    for (IrOp& o : pb.ops) {
+        if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S) {
+            if (o.imm >= nsyms) { err = "ir-bundle: symbol id out of range"; return false; }
+            if (sym_base + (size_t)o.imm >= (size_t)MAX_SYMBOL) { err = "ir-bundle: symbol id overflow"; return false; }
+            o.imm += sym_base;
+        } else if (o.op == IR_LEA_RIP_RELOC) {
+            if ((uint32_t)o.r2 == (uint32_t)REL_SYM) {
+                if (o.imm >= nsyms) { err = "ir-bundle: symbol id out of range"; return false; }
+                if (sym_base + (size_t)o.imm >= (size_t)MAX_SYMBOL) { err = "ir-bundle: symbol id overflow"; return false; }
+                o.imm += sym_base;
+            }
+        } else if (ir_has_address(o.op) && (o.aux & MEM_SYMBOL)) {
+            const uint32_t kind = (o.aux >> 27) & 3u;
+            if (kind == (uint32_t)REL_SYM) {
+                uint32_t id = o.aux & (MAX_SYMBOL - 1u);
+                if ((size_t)id >= nsyms) { err = "ir-bundle: symbol id out of range"; return false; }
+                if (sym_base + (size_t)id >= (size_t)MAX_SYMBOL) { err = "ir-bundle: symbol id overflow"; return false; }
+                o.aux = (o.aux & ~(uint32_t)(MAX_SYMBOL - 1u)) | (uint32_t)((size_t)id + sym_base);
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool ir_bundle_compile_files(const std::vector<std::string>& paths,
+                             std::vector<std::vector<uint8_t>>& elf_outs,
+                             std::vector<std::string>& errs_out,
+                             IrBundleWorkspace* workspace) {
+    const size_t n = paths.size();
+    elf_outs.assign(n, {});
+    errs_out.assign(n, {});
+    if (n == 0) return true;
+
+    std::vector<ParsedIrBundleBatch> parsed(n);
+    std::vector<size_t> valid;
+    for (size_t i = 0; i < n; ++i) {
+        std::string perr;
+        if (!parse_bundle_for_batch(paths[i], parsed[i], perr)) {
+            errs_out[i] = perr;
+            continue;
+        }
+        valid.push_back(i);
+    }
+    if (valid.empty()) return true;
+
+    std::vector<IrOp> all_ops;
+    std::vector<FuncJob> all_jobs;
+    std::vector<IrFuncMeta> all_metas;
+    std::vector<size_t> included;
+    size_t sym_base = 0;
+    for (size_t idx : valid) {
+        ParsedIrBundleBatch& pb = parsed[idx];
+        if (pb.syms.size() > (size_t)MAX_SYMBOL ||
+            sym_base + pb.syms.size() > (size_t)MAX_SYMBOL) {
+            errs_out[idx] = "ir-bundle: symbol table too large for server batch";
+            continue;
+        }
+        std::string rewrite_err;
+        if (!rewrite_bundle_symbol_ids(pb, sym_base, rewrite_err)) {
+            errs_out[idx] = rewrite_err;
+            continue;
+        }
+        if (all_ops.size() + pb.ops.size() > 0xFFFFFFFFu ||
+            all_jobs.size() + pb.jobs.size() > 0xFFFFFFFFu ||
+            all_metas.size() + pb.metas.size() > 0xFFFFFFFFu) {
+            errs_out[idx] = "ir-bundle: server batch is too large";
+            continue;
+        }
+        pb.sym_base = sym_base;
+        pb.op_base = all_ops.size();
+        pb.job_base = all_jobs.size();
+        all_ops.insert(all_ops.end(), pb.ops.begin(), pb.ops.end());
+        for (IrFuncMeta& fm : pb.metas) {
+            fm.ir_off += (uint32_t)pb.op_base;
+            all_metas.push_back(fm);
+        }
+        all_jobs.insert(all_jobs.end(), pb.jobs.begin(), pb.jobs.end());
+        pb.included = true;
+        included.push_back(idx);
+        sym_base += pb.syms.size();
+        std::vector<IrOp>().swap(pb.ops);
+    }
+    if (included.empty()) return true;
+
+    auto fail_all = [&](const std::string& message) -> bool {
+        for (size_t idx : included) {
+            if (errs_out[idx].empty()) errs_out[idx] = message;
+        }
+        return false;
+    };
+
+    const uint32_t nfuncs = (uint32_t)all_jobs.size();
+    const uint32_t nuse = (uint32_t)all_ops.size();
+    IrBundleWorkspace::Impl local_impl;
+    IrBundleWorkspace::Impl* ws = &local_impl;
+    if (!workspace || !workspace->impl) {
+        cudaError_t ce = cudaFree(0);
+        if (ce != cudaSuccess) return fail_all(std::string("ir-bundle: CUDA init failed: ") + cudaGetErrorString(ce));
+        if (workspace) {
+            workspace->impl = new (std::nothrow) IrBundleWorkspace::Impl();
+            if (!workspace->impl) return fail_all("ir-bundle: out of memory");
+            ws = workspace->impl;
+        }
+    } else {
+        ws = workspace->impl;
+    }
+    IrOp*& d_ops = ws->d_ops; FuncJob*& d_jobs = ws->d_jobs; IrFuncMeta*& d_meta = ws->d_meta;
+    uint32_t*& d_scratch = ws->d_scratch; uint32_t*& d_next = ws->d_next; uint32_t*& d_ir2b = ws->d_ir2b;
+    uint8_t*& d_code = ws->d_code; uint32_t*& d_code_bump = ws->d_code_bump;
+    RelocRec*& d_reloc = ws->d_reloc; uint32_t*& d_reloc_bump = ws->d_reloc_bump;
+    TuEnv*& d_env = ws->d_env; TypeRec*& d_types = ws->d_types;
+    uint32_t code_cap = (uint32_t)std::max<size_t>(1u << 20, all_ops.size() * 64u + 4096u);
+    uint32_t reloc_cap = (uint32_t)std::max<size_t>(4096u, all_ops.size() * 2u + 64u);
+    size_t scratch_words = (size_t)nuse + 32u;
+    std::string cuda_err;
+    auto ck = [&](cudaError_t e, const char* what) -> bool {
+        if (e == cudaSuccess) return true;
+        cuda_err = std::string("ir-bundle: CUDA ") + what + ": " + cudaGetErrorString(e);
+        return false;
+    };
+    if (!ck(ensure_ws_buffer(d_ops, ws->cap_ops, all_ops.size() * sizeof(IrOp)), "alloc ops") ||
+        !ck(ensure_ws_buffer(d_jobs, ws->cap_jobs, all_jobs.size() * sizeof(FuncJob)), "alloc jobs") ||
+        !ck(ensure_ws_buffer(d_meta, ws->cap_meta, all_metas.size() * sizeof(IrFuncMeta)), "alloc meta") ||
+        !ck(ensure_ws_buffer(d_scratch, ws->cap_scratch, scratch_words * sizeof(uint32_t)), "alloc scratch") ||
+        !ck(ensure_ws_buffer(d_next, ws->cap_next, sizeof(uint32_t)), "alloc next") ||
+        !ck(ensure_ws_buffer(d_ir2b, ws->cap_ir2b, (size_t)nuse * sizeof(uint32_t)), "alloc ir2b") ||
+        !ck(ensure_ws_buffer(d_code, ws->cap_code, code_cap), "alloc code") ||
+        !ck(ensure_ws_buffer(d_code_bump, ws->cap_code_bump, sizeof(uint32_t)), "alloc code bump") ||
+        !ck(ensure_ws_buffer(d_reloc, ws->cap_reloc, (size_t)reloc_cap * sizeof(RelocRec)), "alloc relocs") ||
+        !ck(ensure_ws_buffer(d_reloc_bump, ws->cap_reloc_bump, sizeof(uint32_t)), "alloc reloc bump") ||
+        !ck(ensure_ws_buffer(d_types, ws->cap_types, 6 * sizeof(TypeRec)), "alloc types") ||
+        !ck(ensure_ws_buffer(d_env, ws->cap_env, sizeof(TuEnv)), "alloc env")) return fail_all(cuda_err);
+
+    TypeRec htypes[6];
+    memset(htypes, 0, sizeof htypes);
+    htypes[0].kind = TY_VOID; htypes[1].kind = TY_I32; htypes[2].kind = TY_F64;
+    htypes[3].base = 0; htypes[4].base = 1; htypes[5].base = 2;
+    TuEnv henv; memset(&henv, 0, sizeof henv);
+    henv.types = d_types; henv.num_types = 6; henv.max_types = 6; henv.num_syms = 0;
+
+    if (!ck(cudaMemcpy(d_ops, all_ops.data(), all_ops.size() * sizeof(IrOp), cudaMemcpyHostToDevice), "copy ops") ||
+        !ck(cudaMemcpy(d_jobs, all_jobs.data(), all_jobs.size() * sizeof(FuncJob), cudaMemcpyHostToDevice), "copy jobs") ||
+        !ck(cudaMemcpy(d_meta, all_metas.data(), all_metas.size() * sizeof(IrFuncMeta), cudaMemcpyHostToDevice), "copy meta") ||
+        !ck(cudaMemcpy(d_types, htypes, sizeof htypes, cudaMemcpyHostToDevice), "copy types") ||
+        !ck(cudaMemcpy(d_env, &henv, sizeof henv, cudaMemcpyHostToDevice), "copy env")) return fail_all(cuda_err);
+
+    uint32_t blocks = 4;
+    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
+        !ck(cudaMemset(d_scratch, 0, scratch_words * sizeof(uint32_t)), "memset scratch") ||
+        !ck(cudaMemset(d_ir2b, 0, (size_t)nuse * sizeof(uint32_t)), "memset ir2b")) return fail_all(cuda_err);
+    optimize_functions(d_jobs, nullptr, d_env, nfuncs, d_next, d_ops, d_meta, d_scratch, blocks);
+    if (!ck(cudaGetLastError(), "optimize launch") || !ck(cudaDeviceSynchronize(), "optimize sync")) return fail_all(cuda_err);
+
+    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
+        !ck(cudaMemset(d_code_bump, 0, sizeof(uint32_t)), "memset code bump") ||
+        !ck(cudaMemset(d_reloc_bump, 0, sizeof(uint32_t)), "memset reloc bump") ||
+        !ck(cudaMemset(d_code, 0, code_cap), "memset code")) return fail_all(cuda_err);
+    lower_functions(d_jobs, nullptr, nfuncs, d_next, d_ops, d_meta, d_ir2b, d_code, d_code_bump,
+                    code_cap, d_reloc, d_reloc_bump, reloc_cap, blocks);
+    if (!ck(cudaGetLastError(), "lower launch") || !ck(cudaDeviceSynchronize(), "lower sync")) return fail_all(cuda_err);
+
+    std::vector<FuncJob> out_jobs(nfuncs);
+    uint32_t code_used = 0, reloc_used = 0;
+    if (!ck(cudaMemcpy(out_jobs.data(), d_jobs, out_jobs.size() * sizeof(FuncJob), cudaMemcpyDeviceToHost), "copy jobs back") ||
+        !ck(cudaMemcpy(&code_used, d_code_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy code used") ||
+        !ck(cudaMemcpy(&reloc_used, d_reloc_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy reloc used")) return fail_all(cuda_err);
+    if (code_used > code_cap || reloc_used > reloc_cap) return fail_all("ir-bundle: lowered output overflow");
+
+    std::vector<uint8_t> code_arena(code_used);
+    std::vector<RelocRec> relocs(reloc_used);
+    if (code_used && !ck(cudaMemcpy(code_arena.data(), d_code, code_used, cudaMemcpyDeviceToHost), "copy code")) return fail_all(cuda_err);
+    if (reloc_used && !ck(cudaMemcpy(relocs.data(), d_reloc, (size_t)reloc_used * sizeof(RelocRec), cudaMemcpyDeviceToHost), "copy relocs")) return fail_all(cuda_err);
+
+    for (size_t idx : included) {
+        ParsedIrBundleBatch& pb = parsed[idx];
+        const size_t func_count = pb.funcs.size();
+        bool bad = false;
+        for (size_t lj = 0; lj < func_count; ++lj) {
+            const FuncJob& fj = out_jobs[pb.job_base + lj];
+            if (fj.error_code != 0) {
+                errs_out[idx] = "ir-bundle: backend error " + std::to_string(fj.error_code) +
+                                " in function " + std::to_string(lj);
+                bad = true;
+                break;
+            }
+        }
+        if (bad) continue;
+
+        std::vector<FuncJob> bundle_jobs(func_count);
+        std::vector<uint8_t> bundle_code;
+        std::vector<RelocRec> bundle_relocs;
+        bool ok = true;
+        for (size_t lj = 0; lj < func_count && ok; ++lj) {
+            FuncJob fj = out_jobs[pb.job_base + lj];
+            if (fj.code_off > code_used || fj.code_len > code_used - fj.code_off) {
+                errs_out[idx] = "ir-bundle: lowered code range out of bounds";
+                ok = false;
+                break;
+            }
+            size_t new_off = bundle_code.size();
+            if (new_off > 0xFFFFFFFFu) {
+                errs_out[idx] = "ir-bundle: lowered code too large";
+                ok = false;
+                break;
+            }
+            size_t slot = fj.code_len ? ((static_cast<size_t>(fj.code_len) + 15u) & ~static_cast<size_t>(15u)) : 0u;
+            bundle_code.resize(new_off + slot, 0);
+            if (fj.code_len) memcpy(bundle_code.data() + new_off, code_arena.data() + fj.code_off, fj.code_len);
+            fj.code_off = (uint32_t)new_off;
+
+            const uint32_t old_reloc_off = fj.reloc_off;
+            if (old_reloc_off > reloc_used || fj.reloc_count > reloc_used - old_reloc_off) {
+                errs_out[idx] = "ir-bundle: relocation range out of bounds";
+                ok = false;
+                break;
+            }
+            if (bundle_relocs.size() > 0xFFFFFFFFu) {
+                errs_out[idx] = "ir-bundle: too many relocations";
+                ok = false;
+                break;
+            }
+            fj.reloc_off = (uint32_t)bundle_relocs.size();
+            for (uint32_t k = 0; k < fj.reloc_count; ++k) {
+                RelocRec r = relocs[(size_t)old_reloc_off + k];
+                if (r.target_kind == REL_SYM) {
+                    if ((size_t)r.target_id < pb.sym_base ||
+                        (size_t)r.target_id >= pb.sym_base + pb.syms.size()) {
+                        errs_out[idx] = "ir-bundle: relocation target symbol out of range";
+                        ok = false;
+                        break;
+                    }
+                    r.target_id = (uint32_t)((size_t)r.target_id - pb.sym_base);
+                }
+                bundle_relocs.push_back(r);
+            }
+            bundle_jobs[lj] = fj;
+        }
+        if (!ok) continue;
+        std::string berr;
+        if (!build_elf(pb.syms, pb.funcs, bundle_jobs, bundle_code, bundle_relocs, elf_outs[idx], berr)) {
+            errs_out[idx] = berr;
+        }
+    }
+    return true;
+}

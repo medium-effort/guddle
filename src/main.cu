@@ -92,6 +92,7 @@ struct CliOpts {
     bool nostdinc = false;
     bool is_c11 = false;
     bool show_help = false;
+    int server_microbatch_ms = -1; // -1: server env/default; 0: disabled
     uint32_t compile_flags = CF_NONE;
 };
 
@@ -188,6 +189,7 @@ static void print_usage(FILE* fp) {
         "  -Wl,/<option>          Pass an option to Microsoft's linker\n"
         "  --profile              Show how long each step takes\n"
         "  --server-start         Keep gpu2exe ready in the background, which makes every compile faster\n"
+        "  --server-microbatch-ms <n> Coalesce server from-IR clients for n ms (0 off; default 10)\n"
         "  --server-stop          Stop that (also happens after 15 minutes without a compile)\n"
         "  --info                 Show the graphics card, driver, Visual Studio and Windows, to add to a report\n"
         "  --version, -h, --help\n"
@@ -225,6 +227,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--from-ir" && i + 1 < argc) { opt.from_ir = argv[++i]; }
         else if (a == "--from-ir-list" && i + 1 < argc) { opt.from_ir_list = argv[++i]; }
         else if (a == "--from-ir-status" && i + 1 < argc) { opt.from_ir_status = argv[++i]; }
+        else if (a == "--server-microbatch-ms" && i + 1 < argc) {
+            char* endp = nullptr;
+            const long v = strtol(argv[++i], &endp, 10);
+            if (endp && endp != argv[i] && *endp == '\0' && v >= 0) opt.server_microbatch_ms = (int)(v > 1000 ? 1000 : v);
+        }
         else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
         else if (a == "--profile") { opt.profile = true; }
 #ifndef GPU2EXE_ARCH_D_ONLY
@@ -1233,21 +1240,42 @@ static std::string pack_request(const CliOpts& o) {
                         (long long)o.nostdinc, (long long)o.is_c11, (long long)o.compile_flags}) put(b, std::to_string(v));
     return b;
 }
-static bool unpack_request(const std::string& b, CliOpts& o) {
+struct DecodedRequest {
+    CliOpts opt;
+    std::string cwd;
+    std::vector<std::string> env;
+};
+static bool decode_request(const std::string& b, DecodedRequest& out) {
     Reader r{b};
-    const std::string cwd = r.str();
-    for (const char* k : FORWARDED_ENV) ::setenv(k, r.str().c_str(), 1);
-    for (auto* v : {&o.inputs, &o.inc_dirs, &o.after_inc_dirs, &o.defines, &o.force_includes}) *v = r.list();
-    for (auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc, &o.from_ir,
-                    &o.from_ir_list, &o.from_ir_status}) *v = r.str();
-    o.arch = (GpuArchMode)r.num();
-    o.batch_size = (uint32_t)r.num();
-    o.profile = r.num() != 0;
-    o.compile_only = r.num() != 0;
-    o.nostdinc = r.num() != 0;
-    o.is_c11 = r.num() != 0;
-    o.compile_flags = (uint32_t)r.num();
-    return r.ok && r.pos == b.size() && _chdir(cwd.c_str()) == 0;
+    out.cwd = r.str();
+    out.env.clear();
+    for (size_t i = 0; i < sizeof(FORWARDED_ENV) / sizeof(FORWARDED_ENV[0]); ++i) {
+        out.env.push_back(r.str());
+    }
+    for (auto* v : {&out.opt.inputs, &out.opt.inc_dirs, &out.opt.after_inc_dirs, &out.opt.defines,
+                    &out.opt.force_includes}) *v = r.list();
+    for (auto* v : {&out.opt.out_file, &out.opt.out_dir, &out.opt.emit_archive, &out.opt.builtin_inc,
+                    &out.opt.from_ir, &out.opt.from_ir_list, &out.opt.from_ir_status}) *v = r.str();
+    out.opt.arch = (GpuArchMode)r.num();
+    out.opt.batch_size = (uint32_t)r.num();
+    out.opt.profile = r.num() != 0;
+    out.opt.compile_only = r.num() != 0;
+    out.opt.nostdinc = r.num() != 0;
+    out.opt.is_c11 = r.num() != 0;
+    out.opt.compile_flags = (uint32_t)r.num();
+    return r.ok && r.pos == b.size();
+}
+static void apply_request_env(const DecodedRequest& req) {
+    for (size_t i = 0; i < sizeof(FORWARDED_ENV) / sizeof(FORWARDED_ENV[0]); ++i) {
+        ::setenv(FORWARDED_ENV[i], i < req.env.size() ? req.env[i].c_str() : "", 1);
+    }
+}
+static bool unpack_request(const std::string& b, CliOpts& o) {
+    DecodedRequest req;
+    if (!decode_request(b, req)) return false;
+    apply_request_env(req);
+    o = req.opt;
+    return _chdir(req.cwd.c_str()) == 0;
 }
 
 // Runs the compile in the background process. False if there is none or it broke off; the caller then
@@ -1272,12 +1300,22 @@ static bool compile_in_background(const CliOpts& opt, int& rc, host_link::Toolch
 static int g_capture[2] = {-1, -1}; // files that receive what a compile prints to stdout and stderr
 static host_link::Toolchain g_toolchain;
 
-static std::string finish_response(int rc) {
+static std::string make_response(int rc, const std::string& out, const std::string& err) {
     std::string b;
     put(b, std::to_string(rc));
+    put(b, out);
+    put(b, err);
+    put(b, g_toolchain.linker);
+    put(b, g_toolchain.lib_dirs);
+    return b;
+}
+
+static std::string finish_response(int rc) {
+    std::string out, err;
     fflush(stdout);
     fflush(stderr);
-    for (int fd : g_capture) {
+    for (int i = 0; i < 2; ++i) {
+        const int fd = g_capture[i];
         std::string s;
         const off_t n = ::lseek(fd, 0, SEEK_END);
         if (n > 0) {
@@ -1288,11 +1326,9 @@ static std::string finish_response(int rc) {
         }
         _chsize_s(fd, 0);
         ::lseek(fd, 0, SEEK_SET);
-        put(b, s);
+        if (i == 0) out.swap(s); else err.swap(s);
     }
-    put(b, g_toolchain.linker);
-    put(b, g_toolchain.lib_dirs);
-    return b;
+    return make_response(rc, out, err);
 }
 
 // The first compile loads the GPU code and allocates memory, so do one before the first request.
@@ -1316,8 +1352,208 @@ static bool from_ir_compile_only(const CliOpts& opt);
 static bool validate_from_ir_list_opts(const CliOpts& opt, std::string& err);
 static int run_from_ir_local(const CliOpts& opt, DaemonState* daemon);
 static int run_from_ir_list_local(const CliOpts& opt, DaemonState* daemon);
+static bool write_bin_file(const std::string& path, const std::vector<uint8_t>& data);
 
-static int run_background_process(unsigned long long idle_ms = 0) {
+static constexpr unsigned int kServerMicrobatchDefaultMs = 10;
+static constexpr unsigned int kServerMicrobatchMax = 8;
+
+static unsigned int resolve_server_microbatch_ms(int requested) {
+    long v = -1;
+    if (requested >= 0) {
+        v = requested;
+    } else {
+        const char* raw = getenv("GPU2EXE_SERVER_MICROBATCH_MS");
+        if (raw && *raw) {
+            char* endp = nullptr;
+            const long parsed = strtol(raw, &endp, 10);
+            if (endp && endp != raw && *endp == '\0' && parsed >= 0) v = parsed;
+        }
+    }
+    if (v < 0) v = kServerMicrobatchDefaultMs;
+    if (v > 1000) v = 1000;
+    return (unsigned int)v;
+}
+
+static std::string from_ir_single_output_path(const CliOpts& opt) {
+    if (!opt.out_file.empty()) return opt.out_file;
+    const std::string rel = fast_stem(opt.from_ir) + ".o";
+    if (!opt.out_dir.empty()) {
+        std::string out = opt.out_dir;
+        if (!out.empty() && out.back() != '/') out.push_back('/');
+        out += rel;
+        return out;
+    }
+    return rel;
+}
+
+static std::string absolute_for_cwd(const std::string& cwd, const std::string& path) {
+    std::filesystem::path p(path);
+    if (!p.is_absolute()) p = std::filesystem::path(cwd) / p;
+    return p.lexically_normal().generic_string();
+}
+
+static std::string path_key_for_compare(const std::string& path) {
+    std::string s = path;
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+        else if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return s;
+}
+
+struct ServerFromIrItem {
+    std::string bundle_abs;
+    std::string out_abs;
+    std::string out_display;
+};
+
+static bool prepare_from_ir_server_item(const DecodedRequest& req, ServerFromIrItem& item) {
+    const CliOpts& o = req.opt;
+    if (!o.from_ir_list.empty() || !o.from_ir_status.empty() || o.from_ir.empty() ||
+        !from_ir_compile_only(o) || !o.emit_archive.empty()) return false;
+    if (_chdir(req.cwd.c_str()) != 0) return false;
+    item.out_display = from_ir_single_output_path(o);
+    item.bundle_abs = absolute_for_cwd(req.cwd, o.from_ir);
+    item.out_abs = absolute_for_cwd(req.cwd, item.out_display);
+    return true;
+}
+
+static std::string process_single_server_request(const std::string& request, DaemonState& state) {
+    CliOpts opt;
+    int code = 1;
+    if (unpack_request(request, opt)) {
+        if (!opt.from_ir_list.empty() || !opt.from_ir_status.empty()) {
+            std::string verr;
+            if (validate_from_ir_list_opts(opt, verr)) {
+                code = run_from_ir_list_local(opt, &state);
+            } else {
+                fprintf(stderr, "gpu2exe: %s\n", verr.c_str());
+                code = 1;
+            }
+        } else if (!opt.from_ir.empty()) {
+            if (from_ir_compile_only(opt) && opt.emit_archive.empty()) {
+                code = run_from_ir_local(opt, &state);
+            } else {
+                fprintf(stderr, "gpu2exe: error: --from-ir linking is not supported in the background process\n");
+            }
+        } else {
+            code = run_compile(opt, &state);
+        }
+    } else {
+        fprintf(stderr, "gpu2exe: error: the background process did not understand the request\n");
+    }
+    const int left = _chdir(plat_temp_dir().c_str());
+    (void)left;
+    return finish_response(code);
+}
+
+static void compile_server_from_ir_group(const std::vector<ServerFromIrItem>& items, DaemonState& state,
+                                         std::vector<std::string>& responses) {
+    state.prepare_from_ir();
+    std::vector<std::string> paths;
+    paths.reserve(items.size());
+    for (const auto& item : items) paths.push_back(item.bundle_abs);
+    std::vector<std::vector<uint8_t>> elfs;
+    std::vector<std::string> errs;
+    const bool wave_ok = ir_bundle_compile_files(paths, elfs, errs, &state.ir_workspace);
+    for (size_t i = 0; i < items.size(); ++i) {
+        int code = 1;
+        std::string err;
+        if (!wave_ok || i >= elfs.size() || elfs[i].empty()) {
+            std::string msg;
+            if (i < errs.size() && !errs[i].empty()) msg = errs[i];
+            else if (!wave_ok) msg = "ir-bundle: server batch failed";
+            else msg = "ir-bundle: missing compiler output";
+            err = "gpu2exe: " + msg + "\n";
+        } else {
+            std::vector<uint8_t> coff;
+            std::string cerr;
+            if (!host_coff::elf_to_coff(elfs[i].data(), elfs[i].size(), coff, cerr)) {
+                err = "gpu2exe: " + cerr + "\n";
+            } else if (!write_bin_file(items[i].out_abs, coff)) {
+                err = "gpu2exe: cannot write " + items[i].out_display + "\n";
+            } else {
+                code = 0;
+            }
+        }
+        responses.push_back(make_response(code, "", err));
+    }
+}
+
+static std::vector<std::string> handle_server_batch(const std::vector<std::string>& requests,
+                                                    DaemonState& state) {
+    std::vector<std::string> responses;
+    responses.reserve(requests.size());
+    std::vector<DecodedRequest> decoded(requests.size());
+    std::vector<bool> decoded_ok(requests.size(), false);
+    for (size_t i = 0; i < requests.size(); ++i) {
+        decoded_ok[i] = decode_request(requests[i], decoded[i]);
+    }
+    size_t i = 0;
+    while (i < requests.size()) {
+        if (!decoded_ok[i]) {
+            responses.push_back(make_response(
+                1, "", "gpu2exe: error: the background process did not understand the request\n"));
+            ++i;
+            continue;
+        }
+        const CliOpts& first_opt = decoded[i].opt;
+        const bool first_eligible = first_opt.from_ir_list.empty() && first_opt.from_ir_status.empty() &&
+                                    !first_opt.from_ir.empty() && from_ir_compile_only(first_opt) &&
+                                    first_opt.emit_archive.empty();
+        ServerFromIrItem first_item;
+        if (!first_eligible || !prepare_from_ir_server_item(decoded[i], first_item)) {
+            responses.push_back(process_single_server_request(requests[i], state));
+            ++i;
+            continue;
+        }
+        std::vector<ServerFromIrItem> group;
+        std::vector<std::string> group_keys;
+        group.push_back(first_item);
+        group_keys.push_back(path_key_for_compare(first_item.out_abs));
+        size_t j = i + 1;
+        while (j < requests.size() && group.size() < kServerMicrobatchMax) {
+            if (!decoded_ok[j]) break;
+            const CliOpts& o = decoded[j].opt;
+            if (!o.from_ir_list.empty() || !o.from_ir_status.empty() || o.from_ir.empty() ||
+                !from_ir_compile_only(o) || !o.emit_archive.empty()) break;
+            if (decoded[j].env != decoded[i].env) break;
+            ServerFromIrItem item;
+            if (!prepare_from_ir_server_item(decoded[j], item)) break;
+            const std::string key = path_key_for_compare(item.out_abs);
+            bool dup = false;
+            for (const std::string& prev : group_keys) {
+                if (prev == key) { dup = true; break; }
+            }
+            if (dup) break;
+            group.push_back(item);
+            group_keys.push_back(key);
+            ++j;
+        }
+        if (group.size() == 1) {
+            responses.push_back(process_single_server_request(requests[i], state));
+            ++i;
+            continue;
+        }
+        apply_request_env(decoded[i]);
+        (void)finish_response(0);
+        compile_server_from_ir_group(group, state, responses);
+        i = j;
+    }
+    const int left = _chdir(plat_temp_dir().c_str());
+    (void)left;
+    return responses;
+}
+
+static bool request_is_coalescable(const std::string& request) {
+    DecodedRequest req;
+    if (!decode_request(request, req)) return false;
+    const CliOpts& o = req.opt;
+    return o.from_ir_list.empty() && o.from_ir_status.empty() && !o.from_ir.empty() &&
+           from_ir_compile_only(o) && o.emit_archive.empty();
+}
+
+static int run_background_process(unsigned long long idle_ms = 0, int microbatch_ms = -1) {
     for (int i = 0; i < 2; i++) {
         const std::string path = plat_temp_dir() + "/gpu2exe_" + std::to_string(::getpid()) + (i ? "_err.txt" : "_out.txt");
         g_capture[i] = _open(path.c_str(), _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY | _O_TEMPORARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
@@ -1331,34 +1567,13 @@ static int run_background_process(unsigned long long idle_ms = 0) {
     // So report it, and let a new process take over.
     g_before_fatal_exit = [] { host_server::answer_and_replace(finish_response(1)); };
     atexit([] { _exit(1); }); // CUDA_CHECK calls exit(): do not run destructors while threads are busy
-    const int rc = host_server::serve([](const std::string& request) {
-        CliOpts opt;
-        int code = 1;
-        if (unpack_request(request, opt)) {
-            if (!opt.from_ir_list.empty() || !opt.from_ir_status.empty()) {
-                std::string verr;
-                if (validate_from_ir_list_opts(opt, verr)) {
-                    code = run_from_ir_list_local(opt, &state);
-                } else {
-                    fprintf(stderr, "gpu2exe: %s\n", verr.c_str());
-                    code = 1;
-                }
-            } else if (!opt.from_ir.empty()) {
-                if (from_ir_compile_only(opt) && opt.emit_archive.empty()) {
-                    code = run_from_ir_local(opt, &state);
-                } else {
-                    fprintf(stderr, "gpu2exe: error: --from-ir linking is not supported in the background process\n");
-                }
-            } else {
-                code = run_compile(opt, &state);
-            }
-        } else {
-            fprintf(stderr, "gpu2exe: error: the background process did not understand the request\n");
-        }
-        const int left = _chdir(plat_temp_dir().c_str()); // do not keep the user's folder in use
-        (void)left;
-        return finish_response(code);
-    }, idle_ms);
+    const unsigned int mb_ms = resolve_server_microbatch_ms(microbatch_ms);
+    const int rc = host_server::serve(
+        [&state](const std::vector<std::string>& requests) {
+            return handle_server_batch(requests, state);
+        },
+        [](const std::string& request) { return request_is_coalescable(request); },
+        idle_ms, mb_ms, kServerMicrobatchMax);
     _exit(rc);
 }
 
@@ -1755,7 +1970,7 @@ static int run_from_ir_list(const CliOpts& opt) {
     if (!from_ir_server_disabled()) {
         int rc = 0;
         if (compile_in_background(opt, rc, nullptr)) return rc;
-        if (host_server::start_auto(kAutoServerIdleMs)) {
+        if (host_server::start_auto(kAutoServerIdleMs, opt.server_microbatch_ms)) {
             if (compile_in_background(opt, rc, nullptr)) return rc;
         }
     }
@@ -1768,7 +1983,7 @@ static int run_from_ir(const CliOpts& opt) {
         if (compile_in_background(opt, rc, nullptr)) return rc;
         // No resident server answered: start one quietly with a short idle timeout
         // so repeated direct-IR calls reuse it and VRAM is released soon afterwards.
-        if (host_server::start_auto(kAutoServerIdleMs)) {
+        if (host_server::start_auto(kAutoServerIdleMs, opt.server_microbatch_ms)) {
             if (compile_in_background(opt, rc, nullptr)) return rc;
         }
     }
@@ -1787,21 +2002,45 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::string(argv[1]) == "--server-run") {
         unsigned long long idle_ms = 0;
+        int microbatch_ms = -1;
         if (argc >= 3) {
             char* endp = nullptr;
             unsigned long long parsed = std::strtoull(argv[2], &endp, 10);
             if (endp && endp != argv[2] && *endp == '\0' && parsed >= 1000ULL) idle_ms = parsed;
         }
+        if (argc >= 4) {
+            char* endp = nullptr;
+            const long parsed = strtol(argv[3], &endp, 10);
+            if (endp && endp != argv[3] && *endp == '\0' && parsed >= 0) {
+                microbatch_ms = (int)(parsed > 1000 ? 1000 : parsed);
+            }
+        }
         setenv("CUDA_MODULE_LOADING", "LAZY", 0);
-        return run_background_process(idle_ms);
+        return run_background_process(idle_ms, microbatch_ms);
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--server-start") {
+        int microbatch_ms = -1;
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--server-microbatch-ms" && i + 1 < argc) {
+                char* endp = nullptr;
+                const long v = strtol(argv[++i], &endp, 10);
+                if (!endp || endp == argv[i] || *endp != '\0' || v < 0) {
+                    fprintf(stderr, "gpu2exe: error: --server-microbatch-ms needs a non-negative integer\n");
+                    return 1;
+                }
+                microbatch_ms = (int)(v > 1000 ? 1000 : v);
+            } else {
+                fprintf(stderr, "gpu2exe: error: unknown --server-start option: %s\n", a.c_str());
+                return 1;
+            }
+        }
+        if (!host_server::start(microbatch_ms)) return 1;
+        printf("gpu2exe stays ready in the background. It stops after 15 idle minutes, or with --server-stop.\n");
+        return 0;
     }
     if (argc == 2) { // no CUDA needed, except in the background process itself
         const std::string a = argv[1];
-        if (a == "--server-start") {
-            if (!host_server::start()) return 1;
-            printf("gpu2exe stays ready in the background. It stops after 15 idle minutes, or with --server-stop.\n");
-            return 0;
-        }
         if (a == "--info") {
             const std::string built = current_build_time();
             printf("Build           commit %s%s, built %s, cuda %s, msvc %s, arch %s\n", TOOL_BUILD_COMMIT,

@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <io.h>
-#include <mutex>
+#include <vector>
 #include "platform_stat.hpp"
 
 #pragma comment(lib, "advapi32.lib")
@@ -21,10 +21,13 @@ constexpr DWORD MESSAGE_MS = 10 * 1000;      // a command must send its request,
 constexpr DWORD START_MS = 30 * 1000;
 constexpr uint32_t MAX_MESSAGE = 256u << 20;
 
-HANDLE g_pipe = INVALID_HANDLE_VALUE;        // background process only
+HANDLE g_pipe = INVALID_HANDLE_VALUE;        // background process only: current listening pipe instance
+HANDLE g_listen_event = nullptr;
+OVERLAPPED g_listen_ov{};
+bool g_listen_io = false;
+std::vector<HANDLE> g_active_conns;          // connections the current handler is answering
 unsigned long long g_idle_ms = IDLE_MS;      // this process's idle timeout (inherited by replacements)
-std::mutex g_answer_mutex;
-bool g_answered = true;
+int g_microbatch_ms = -1;                    // this process's coalescing window (inherited by replacements)
 
 std::string exe_path() {
     char buf[32768];
@@ -133,10 +136,11 @@ bool receive(HANDLE h, std::string& s, DWORD timeout) {
     return transfer(h, &s[0], n, false, timeout);
 }
 
-bool spawn(DWORD* pid, HANDLE* process, unsigned long long idle_ms) {
+bool spawn(DWORD* pid, HANDLE* process, unsigned long long idle_ms, int microbatch_ms) {
     const std::string exe = exe_path();
     std::string cmd = "\"" + exe + "\" --server-run";
     if (idle_ms > 0) cmd += " " + std::to_string(idle_ms);
+    if (microbatch_ms >= 0) cmd += " " + std::to_string(microbatch_ms);
     char temp[MAX_PATH + 1] = "";
     GetTempPathA(sizeof(temp), temp); // its current folder cannot be deleted, so do not use the user's
     STARTUPINFOA si{};
@@ -151,15 +155,75 @@ bool spawn(DWORD* pid, HANDLE* process, unsigned long long idle_ms) {
     return true;
 }
 
-void answer(const std::string& response) {
-    std::lock_guard<std::mutex> lock(g_answer_mutex);
-    if (g_answered) return;
-    g_answered = true;
-    if (send(g_pipe, response, MESSAGE_MS)) { // wait until it has been read, or disconnecting would discard it
+void answer_client(HANDLE pipe, const std::string& response) {
+    if (pipe == INVALID_HANDLE_VALUE) return;
+    if (send(pipe, response, MESSAGE_MS)) { // wait until it has been read, or disconnecting would discard it
         char c;
-        transfer(g_pipe, &c, 1, false, MESSAGE_MS);
+        transfer(pipe, &c, 1, false, MESSAGE_MS);
     }
-    DisconnectNamedPipe(g_pipe);
+    DisconnectNamedPipe(pipe);
+    CloseHandle(pipe);
+}
+
+HANDLE create_pipe_instance(const OwnerOnly& access, bool first) {
+    DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if (first) open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    return CreateNamedPipeA(pipe_name().c_str(), open_mode,
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_UNLIMITED_INSTANCES, 1 << 16, 1 << 16, 0, &access.sa);
+}
+
+bool start_listen(const OwnerOnly& access, bool first) {
+    if (g_pipe != INVALID_HANDLE_VALUE) return true;
+    g_pipe = create_pipe_instance(access, first);
+    if (g_pipe == INVALID_HANDLE_VALUE) return false;
+    ResetEvent(g_listen_event);
+    ZeroMemory(&g_listen_ov, sizeof(g_listen_ov));
+    g_listen_ov.hEvent = g_listen_event;
+    const BOOL ok = ConnectNamedPipe(g_pipe, &g_listen_ov);
+    if (ok) {
+        g_listen_io = false;
+        SetEvent(g_listen_event);
+        return true;
+    }
+    const DWORD err = GetLastError();
+    if (err == ERROR_IO_PENDING) {
+        g_listen_io = true;
+        return true;
+    }
+    if (err == ERROR_PIPE_CONNECTED) {
+        g_listen_io = false;
+        SetEvent(g_listen_event);
+        return true;
+    }
+    CloseHandle(g_pipe);
+    g_pipe = INVALID_HANDLE_VALUE;
+    g_listen_io = false;
+    return false;
+}
+
+// 1 connected, 0 timeout, -1 listener error.
+int wait_listen(DWORD timeout) {
+    if (g_pipe == INVALID_HANDLE_VALUE) return -1;
+    const DWORD wr = WaitForSingleObject(g_listen_event, timeout);
+    if (wr == WAIT_TIMEOUT) return 0;
+    if (wr != WAIT_OBJECT_0) return -1;
+    if (g_listen_io) {
+        DWORD n = 0;
+        if (!GetOverlappedResult(g_pipe, &g_listen_ov, &n, FALSE)) {
+            if (GetLastError() != ERROR_PIPE_CONNECTED) return -1;
+        }
+        g_listen_io = false;
+    }
+    return 1;
+}
+
+HANDLE take_connected_client() {
+    HANDLE client = g_pipe;
+    g_pipe = INVALID_HANDLE_VALUE;
+    g_listen_io = false;
+    ResetEvent(g_listen_event);
+    return client;
 }
 
 } // namespace
@@ -179,7 +243,7 @@ bool call(const std::string& request, std::string& response) {
     return ok;
 }
 
-static bool start_impl(bool quiet, unsigned long long idle_ms) {
+static bool start_impl(bool quiet, unsigned long long idle_ms, int microbatch_ms) {
     if (is_elevated()) {
         if (!quiet) fprintf(stderr, "gpu2exe: error: the background process does not run as administrator; use a normal command prompt\n");
         return false;
@@ -187,7 +251,7 @@ static bool start_impl(bool quiet, unsigned long long idle_ms) {
     if (running()) return true;
     if (idle_ms == 0) idle_ms = IDLE_MS;
     HANDLE process = nullptr;
-    if (!spawn(nullptr, &process, idle_ms)) {
+    if (!spawn(nullptr, &process, idle_ms, microbatch_ms)) {
         if (!quiet) fprintf(stderr, "gpu2exe: error: cannot start the background process\n");
         return false;
     }
@@ -202,9 +266,11 @@ static bool start_impl(bool quiet, unsigned long long idle_ms) {
     return ok;
 }
 
-bool start() { return start_impl(false, IDLE_MS); }
+bool start(int microbatch_ms) { return start_impl(false, IDLE_MS, microbatch_ms); }
 
-bool start_auto(unsigned long long idle_ms) { return start_impl(true, idle_ms); }
+bool start_auto(unsigned long long idle_ms, int microbatch_ms) {
+    return start_impl(true, idle_ms, microbatch_ms);
+}
 
 bool stop() {
     HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, stop_event_name().c_str());
@@ -227,7 +293,8 @@ static DWORD WINAPI stop_thread(void* ev) {
     return 0;
 }
 
-int serve(const Handler& handler, unsigned long long idle_ms) {
+int serve(const BatchHandler& handler, const BatchPredicate& coalescable,
+          unsigned long long idle_ms, unsigned int microbatch_ms, unsigned int max_batch) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); // no message boxes
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     if (is_elevated()) return 1;
@@ -237,47 +304,114 @@ int serve(const Handler& handler, unsigned long long idle_ms) {
     if (idle_ms < 1000ULL) idle_ms = 1000ULL;
     if (idle_ms > 24ULL * 60ULL * 60ULL * 1000ULL) idle_ms = 24ULL * 60ULL * 60ULL * 1000ULL;
     g_idle_ms = idle_ms;
+    g_microbatch_ms = (int)microbatch_ms;
+    if (microbatch_ms > 1000u) microbatch_ms = 1000u;
+    const unsigned int limit = max_batch > 1u ? (max_batch > 64u ? 64u : max_batch) : 1u;
 
+    g_listen_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if (!g_listen_event) return 1;
     // The process that this one replaces may need a moment to disappear.
+    bool first_ok = false;
     for (int tries = 0; tries < 500; tries++) {
-        g_pipe = CreateNamedPipeA(pipe_name().c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-                                  PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                                  1, 1 << 16, 1 << 16, 0, &access.sa);
-        if (g_pipe != INVALID_HANDLE_VALUE) break;
+        if (start_listen(access, true)) { first_ok = true; break; }
         Sleep(20);
     }
-    if (g_pipe == INVALID_HANDLE_VALUE) return 1;
+    if (!first_ok) return 1;
     HANDLE stop_ev = CreateEventA(&access.sa, TRUE, FALSE, stop_event_name().c_str());
     if (!stop_ev) return 1;
     CloseHandle(CreateThread(nullptr, 0, stop_thread, stop_ev, 0, nullptr));
 
-    HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    auto ensure_listen = [&]() -> bool {
+        if (g_pipe != INVALID_HANDLE_VALUE) return true;
+        for (int tries = 0; tries < 50; tries++) {
+            if (start_listen(access, false)) return true;
+            Sleep(10);
+        }
+        return false;
+    };
+
     while (true) {
-        OVERLAPPED ov{};
-        ov.hEvent = ev;
-        ResetEvent(ev);
-        if (!ConnectNamedPipe(g_pipe, &ov)) {
-            const DWORD err = GetLastError();
-            if (err == ERROR_IO_PENDING) {
-                if (WaitForSingleObject(ev, (DWORD)g_idle_ms) != WAIT_OBJECT_0) return 0; // idle for too long
-                DWORD n = 0;
-                if (!GetOverlappedResult(g_pipe, &ov, &n, FALSE)) { DisconnectNamedPipe(g_pipe); continue; }
-            } else if (err != ERROR_PIPE_CONNECTED) {
-                DisconnectNamedPipe(g_pipe);
-                continue;
+        if (g_pipe == INVALID_HANDLE_VALUE && !ensure_listen()) return 1;
+        const int got = wait_listen((DWORD)g_idle_ms);
+        if (got == 0) return 0; // idle for too long
+        if (got < 0) {
+            if (g_pipe != INVALID_HANDLE_VALUE) CloseHandle(g_pipe);
+            g_pipe = INVALID_HANDLE_VALUE;
+            g_listen_io = false;
+            if (!ensure_listen()) return 1;
+            continue;
+        }
+        HANDLE first = take_connected_client();
+        ensure_listen();
+        std::string first_req;
+        if (!receive(first, first_req, MESSAGE_MS)) {
+            DisconnectNamedPipe(first);
+            CloseHandle(first);
+            continue;
+        }
+        std::vector<HANDLE> conns;
+        std::vector<std::string> reqs;
+        conns.push_back(first);
+        reqs.push_back(first_req);
+        const bool can_batch = microbatch_ms > 0 && limit > 1 && coalescable && coalescable(first_req);
+        if (can_batch) {
+            const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)microbatch_ms;
+            while (conns.size() < limit) {
+                const ULONGLONG now = GetTickCount64();
+                if (now >= deadline) break;
+                if (g_pipe == INVALID_HANDLE_VALUE && !ensure_listen()) break;
+                const DWORD remain = (DWORD)(deadline - now);
+                const int r = wait_listen(remain);
+                if (r == 0) break;
+                if (r < 0) {
+                    if (g_pipe != INVALID_HANDLE_VALUE) CloseHandle(g_pipe);
+                    g_pipe = INVALID_HANDLE_VALUE;
+                    g_listen_io = false;
+                    if (!ensure_listen()) break;
+                    continue;
+                }
+                HANDLE c = take_connected_client();
+                ensure_listen();
+                std::string req;
+                if (!receive(c, req, MESSAGE_MS)) {
+                    DisconnectNamedPipe(c);
+                    CloseHandle(c);
+                    continue;
+                }
+                conns.push_back(c);
+                reqs.push_back(req);
+                if (!coalescable || !coalescable(req)) break;
             }
         }
-        std::string request;
-        if (!receive(g_pipe, request, MESSAGE_MS)) { DisconnectNamedPipe(g_pipe); continue; }
-        g_answered = false;
-        answer(handler(request));
+        g_active_conns = conns;
+        std::vector<std::string> responses;
+        try {
+            responses = handler(reqs);
+        } catch (...) {
+            responses.clear();
+        }
+        g_active_conns.clear();
+        for (size_t i = 0; i < conns.size(); ++i) {
+            if (i < responses.size()) {
+                answer_client(conns[i], responses[i]);
+            } else {
+                DisconnectNamedPipe(conns[i]);
+                CloseHandle(conns[i]);
+            }
+        }
     }
 }
 
 void answer_and_replace(const std::string& response) {
-    answer(response);
-    CloseHandle(g_pipe);
-    spawn(nullptr, nullptr, g_idle_ms);
+    std::vector<HANDLE> conns;
+    conns.swap(g_active_conns);
+    for (HANDLE h : conns) answer_client(h, response);
+    if (g_pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_pipe);
+        g_pipe = INVALID_HANDLE_VALUE;
+    }
+    g_listen_io = false;
+    spawn(nullptr, nullptr, g_idle_ms, g_microbatch_ms);
 }
 
 } // namespace host_server

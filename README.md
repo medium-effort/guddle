@@ -125,7 +125,7 @@ Set `GPU2EXE_DRIVER=python` to run the Python reference driver for parity/bisect
 
 A persistent negative route cache is enabled by default under `<work_dir>\gpu2exe_route_cache`. Deterministic `gpu2exe_unsupported_simd` rejections are recorded only after a successful `cl.exe` fallback, keyed by source content, normalized flags, mode flags, `INCLUDE` and `gpu2exe`/`front`/`front_gpu` tool path plus binary hashes. A later matching TU skips repeated GPU attempts, still runs the normal `cl /c` fallback and records `route_cache_hit=true`; strict/no-fallback ignores the cache and `GPU2EXE_ROUTE_CACHE=0` disables it.
 
-For `--direct-ir`, compile-only `--from-ir` requests automatically use and, when absent, quietly start the resident gpu2exe background server. The auto-started server stops after 2 idle minutes (the manual `--server-start` option keeps its 15-minute idle timeout), reuses a daemon-owned high-water GPU workspace, and releases cached VFS/PCH pools on low-VRAM cards before direct-IR work. No manual `--server-start` is required. Set `GPU2EXE_SERVER=0` to disable automatic server use and force local processes; if the server cannot start or a request fails, compilation falls back to a local process.
+For `--direct-ir`, compile-only `--from-ir` requests automatically use and, when absent, quietly start the resident gpu2exe background server. The auto-started server stops after 2 idle minutes (the manual `--server-start` option keeps its 15-minute idle timeout), reuses a daemon-owned high-water GPU workspace, and releases cached VFS/PCH pools on low-VRAM cards before direct-IR work. No manual `--server-start` is required. Set `GPU2EXE_SERVER=0` to disable automatic server use and force local processes; if the server cannot start or a request fails, compilation falls back to a local process. The server coalesces concurrent single-TU compile-only `--from-ir` clients for a short window (default 10 ms; `--server-microbatch-ms <n>` or `GPU2EXE_SERVER_MICROBATCH_MS`, 0 disables) and runs their bundles in one GPU optimize/lower wave before returning each object to its client.
 
 ## 8. Using gpu2exe directly
 
@@ -139,7 +139,7 @@ Common CLI options:
 - `-std=c99`, `-std=c++17` (front-end path)
 - `--from-ir <bundle>`
 - `--from-ir-list <manifest>`, `--from-ir-status <file>` (compile-only GXIRLIST1 TSV batch)
-- `--server-start`, `--server-stop`
+- `--server-start`, `--server-stop`, `--server-microbatch-ms <n>`
 - `--info`, `--profile`, `--version`
 
 Front-end (`front.exe` / `front.cpu.exe`) options include `--cpu`, `--all`, `--export-all`, `--tokens`, `--ir`, `--ir-bundle`, `--emit-pch`, `--use-pch`.

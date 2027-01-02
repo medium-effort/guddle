@@ -24,3 +24,12 @@ struct IrBundleWorkspace {
 
 bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_out,
                             std::string& err, IrBundleWorkspace* workspace = nullptr);
+
+// Compile several bundles in one GPU optimize/lower wave and split the results back into one ELF
+// per input. errs_out[i] is non-empty for a per-bundle parse/lowering/COFF error. Returns false
+// only when the whole wave failed (for example CUDA or workspace allocation failure); per-bundle
+// errors still leave the other bundles usable.
+bool ir_bundle_compile_files(const std::vector<std::string>& paths,
+                             std::vector<std::vector<uint8_t>>& elf_outs,
+                             std::vector<std::string>& errs_out,
+                             IrBundleWorkspace* workspace = nullptr);
