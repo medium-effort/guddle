@@ -127,6 +127,8 @@ def clean_env(extra=None):
                 "GPU2EXE_STATE_FILE", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS", "GPU2EXE_GUARD_HELD",
                 "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
                 "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_OBJ_CACHE_DIR",
+                "GPU2EXE_PP_CACHE", "GPU2EXE_PREPROCESS_CACHE",
+                "GPU2EXE_PREPROCESS_CACHE_DIR", "GPU2EXE_PP_CACHE_DIR",
                 "GPU2EXE_ROUTE_CACHE", "GPU2EXE_SERVER", "GPU2EXE_DRIVER_PROFILE",
                 "GPU2EXE_DRIVER_PROFILE_PCH", "GPU2EXE_DRIVER_PROFILE_MEM",
                 "GPU2EXE_MEM_BUDGET_MB", "GPU2EXE_DRIVER",
@@ -829,6 +831,198 @@ def main():
         check("cache dir env GPU2EXE_OBJ_CACHE_DIR selects root",
               nv_env_proc.returncode == 0 and len(env_entries) == 1,
               (nv_env_proc.stderr, [p.name for p in env_entries]))
+
+        # --- 4b. Stat-keyed dependency-manifest shortcut on warm native runs. ---
+        def pp_manifest_files(work_dir):
+            root = work_dir / "gpu2exe_preprocess_cache"
+            return sorted(root.glob("*.json")) if root.is_dir() else []
+
+        def cl_prep_calls(calls):
+            return [c for c in calls
+                    if c.get("tool") == "cl" and "/P" in c.get("argv", [])]
+
+        def cl_compile_calls(calls):
+            return [c for c in calls
+                    if c.get("tool") == "cl" and "/c" in c.get("argv", [])]
+
+        def make_pp_case(name):
+            case = base / ("pp_" + name)
+            (case / "src").mkdir(parents=True)
+            work = case / "work"
+            work.mkdir()
+            source = case / "src" / "warm.cpp"
+            source.write_text("int pp_warm() { return 1; }\n", encoding="utf-8")
+            header = case / "pp_dep.hpp"
+            header.write_text("int pp_dep = 1;\n", encoding="utf-8")
+            pre_text = '#line 1 "%s"\n#line 1 "%s"\nint pp_pre;\n' % (header, source)
+            config = {"cl": {"preprocess_text": pre_text}}
+            args = ["/nologo", "/c", "/Foout\\warm.obj", "/std:c++20", "src/warm.cpp"]
+            opts = ["--direct-ir"]
+            return case, work, source, header, config, args, opts
+
+        def compile_pp(case, work, state_name, args, config, opts, env_extra=None):
+            state = case / state_name
+            try:
+                state.unlink()
+            except OSError:
+                pass
+            return h.compile("native", case, state, args, config=config,
+                             driver_opts=opts, work_dir=work, use_cache=True,
+                             env_extra=env_extra)
+
+        # Warm hit: cold native stores the manifest, a later run restores the
+        # object without cl /P even if the content-keyed manifest.json is gone.
+        case_a, work_a, src_a, hdr_a, cfg_a, args_a, opts_a = make_pp_case("hit")
+        src_stat_a = src_a.stat()
+        hdr_stat_a = hdr_a.stat()
+        cold_a = compile_pp(case_a, work_a, "cold.jsonl", args_a, cfg_a, opts_a)
+        manifests_a = pp_manifest_files(work_a)
+        manifest_a = {}
+        if manifests_a:
+            try:
+                manifest_a = json.loads(manifests_a[0].read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                manifest_a = {}
+        manifest_source_a = manifest_a.get("source") if isinstance(manifest_a.get("source"),
+                                                                    list) else []
+        deps_a = manifest_a.get("deps") if isinstance(manifest_a.get("deps"), list) else []
+        obj_path_a = case_a / "out" / "warm.obj"
+        cold_bytes_a = obj_path_a.read_bytes() if obj_path_a.is_file() else b""
+        check("pp manifest cold native stores stat-keyed dependency manifest",
+              cold_a[0].returncode == 0 and bool(cold_a[2])
+              and cold_a[2][-1].get("route") == "gpu_direct_ir"
+              and cold_a[2][-1].get("cache_hit") is False
+              and len(manifests_a) == 1 and manifest_a.get("complete") is True
+              and bool(cl_prep_calls(cold_a[1]))
+              and len(manifest_source_a) == 3
+              and os.path.normcase(str(manifest_source_a[0])) == os.path.normcase(str(src_a))
+              and int(manifest_source_a[1]) == src_stat_a.st_mtime_ns
+              and int(manifest_source_a[2]) == src_stat_a.st_size
+              and any(isinstance(d, list) and len(d) == 3
+                      and pathlib.Path(str(d[0])).name == "pp_dep.hpp"
+                      and int(d[1]) == hdr_stat_a.st_mtime_ns
+                      and int(d[2]) == hdr_stat_a.st_size for d in deps_a),
+              (cold_a[0].stderr, cold_a[1], cold_a[2], manifests_a, manifest_a))
+        for entry in (work_a / "gpu2exe_obj_cache").iterdir() \
+                if (work_a / "gpu2exe_obj_cache").is_dir() else []:
+            if entry.is_dir():
+                try:
+                    (entry / "manifest.json").unlink()
+                except OSError:
+                    pass
+        try:
+            obj_path_a.unlink()
+        except OSError:
+            pass
+        warm_a = compile_pp(case_a, work_a, "warm.jsonl", args_a, cfg_a, opts_a)
+        check("pp manifest warm hit skips cl /P and reuses cached object",
+              warm_a[0].returncode == 0 and not warm_a[1]
+              and bool(warm_a[2]) and warm_a[2][-1].get("route") == "cached_obj"
+              and warm_a[2][-1].get("cache_hit") is True
+              and not cl_prep_calls(warm_a[1])
+              and bool(cold_bytes_a) and obj_path_a.is_file()
+              and obj_path_a.read_bytes() == cold_bytes_a,
+              (warm_a[0].stderr, warm_a[1], warm_a[2], obj_path_a.exists()))
+
+        # Header edit changes tracked (mtime_ns, size) and must rerun cl /P.
+        hdr_a.write_text("int pp_dep = 123456789;\n", encoding="utf-8")
+        st = hdr_a.stat()
+        os.utime(hdr_a, (st.st_atime + 5, st.st_mtime + 5))
+        hdr_run_a = compile_pp(case_a, work_a, "hdr.jsonl", args_a, cfg_a, opts_a)
+        check("pp manifest header edit invalidates and reruns cl /P",
+              hdr_run_a[0].returncode == 0 and bool(hdr_run_a[2])
+              and hdr_run_a[2][-1].get("cache_hit") is False
+              and hdr_run_a[2][-1].get("route") != "cached_obj"
+              and bool(cl_prep_calls(hdr_run_a[1]))
+              and not cl_compile_calls(hdr_run_a[1]),
+              (hdr_run_a[0].stderr, hdr_run_a[1], hdr_run_a[2]))
+        refreshed_a = compile_pp(case_a, work_a, "hdr_warm.jsonl", args_a, cfg_a, opts_a)
+        check("pp manifest refreshed after invalidation hit",
+              refreshed_a[0].returncode == 0 and not refreshed_a[1]
+              and bool(refreshed_a[2])
+              and refreshed_a[2][-1].get("route") == "cached_obj",
+              (refreshed_a[0].stderr, refreshed_a[1], refreshed_a[2]))
+
+        # Missing tracked header invalidates and removes the manifest.
+        case_b, work_b, src_b, hdr_b, cfg_b, args_b, opts_b = make_pp_case("missing_hdr")
+        cold_b = compile_pp(case_b, work_b, "cold.jsonl", args_b, cfg_b, opts_b)
+        warm_b = compile_pp(case_b, work_b, "warm.jsonl", args_b, cfg_b, opts_b)
+        hdr_b.unlink()
+        miss_b = compile_pp(case_b, work_b, "missing.jsonl", args_b, cfg_b, opts_b)
+        check("pp manifest missing header invalidates and reruns cl /P",
+              cold_b[0].returncode == 0 and warm_b[0].returncode == 0
+              and not warm_b[1] and bool(warm_b[2])
+              and warm_b[2][-1].get("route") == "cached_obj"
+              and miss_b[0].returncode == 0 and bool(miss_b[2])
+              and miss_b[2][-1].get("cache_hit") is False
+              and miss_b[2][-1].get("route") != "cached_obj"
+              and bool(cl_prep_calls(miss_b[1]))
+              and not pp_manifest_files(work_b),
+              (cold_b[0].stderr, warm_b[1], miss_b[0].stderr, miss_b[1], miss_b[2],
+               pp_manifest_files(work_b)))
+
+        # Flag change changes the manifest key and must rerun cl /P.
+        case_c, work_c, src_c, hdr_c, cfg_c, args_c, opts_c = make_pp_case("flag")
+        cold_c = compile_pp(case_c, work_c, "cold.jsonl", args_c, cfg_c, opts_c)
+        warm_c = compile_pp(case_c, work_c, "warm.jsonl", args_c, cfg_c, opts_c)
+        flag_args_c = ["/nologo", "/c", "/Foout\\warm.obj", "/std:c++20", "/DPP_FLAG=2",
+                       "src/warm.cpp"]
+        miss_c = compile_pp(case_c, work_c, "flag.jsonl", flag_args_c, cfg_c, opts_c)
+        check("pp manifest flag change invalidates and reruns cl /P",
+              cold_c[0].returncode == 0 and warm_c[0].returncode == 0
+              and not warm_c[1] and bool(warm_c[2])
+              and warm_c[2][-1].get("route") == "cached_obj"
+              and miss_c[0].returncode == 0 and bool(miss_c[2])
+              and miss_c[2][-1].get("cache_hit") is False
+              and miss_c[2][-1].get("route") != "cached_obj"
+              and bool(cl_prep_calls(miss_c[1])),
+              (cold_c[0].stderr, warm_c[1], miss_c[0].stderr, miss_c[1], miss_c[2]))
+
+        # Tool content stamp change changes the manifest key and must rerun cl /P.
+        case_d, work_d, src_d, hdr_d, cfg_d, args_d, opts_d = make_pp_case("tool_stamp")
+        cold_d = compile_pp(case_d, work_d, "cold.jsonl", args_d, cfg_d, opts_d)
+        warm_d = compile_pp(case_d, work_d, "warm.jsonl", args_d, cfg_d, opts_d)
+        cl_tool_d = h.tools / "cl.py"
+        original_cl_tool = cl_tool_d.read_bytes()
+        miss_d = None
+        try:
+            cl_tool_d.write_bytes(original_cl_tool + b"\n# pp tool stamp change\n")
+            miss_d = compile_pp(case_d, work_d, "stamp.jsonl", args_d, cfg_d, opts_d)
+        finally:
+            cl_tool_d.write_bytes(original_cl_tool)
+        check("pp manifest tool-stamp change invalidates and reruns cl /P",
+              miss_d is not None
+              and cold_d[0].returncode == 0 and warm_d[0].returncode == 0
+              and not warm_d[1] and bool(warm_d[2])
+              and warm_d[2][-1].get("route") == "cached_obj"
+              and miss_d[0].returncode == 0 and bool(miss_d[2])
+              and miss_d[2][-1].get("cache_hit") is False
+              and miss_d[2][-1].get("route") != "cached_obj"
+              and bool(cl_prep_calls(miss_d[1])),
+              (cold_d[0].stderr, warm_d[1], miss_d[0].stderr, miss_d[1], miss_d[2]))
+
+        # Disable env bypasses the shortcut and runs the normal cl /P pipeline.
+        case_e, work_e, src_e, hdr_e, cfg_e, args_e, opts_e = make_pp_case("disable_env")
+        cold_e = compile_pp(case_e, work_e, "cold.jsonl", args_e, cfg_e, opts_e)
+        warm_e = compile_pp(case_e, work_e, "warm.jsonl", args_e, cfg_e, opts_e)
+        disable_e = compile_pp(case_e, work_e, "off.jsonl", args_e, cfg_e, opts_e,
+                               env_extra={"GPU2EXE_PP_CACHE": "0"})
+        disable_obj_e = compile_pp(case_e, work_e, "off_obj.jsonl", args_e, cfg_e, opts_e,
+                                   env_extra={"GPU2EXE_OBJ_CACHE": "0"})
+        check("pp manifest disable env bypasses shortcut and reruns cl /P",
+              cold_e[0].returncode == 0 and warm_e[0].returncode == 0
+              and not warm_e[1] and bool(warm_e[2])
+              and warm_e[2][-1].get("route") == "cached_obj"
+              and disable_e[0].returncode == 0 and bool(disable_e[2])
+              and disable_e[2][-1].get("cache_hit") is False
+              and disable_e[2][-1].get("route") != "cached_obj"
+              and bool(cl_prep_calls(disable_e[1]))
+              and disable_obj_e[0].returncode == 0 and bool(disable_obj_e[2])
+              and disable_obj_e[2][-1].get("cache_hit") is False
+              and disable_obj_e[2][-1].get("route") != "cached_obj"
+              and bool(cl_prep_calls(disable_obj_e[1])),
+              (cold_e[0].stderr, warm_e[1], disable_e[0].stderr, disable_e[1], disable_e[2],
+               disable_obj_e[0].stderr, disable_obj_e[1], disable_obj_e[2]))
 
         # --- 5. Parallel multi-source parity (jobs, batches, PCH, failures). ---
         def wipe_parallel(case_dir, keep_work=False):

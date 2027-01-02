@@ -35,7 +35,9 @@ static void print_help() {
         "from its own stem). CLI options and GPU2EXE/GPU2EXE_FRONT/GPU2EXE_FRONT_CPU/\n"
         "GPU2EXE_CL env vars override discovery. Set GPU2EXE_DRIVER=python to run the\n"
         "Python reference driver (compiler_driver.py) for parity/bisect;\n"
-        "GPU2EXE_DRIVER=native (the default) runs this driver.\n"
+        "GPU2EXE_DRIVER=native (the default) runs this driver. Set\n"
+        "GPU2EXE_PP_CACHE=0 or GPU2EXE_OBJ_CACHE=0 to bypass cached-object shortcuts\n"
+        "and force the normal cl /P pipeline.\n"
         "\n"
         "Reference implementation and full contract: scripts/compiler_driver.py and driver/DESIGN.md\n");
     std::fflush(stdout);

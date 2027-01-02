@@ -157,6 +157,12 @@ Existing Python driver env names (same precedence):
 - Temp: `TMPDIR`, `TEMP`, `TMP`
 - Object cache: `GPU2EXE_OBJ_CACHE`, `GPU2EXE_OBJ_CACHE_LIMIT_MB`,
   `GPU2EXE_OBJ_CACHE_LIMIT_BYTES`, `GPU2EXE_OBJ_CACHE_DIR`
+- Preprocess dependency manifest shortcut: `GPU2EXE_PP_CACHE`
+  (`0`/`false`/`off`/`no` disables cached-object shortcut hits so runs take the
+  normal `cl /P` pipeline; `GPU2EXE_PREPROCESS_CACHE` is an equivalent disable
+  alias). `GPU2EXE_PREPROCESS_CACHE_DIR` / `GPU2EXE_PP_CACHE_DIR` override the
+  manifest root; otherwise manifests live under
+  `<cache-base>/gpu2exe_preprocess_cache`.
 - Negative route cache: `GPU2EXE_ROUTE_CACHE` (`0`/`false`/`off`/`no` disables
   lookup and recording; enabled by default)
 - Direct-IR resident server: `GPU2EXE_SERVER` (`0`/`false`/`off`/`no`/`disable`
@@ -193,7 +199,12 @@ Implemented after main 6e272e9 landed (new files, covered by parity tests):
   cache-hit record) and adds a stat-keyed `.tool_hash_cache.json` sidecar so warm hits
   avoid re-hashing the 24 MB tool binaries and included headers. Key directory names,
   manifest fields (except `created_ns`), and object bytes are cross-compatible with the
-  Python driver in both directions.
+  Python driver in both directions. A stat/mtime/size-keyed dependency-manifest shortcut
+  under `<cache-base>/gpu2exe_preprocess_cache` restores a cached object straight from
+  a manifest lookup (source + tracked header stats, flags, INCLUDE env, mode and tool
+  stamp) before the content-keyed object cache path; any mismatch, missing dependency,
+  untracked dependency, corrupt manifest, object error or `GPU2EXE_PP_CACHE=0` removes
+  the manifest and falls back to the normal `cl /P` pipeline.
 - `parallel.h/.cpp`: `compile_many_parallel` port with the CPU thread pool, shared GPU
   queue and batch waves, batch failure matching/retry, memory slots, work-steal /
   CPU-steal worker, from-IR path, warm-cache prefetch, and PCH prepass + per-TU
@@ -300,7 +311,11 @@ normcased abs source, source sha256, kind, normalized flags, mode bits, sorted c
 list, INCLUDE env, tool fingerprint of front/gpu2exe/cl; manifest `deps` as
 `[path, mtime_ns, size, sha256]`; LRU eviction and `object.obj`/`manifest.json` layout).
 The sidecar `.tool_hash_cache.json` is an extra non-directory file inside the cache root;
-both drivers' eviction skips non-directory entries.
+both drivers' eviction skips non-directory entries. The native dependency-manifest
+shortcut stores one JSON manifest per stat key in `gpu2exe_preprocess_cache` with the
+tracked source/header `(path, mtime_ns, size)` list, `complete` flag, object entry key,
+size and include notes; it validates those stats plus key-encoded flags/env/tool
+fingerprint and never replaces the cross-driver object cache entry schema.
 
 ## 10. Parity and fake-tool tests
 

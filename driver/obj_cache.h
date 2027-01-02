@@ -44,6 +44,7 @@ private:
         bool hit = false;
         std::string object_path;
         std::vector<std::string> include_notes;
+        std::string manifest_path;
     };
 
     struct Dep {
@@ -54,11 +55,18 @@ private:
     };
 
     Hit lookup(const std::string& source, const std::string& kind);
+    Hit lookup_manifest(const std::string& source, const std::string& kind);
     bool restore(const Hit& hit, const std::string& obj_abs);
     std::vector<Dep> deps_from_pre(const std::string& pre_path, const std::string& source,
-                                   const std::string& include_log);
+                                   const std::string& include_log,
+                                   bool* all_resolved = nullptr);
+    void store_manifest_locked(const std::string& source, const std::string& kind,
+                               const std::string& obj_key, long long obj_size,
+                               const std::vector<Dep>& deps,
+                               const std::vector<std::string>& notes);
     void evict_locked();
     std::string hash_provider_hash(const std::string& path);
+    std::string manifest_key(const std::string& source, const std::string& kind) const;
 
     Options opts_;
     Tools tools_;
@@ -67,7 +75,10 @@ private:
     bool show_includes_ = false;
     long long limit_bytes_ = 0;
     bool enabled_ = false;
+    bool pp_enabled_ = false;
+    bool pp_env_disabled_ = false;
     std::string root_;
+    std::string pp_root_;
     std::string tool_fingerprint_;
     std::unique_ptr<BinaryHashCache> binary_;
 };

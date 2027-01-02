@@ -26,6 +26,8 @@ static const char* kObjCacheDirName = "gpu2exe_obj_cache";
 static const char* kObjCacheManifest = "manifest.json";
 static const char* kObjCacheObject = "object.obj";
 static const long long kObjCacheDefaultLimitMb = 2048;
+static const int kPpManifestVersion = 1;
+static const char* kPpCacheDirName = "gpu2exe_preprocess_cache";
 
 static std::mutex g_obj_cache_mutex;
 static std::atomic<unsigned long long> g_temp_seq{0};
@@ -50,11 +52,46 @@ static std::vector<std::string> show_includes_lines(const std::string& log) {
     return out;
 }
 
-static bool obj_cache_env_disabled() {
-    auto env = getenv_opt("GPU2EXE_OBJ_CACHE");
+static bool env_cache_disabled(const char* name) {
+    auto env = getenv_opt(name);
     if (!env.has_value()) return false;
     std::string low = lower_ascii(trim_copy(*env));
     return low == "0" || low == "false" || low == "off" || low == "no";
+}
+
+static bool obj_cache_env_disabled() {
+    return env_cache_disabled("GPU2EXE_OBJ_CACHE");
+}
+
+static bool pp_cache_env_disabled() {
+    return env_cache_disabled("GPU2EXE_PP_CACHE") ||
+           env_cache_disabled("GPU2EXE_PREPROCESS_CACHE");
+}
+
+static bool json_to_int64(const JsonValue& v, long long& out) {
+    if (v.is_int()) {
+        out = v.i;
+        return true;
+    }
+    if (v.type == JsonValue::Type::Double) {
+        out = static_cast<long long>(v.d);
+        return true;
+    }
+    if (v.is_bool()) {
+        out = v.b ? 1 : 0;
+        return true;
+    }
+    return false;
+}
+
+static bool is_hex64(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (char c : s) {
+        bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                   (c >= 'A' && c <= 'F');
+        if (!hex) return false;
+    }
+    return true;
 }
 
 static bool parse_float_strict(const std::string& raw, double& out) {
@@ -246,6 +283,7 @@ ObjectCacheHook::ObjectCacheHook(const Options& opts, const Tools& tools,
       show_includes_(show_includes) {
     limit_bytes_ = obj_cache_limit_bytes(opts_);
     enabled_ = opts_.obj_cache && !obj_cache_env_disabled() && limit_bytes_ > 0;
+    pp_env_disabled_ = pp_cache_env_disabled();
     std::string base;
     if (opts_.obj_cache_dir.has_value() && !opts_.obj_cache_dir->empty()) {
         base = *opts_.obj_cache_dir;
@@ -259,6 +297,20 @@ ObjectCacheHook::ObjectCacheHook(const Options& opts, const Tools& tools,
     } else {
         root_ = join_path(base, kObjCacheDirName);
     }
+    std::string pp_env_dir = getenv_str("GPU2EXE_PREPROCESS_CACHE_DIR");
+    if (pp_env_dir.empty()) pp_env_dir = getenv_str("GPU2EXE_PP_CACHE_DIR");
+    if (!pp_env_dir.empty()) {
+        if (starts_with(lower_ascii(basename(pp_env_dir)), kPpCacheDirName)) {
+            pp_root_ = pp_env_dir;
+        } else {
+            pp_root_ = join_path(pp_env_dir, kPpCacheDirName);
+        }
+    } else {
+        std::string pp_base = dirname(root_);
+        if (pp_base.empty()) pp_base = ".";
+        pp_root_ = join_path(pp_base, kPpCacheDirName);
+    }
+    pp_enabled_ = enabled_ && !pp_env_disabled_;
     binary_ = std::make_unique<BinaryHashCache>(join_path(root_, ".tool_hash_cache.json"));
     if (enabled_) {
         std::string fp;
@@ -286,6 +338,40 @@ std::string ObjectCacheHook::lookup_key(const std::string& source, const std::st
     h += normcase_path(absolute_path(source));
     h.push_back('\0');
     h += sha256_file_hex(source);
+    h.push_back('\0');
+    h += kind;
+    h.push_back('\0');
+    for (const std::string& flag : flags_) {
+        h += flag;
+        h.push_back('\0');
+    }
+    const char* mode = "pch=%d\ngpu_front=%d\ndirect_ir=%d\nnormalize_abi=%d\nshow_includes=%d\ncpu_o2=%d\n";
+    char mode_buf[256];
+    std::snprintf(mode_buf, sizeof(mode_buf), mode, opts_.pch ? 1 : 0, opts_.gpu_front ? 1 : 0,
+                  opts_.direct_ir ? 1 : 0, opts_.normalize_abi ? 1 : 0, show_includes_ ? 1 : 0,
+                  is_cpu_o2(source, opts_.cpu_o2) ? 1 : 0);
+    h += mode_buf;
+    std::vector<std::string> sorted_cpu = opts_.cpu_o2;
+    std::sort(sorted_cpu.begin(), sorted_cpu.end());
+    h += "cpu_o2_list=";
+    for (size_t i = 0; i < sorted_cpu.size(); ++i) {
+        if (i > 0) h.push_back('|');
+        h += sorted_cpu[i];
+    }
+    h.push_back('\0');
+    h += "include=";
+    h += getenv_str("INCLUDE");
+    h.push_back('\0');
+    h += "tools=";
+    h += tool_fingerprint_;
+    return sha256_hex(h);
+}
+
+std::string ObjectCacheHook::manifest_key(const std::string& source, const std::string& kind) const {
+    std::string h;
+    h += "ppv" + std::to_string(kPpManifestVersion);
+    h.push_back('\0');
+    h += normcase_path(absolute_path(source));
     h.push_back('\0');
     h += kind;
     h.push_back('\0');
@@ -351,11 +437,34 @@ static std::optional<RawDep> resolve_dep_path(const std::string& raw_path,
     return std::nullopt;
 }
 
+static bool path_refers_to_source(const std::string& raw_path, const std::string& source,
+                                  const std::vector<std::string>& include_dirs,
+                                  const std::string& cwd) {
+    if (raw_path.empty()) return false;
+    std::string clean = replace_all(raw_path, "\\\\", "\\");
+    std::vector<std::string> candidates;
+    if (is_abs_path(clean)) candidates.push_back(clean);
+    if (!is_abs_path(clean)) {
+        candidates.push_back(join_path(cwd, clean));
+        for (const std::string& inc : include_dirs) candidates.push_back(join_path(inc, clean));
+        candidates.push_back(join_path(dirname(absolute_path(source)), clean));
+    }
+    std::string source_abs = normcase_path(absolute_path(source));
+    for (const std::string& candidate : candidates) {
+        if (normcase_path(absolute_path(candidate)) == source_abs) return true;
+    }
+    return false;
+}
+
 std::vector<ObjectCacheHook::Dep> ObjectCacheHook::deps_from_pre(const std::string& pre_path,
                                                                   const std::string& source,
-                                                                  const std::string& include_log) {
+                                                                  const std::string& include_log,
+                                                                  bool* all_resolved) {
     std::map<std::string, Dep> deps;
+    bool complete = true;
+    std::string cwd = current_dir();
     auto data = read_file_bytes(pre_path);
+    if (!data) complete = false;
     if (data) {
         const std::string& text = *data;
         size_t start = 0;
@@ -369,8 +478,13 @@ std::vector<ObjectCacheHook::Dep> ObjectCacheHook::deps_from_pre(const std::stri
             size_t q2 = raw.rfind('"');
             if (q1 == std::string::npos || q2 == std::string::npos || q2 <= q1) continue;
             std::string path = raw.substr(q1 + 1, q2 - q1 - 1);
-            auto dep = resolve_dep_path(path, source, include_dirs_, current_dir());
-            if (!dep) continue;
+            auto dep = resolve_dep_path(path, source, include_dirs_, cwd);
+            if (!dep) {
+                if (path.empty() || !path_refers_to_source(path, source, include_dirs_, cwd)) {
+                    complete = false;
+                }
+                continue;
+            }
             Dep d;
             d.path = dep->path;
             d.mtime_ns = dep->mtime_ns;
@@ -383,8 +497,13 @@ std::vector<ObjectCacheHook::Dep> ObjectCacheHook::deps_from_pre(const std::stri
         size_t pos = low.find("including file:");
         if (pos == std::string::npos) continue;
         std::string path = trim_copy(raw_line.substr(pos + std::string("including file:").size()));
-        auto dep = resolve_dep_path(path, source, include_dirs_, current_dir());
-        if (!dep) continue;
+        auto dep = resolve_dep_path(path, source, include_dirs_, cwd);
+        if (!dep) {
+            if (path.empty() || !path_refers_to_source(path, source, include_dirs_, cwd)) {
+                complete = false;
+            }
+            continue;
+        }
         Dep d;
         d.path = dep->path;
         d.mtime_ns = dep->mtime_ns;
@@ -397,6 +516,7 @@ std::vector<ObjectCacheHook::Dep> ObjectCacheHook::deps_from_pre(const std::stri
         kv.second.sha256 = hash_provider_hash(kv.second.path);
         out.push_back(kv.second);
     }
+    if (all_resolved) *all_resolved = complete;
     return out;
 }
 
@@ -481,6 +601,151 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup(const std::string& source,
     return hit;
 }
 
+ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
+                                                     const std::string& kind) {
+    Hit miss;
+    if (!pp_enabled_) return miss;
+    std::string mkey = manifest_key(source, kind);
+    std::string manifest_path = join_path(pp_root_, mkey + ".json");
+    std::string source_abs = absolute_path(source);
+    std::string source_norm = normcase_path(source_abs);
+    std::lock_guard<std::mutex> lock(g_obj_cache_mutex);
+    auto manifest_data = read_file_bytes(manifest_path);
+    if (!manifest_data) return miss;
+    auto invalid = [&]() {
+        remove_file(manifest_path);
+        return miss;
+    };
+    auto parsed = JsonValue::parse(*manifest_data);
+    if (!parsed || !parsed->is_object()) return invalid();
+    const JsonValue& manifest = *parsed;
+    const JsonValue* version = manifest.get("version");
+    long long vnum = 0;
+    if (!version || !json_to_int64(*version, vnum) || vnum != kPpManifestVersion) {
+        return invalid();
+    }
+    const JsonValue* key_field = manifest.get("key");
+    if (!key_field || !key_field->is_string() || key_field->s != mkey) return invalid();
+    const JsonValue* tool_field = manifest.get("tool_fingerprint");
+    if (!tool_field || !tool_field->is_string() || tool_field->s != tool_fingerprint_) {
+        return invalid();
+    }
+    const JsonValue* complete_field = manifest.get("complete");
+    if (!complete_field || !complete_field->is_bool() || !complete_field->b) return invalid();
+    const JsonValue* entry_field = manifest.get("entry");
+    if (!entry_field || !entry_field->is_string() || !is_hex64(entry_field->s)) {
+        return invalid();
+    }
+    const JsonValue* source_field = manifest.get("source");
+    if (!source_field || !source_field->is_array() || source_field->arr.size() != 3) {
+        return invalid();
+    }
+    const JsonValue& src = source_field->arr;
+    if (!src[0].is_string() || !is_abs_path(src[0].s)) return invalid();
+    if (normcase_path(src[0].s) != source_norm) return invalid();
+    long long src_mtime = 0;
+    long long src_size = 0;
+    if (!json_to_int64(src[1], src_mtime) || !json_to_int64(src[2], src_size)) {
+        return invalid();
+    }
+    FileStat sst = stat_file(source_abs);
+    if (!sst.ok || sst.is_dir || sst.mtime_ns != src_mtime || sst.size != src_size) {
+        return invalid();
+    }
+    const JsonValue* deps = manifest.get("deps");
+    if (!deps || !deps->is_array()) return invalid();
+    for (const JsonValue& dep : deps->arr) {
+        if (!dep.is_array() || dep.arr.size() != 3) return invalid();
+        if (!dep.arr[0].is_string() || !is_abs_path(dep.arr[0].s)) return invalid();
+        long long dep_mtime = 0;
+        long long dep_size = 0;
+        if (!json_to_int64(dep.arr[1], dep_mtime) || !json_to_int64(dep.arr[2], dep_size)) {
+            return invalid();
+        }
+        FileStat dst = stat_file(dep.arr[0].s);
+        if (!dst.ok || dst.is_dir || dst.mtime_ns != dep_mtime || dst.size != dep_size) {
+            return invalid();
+        }
+    }
+    const JsonValue* size_field = manifest.get("size");
+    long long expected_size = -1;
+    if (!size_field || !json_to_int64(*size_field, expected_size) || expected_size <= 0) {
+        return invalid();
+    }
+    std::string entry_dir = join_path(root_, entry_field->s);
+    std::string object_path = join_path(entry_dir, kObjCacheObject);
+    FileStat ost = stat_file(object_path);
+    if (!ost.ok || ost.is_dir || ost.size <= 0 || ost.size != expected_size) {
+        return invalid();
+    }
+    std::vector<std::string> notes;
+    const JsonValue* notes_field = manifest.get("include_notes");
+    if (notes_field) {
+        if (!notes_field->is_array()) return invalid();
+        for (const JsonValue& n : notes_field->arr) {
+            if (!n.is_string()) return invalid();
+            notes.push_back(n.s);
+        }
+    }
+    Hit hit;
+    hit.hit = true;
+    hit.object_path = object_path;
+    hit.include_notes = std::move(notes);
+    hit.manifest_path = manifest_path;
+    return hit;
+}
+
+void ObjectCacheHook::store_manifest_locked(const std::string& source, const std::string& kind,
+                                            const std::string& obj_key, long long obj_size,
+                                            const std::vector<Dep>& deps,
+                                            const std::vector<std::string>& notes) {
+    if (!pp_enabled_) return;
+    std::string source_abs = absolute_path(source);
+    FileStat sst = stat_file(source_abs);
+    if (!sst.ok || sst.is_dir) return;
+    std::string mkey = manifest_key(source, kind);
+    JsonValue manifest = JsonValue::make_object();
+    manifest.set("version", JsonValue::make_int(kPpManifestVersion));
+    manifest.set("key", JsonValue::make_string(mkey));
+    manifest.set("entry", JsonValue::make_string(obj_key));
+    manifest.set("complete", JsonValue::make_bool(true));
+    manifest.set("tool_fingerprint", JsonValue::make_string(tool_fingerprint_));
+    JsonValue src = JsonValue::make_array();
+    src.push(JsonValue::make_string(source_abs));
+    src.push(JsonValue::make_int(sst.mtime_ns));
+    src.push(JsonValue::make_int(sst.size));
+    manifest.set("source", std::move(src));
+    JsonValue deps_json = JsonValue::make_array();
+    for (const Dep& dep : deps) {
+        JsonValue d = JsonValue::make_array();
+        d.push(JsonValue::make_string(dep.path));
+        d.push(JsonValue::make_int(dep.mtime_ns));
+        d.push(JsonValue::make_int(dep.size));
+        deps_json.push(std::move(d));
+    }
+    manifest.set("deps", std::move(deps_json));
+    manifest.set("size", JsonValue::make_int(obj_size));
+    JsonValue notes_json = JsonValue::make_array();
+    for (const std::string& note : notes) notes_json.push(JsonValue::make_string(note));
+    manifest.set("include_notes", std::move(notes_json));
+    manifest.set("created_ns", JsonValue::make_int(time_ns()));
+    create_dirs(pp_root_);
+    unsigned long long seq = g_temp_seq.fetch_add(1);
+    std::string tmp = join_path(
+        pp_root_, ".m" + std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) + "." +
+                       std::to_string(seq) + ".tmp");
+    if (!write_file_bytes(tmp, manifest.dump(true))) {
+        remove_file(tmp);
+        return;
+    }
+    std::string dst_path = join_path(pp_root_, mkey + ".json");
+    std::wstring wtmp = wide_path(tmp);
+    std::wstring wdst = wide_path(dst_path);
+    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        remove_file(tmp);
+    }
+}
+
 bool ObjectCacheHook::restore(const Hit& hit, const std::string& obj_abs) {
     if (!hit.hit) return false;
     std::string out_dir = dirname(obj_abs);
@@ -519,6 +784,22 @@ ObjCacheHit ObjectCacheHook::lookup_restore(const std::string& source, const std
     (void)show_includes;
     ObjCacheHit out;
     if (!enabled_) return out;
+    if (pp_env_disabled_) return out;
+    if (pp_enabled_) {
+        Hit hit = lookup_manifest(source, kind);
+        if (hit.hit) {
+            if (restore(hit, obj_abs)) {
+                touch_dir_mtime(dirname(hit.object_path));
+                out.hit = true;
+                out.include_notes = hit.include_notes;
+                return out;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_obj_cache_mutex);
+                remove_file(hit.manifest_path);
+            }
+        }
+    }
     Hit hit = lookup(source, kind);
     if (!hit.hit) return out;
     if (!restore(hit, obj_abs)) return out;
@@ -541,8 +822,10 @@ void ObjectCacheHook::store(const std::string& source, const std::string& kind,
     std::string key = lookup_key(source, kind);
     std::string source_sha = sha256_file_hex(source);
     std::string pre_sha = sha256_file_hex(pre_path);
-    std::vector<Dep> deps = pre_sha.empty() ? std::vector<Dep>{}
-                                            : deps_from_pre(pre_path, source, include_log);
+    bool deps_complete = false;
+    std::vector<Dep> deps = pre_sha.empty()
+                                ? std::vector<Dep>{}
+                                : deps_from_pre(pre_path, source, include_log, &deps_complete);
     std::vector<std::string> notes;
     if (!include_log.empty()) notes = show_includes_lines(include_log);
     std::string full_src;
@@ -618,7 +901,12 @@ void ObjectCacheHook::store(const std::string& source, const std::string& kind,
     }
     if (file_exists(tmp_obj)) remove_file(tmp_obj);
     if (file_exists(tmp_manifest)) remove_file(tmp_manifest);
-    if (ok) evict_locked();
+    if (ok) {
+        evict_locked();
+        if (!pre_sha.empty() && deps_complete && file_exists(object_path)) {
+            store_manifest_locked(source, kind, key, obj_size, deps, notes);
+        }
+    }
 }
 
 void ObjectCacheHook::evict_locked() {
