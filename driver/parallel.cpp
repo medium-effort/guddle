@@ -32,6 +32,7 @@
 #include "depfile.h"
 #include "route_cache.h"
 #include "state.h"
+#include "steal_policy.h"
 #include "tool_env.h"
 #include "util.h"
 
@@ -99,6 +100,7 @@ struct Item {
     long long source_bytes = 0;
     long long tu_bytes = 0;
     bool stealable = false;
+    bool direct_ir_steal = false;
     bool steal_retry = false;
 
     bool preprocess_done = false;
@@ -810,8 +812,8 @@ private:
         }
     }
 
-    std::function<void()> make_cpu_wrapper(std::function<void()> fn) {
-        return [this, fn]() {
+    std::function<void()> make_cpu_wrapper(std::function<void()> fn, bool counts_front = true) {
+        return [this, fn, counts_front]() {
             try {
                 fn();
             } catch (const std::exception& exc) {
@@ -822,6 +824,7 @@ private:
             {
                 std::lock_guard<std::mutex> lock(cond_mu_);
                 cpu_ -= 1;
+                if (counts_front) front_cpu_ -= 1;
                 cond_cv_.notify_all();
             }
         };
@@ -831,13 +834,15 @@ private:
         {
             std::lock_guard<std::mutex> lock(cond_mu_);
             cpu_ += 1;
+            front_cpu_ += 1;
         }
         try {
-            pool_->submit(make_cpu_wrapper(std::move(fn)));
+            pool_->submit(make_cpu_wrapper(std::move(fn), true));
         } catch (...) {
             {
                 std::lock_guard<std::mutex> lock(cond_mu_);
                 cpu_ -= 1;
+                front_cpu_ -= 1;
                 cond_cv_.notify_all();
             }
             throw;
@@ -852,12 +857,11 @@ private:
             if (!item->c.empty()) max_bytes = std::max(max_bytes, safe_file_size(item->c));
             if (!item->bundle.empty()) max_bytes = std::max(max_bytes, safe_file_size(item->bundle));
             item->tu_bytes = max_bytes;
-            if (!item->steal_retry && tools_.cl.has_value() && !opts_.direct_ir &&
-                item->tu_bytes >= opts_.steal_min_bytes) {
-                item->stealable = true;
-            } else {
-                item->stealable = false;
-            }
+            const StealEligibility elig = compute_steal_eligibility(
+                opts_.direct_ir, item->kind, item->mode, item->source_bytes, item->tu_bytes,
+                opts_.steal_min_bytes, item->steal_retry, tools_.cl.has_value());
+            item->stealable = elig.stealable;
+            item->direct_ir_steal = elig.direct_ir_steal;
         }
         {
             std::lock_guard<std::mutex> lock(cond_mu_);
@@ -1293,6 +1297,7 @@ private:
     void requeue_gpu_after_steal(std::shared_ptr<Item> item) {
         item->steal_retry = true;
         item->stealable = false;
+        item->direct_ir_steal = false;
         std::lock_guard<std::mutex> lock(cond_mu_);
         gpu_ += 1;
         gpu_queue_.push_back(item);
@@ -1346,9 +1351,15 @@ private:
         double elapsed = round3(perf_counter() - started);
         double cl_seconds = round3(result.seconds);
         if (result.rc == 0 && cc.ok) {
-            record.set("route", JsonValue::make_string("cpu_steal"));
+            const bool direct_ir_fallback = opts_.direct_ir && item->kind == "cpp";
+            record.set("route", JsonValue::make_string(direct_ir_fallback
+                                                           ? "cpu_steal_directir_fallback"
+                                                           : "cpu_steal"));
             record.set("status", JsonValue::make_string("CPU_STEAL"));
             record.set("reason", JsonValue::make_string("work_steal"));
+            if (direct_ir_fallback) {
+                record.set("fallback_from", JsonValue::make_string("direct_ir"));
+            }
             record.set("tu_bytes", JsonValue::make_int(item->tu_bytes));
             record.set("seconds",
                        make_seconds_json({{"total", JsonValue::make_number(elapsed)},
@@ -2114,7 +2125,7 @@ private:
                 if (gpu_queue_.empty() && stop_) return;
                 bool all_stealable = true;
                 for (const auto& it : gpu_queue_) {
-                    if (!it->stealable) {
+                    if (!is_steal_ready(it->stealable, it->direct_ir_steal, front_cpu_)) {
                         all_stealable = false;
                         break;
                     }
@@ -2125,7 +2136,7 @@ private:
                            perf_counter() < deadline) {
                         bool still_all = true;
                         for (const auto& it : gpu_queue_) {
-                            if (!it->stealable) {
+                            if (!is_steal_ready(it->stealable, it->direct_ir_steal, front_cpu_)) {
                                 still_all = false;
                                 break;
                             }
@@ -2157,7 +2168,10 @@ private:
                         int best_idx = -1;
                         long long best_bytes = 0;
                         for (size_t i = 0; i < gpu_queue_.size(); ++i) {
-                            if (!gpu_queue_[i]->stealable) continue;
+                            if (!is_steal_ready(gpu_queue_[i]->stealable,
+                                                gpu_queue_[i]->direct_ir_steal, front_cpu_)) {
+                                continue;
+                            }
                             long long bytes = gpu_queue_[i]->tu_bytes;
                             if (best_idx < 0 || bytes > best_bytes) {
                                 best_idx = static_cast<int>(i);
@@ -2176,7 +2190,7 @@ private:
                     cond_cv_.wait_for(lock, std::chrono::milliseconds(50));
                 }
             }
-            auto wrapped = make_cpu_wrapper([this, item]() { compile_steal_task(item); });
+            auto wrapped = make_cpu_wrapper([this, item]() { compile_steal_task(item); }, false);
             try {
                 pool_->submit(wrapped);
             } catch (...) {
@@ -2186,6 +2200,7 @@ private:
                     cpu_ -= 1;
                     gpu_ += 1;
                     item->stealable = false;
+                    item->direct_ir_steal = false;
                     gpu_queue_.push_back(item);
                     cond_cv_.notify_all();
                 }
@@ -2567,6 +2582,7 @@ private:
     std::mutex cond_mu_;
     std::condition_variable cond_cv_;
     int cpu_ = 0;
+    int front_cpu_ = 0;
     int gpu_ = 0;
     bool stop_ = false;
     std::deque<std::shared_ptr<Item>> gpu_queue_;

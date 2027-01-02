@@ -630,7 +630,7 @@ int print_summary(const std::string& state_file, bool verbose, std::ostream& out
     long long gpu_dir = counts["gpu_direct_ir"];
     long long gpu_total = gpu_c + gpu_cpp + gpu_dir;
     long long cpu_o2 = counts["cpu_o2"];
-    long long cpu_steal = counts["cpu_steal"];
+    long long cpu_steal = counts["cpu_steal"] + counts["cpu_steal_directir_fallback"];
     long long cached = counts["cached_obj"];
     long long fallback = counts["msvc_fallback"];
     long long failed = counts["failed"];
@@ -682,6 +682,11 @@ int print_summary(const std::string& state_file, bool verbose, std::ostream& out
     auto o2_tus = collect_tus("cpu_o2");
     if (!o2_tus.empty()) out << "  CPU-O2 TUs: " << join_names(o2_tus) << "\n";
     auto steal_tus = collect_tus("cpu_steal");
+    auto steal_dir_tus = collect_tus("cpu_steal_directir_fallback");
+    if (!steal_dir_tus.empty()) {
+        steal_tus.insert(steal_tus.end(), steal_dir_tus.begin(), steal_dir_tus.end());
+        std::sort(steal_tus.begin(), steal_tus.end());
+    }
     if (!steal_tus.empty()) out << "  CPU-steal TUs: " << join_names(steal_tus) << "\n";
     auto cached_tus = collect_tus("cached_obj");
     if (!cached_tus.empty()) out << "  cached TUs: " << join_names(cached_tus) << "\n";
