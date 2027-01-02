@@ -30,7 +30,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-# Prefer the shared repository root for caches and temp (worktrees live under .agents).
+# Prefer the shared repository root for caches and temp across git worktrees.
 $repoRoot = $root
 try {
     $commonGitOut = & git -C $root rev-parse --path-format=absolute --git-common-dir 2>$null

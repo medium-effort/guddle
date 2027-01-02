@@ -144,7 +144,7 @@ profile instrumentation for future regressions. Keep the hardened fake-log write
 2. Run the 4-TU real PCH cold scenario (two clusters, `--pch --jobs 2 --no-obj-cache`,
    cache cleared before each trial) 5-7 trials with `GPU2EXE_DRIVER_PROFILE_PCH=1` under
    `scripts/perf_guard.ps1`, capturing stderr profile lines and wall time. Use a small
-   scratch script in `.agents/scratch` (not tracked) or the existing debug runner.
+   scratch script (not tracked) or the existing debug runner.
 3. Read the profile:
    - `pch_emit` lines: confirm `workers=2`; compare the two `pch_emit seconds` values and
      their absolute `t=` stamps to verify overlap. If workers=1, check `mem_budget_mb`

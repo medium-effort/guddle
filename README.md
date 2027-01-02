@@ -182,7 +182,6 @@ The package includes the manifest role artifacts (`build\gpu2exe.exe`, `build\gp
 - `scripts/` - build, Python reference driver, packaging, toolchain layout
 - `tests/win64/` — Windows tests
 - `include/`, `mingw/` — headers used by self-install and compilation
-- `.agents/` — agent/worktree metadata (not part of the shipped product)
 
 ## 13. Naming and fork status
 
