@@ -54,6 +54,8 @@ enum class Var : unsigned {
     DRIVER_PROFILE,
     DRIVER_PROFILE_PCH,
     DRIVER_PROFILE_MEM,
+    FRONT_PROFILE,
+    FRONT_PROFILE_FILE,
     SCCACHE,
     VERSION,
     INLINE,
@@ -224,6 +226,12 @@ inline constexpr const char* kLegacy_DRIVER_PROFILE_PCH[] = {
 inline constexpr const char* kLegacy_DRIVER_PROFILE_MEM[] = {
     "GPU2EXE_DRIVER_PROFILE_MEM",
 };
+inline constexpr const char* kLegacy_FRONT_PROFILE[] = {
+    "GPU2EXE_FRONT_PROFILE",
+};
+inline constexpr const char* kLegacy_FRONT_PROFILE_FILE[] = {
+    "GPU2EXE_FRONT_PROFILE_FILE",
+};
 inline constexpr const char* kLegacy_SCCACHE[] = {
     "GPU2EXE_SCCACHE",
 };
@@ -343,6 +351,8 @@ inline constexpr VarInfo kVarInfos[] = {
     {Var::DRIVER_PROFILE, "DRIVER_PROFILE", "bool", "client", true, "false", true, false, kLegacy_DRIVER_PROFILE, 1, "Enable driver profiling output."},
     {Var::DRIVER_PROFILE_PCH, "DRIVER_PROFILE_PCH", "bool", "client", true, "false", true, false, kLegacy_DRIVER_PROFILE_PCH, 1, "Enable PCH driver profiling output."},
     {Var::DRIVER_PROFILE_MEM, "DRIVER_PROFILE_MEM", "bool", "client", true, "false", true, false, kLegacy_DRIVER_PROFILE_MEM, 1, "Enable memory admission profiling output."},
+    {Var::FRONT_PROFILE, "FRONT_PROFILE", "bool", "client", true, "false", true, false, kLegacy_FRONT_PROFILE, 1, "Enable Phase 0 front-end and driver process timing output."},
+    {Var::FRONT_PROFILE_FILE, "FRONT_PROFILE_FILE", "path", "client", false, nullptr, true, false, kLegacy_FRONT_PROFILE_FILE, 1, "Optional append file for front phase timing lines (stderr when unset)."},
     {Var::SCCACHE, "SCCACHE", "string", "startup", false, nullptr, false, false, kLegacy_SCCACHE, 1, "Optional sccache wrapper enable flag or executable path."},
     {Var::VERSION, "VERSION", "string", "startup", false, nullptr, false, false, kLegacy_VERSION, 1, "Build version string override."},
     {Var::INLINE, "INLINE", "string", "client", false, nullptr, true, true, kLegacy_INLINE, 1, "Inline-call optimizer limit override."},

@@ -64,6 +64,14 @@ def main():
           "GPU2EXE_EXE" not in forwarded
           and "GPU2EXE_ROOT" not in forwarded
           and "GPU2EXE_TOOL_NAME" not in forwarded)
+    check("front profile env is registered and forwarded",
+          contract["vars"]["FRONT_PROFILE"]["type"] == "bool"
+          and contract["vars"]["FRONT_PROFILE"]["default"] is False
+          and contract["vars"]["FRONT_PROFILE_FILE"]["type"] == "path"
+          and "GPU2EXE_FRONT_PROFILE" in forwarded
+          and "GPU2EXE_FRONT_PROFILE_FILE" in forwarded
+          and tool_env.get_bool("FRONT_PROFILE", {"GPU2EXE_FRONT_PROFILE": "1"})
+          and not tool_env.get_bool("FRONT_PROFILE", {}))
     check("tool env names include legacy names but no fixed OS vars",
           "GPUCC_TRACE" in tool_env.tool_env_names()
           and "GPU2EXE_ROOT" in tool_env.tool_env_names()
@@ -85,7 +93,7 @@ def main():
     forbidden = []
     scan = []
     for sub, exts in (("driver", (".cpp", ".h")), ("src", (".cu", ".cuh", ".cpp", ".hpp")),
-                      ("scripts", (".py", ".ps1")), ("cxx", (".ps1",))):
+                      ("scripts", (".py", ".ps1")), ("cxx", (".ps1", ".cu", ".cuh"))):
         for path in sorted((ROOT / sub).rglob("*")):
             if path.suffix not in exts or not path.is_file():
                 continue

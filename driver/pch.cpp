@@ -570,7 +570,7 @@ PchBuildOutcome CachedPchEmitter::emit(const std::string& prefix_bytes,
             cmd.push_back("--emit-pch");
             cmd.push_back(tmp_pch);
             cmd.push_back(prefix_path);
-            result = run_tool(cmd, *opts.front_timeout);
+            result = run_tool(cmd, *opts.front_timeout, "front");
             have_result = true;
             bool good = pch_cache_file_valid(tmp_pch);
             if (result.rc == 0 && !result.timed_out && good) {

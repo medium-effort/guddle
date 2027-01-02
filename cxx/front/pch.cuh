@@ -119,7 +119,7 @@ struct Header {
     size_t off_inst = 0, off_memo = 0, off_node = 0, off_sel = 0, off_selargs = 0;
 };
 
-static bool parse_header(const std::string& buf, Header& h, std::string& err) {
+static bool parse_header(const std::string& buf, Header& h, std::string& err, double* hash_ms = nullptr) {
     if (buf.size() < 160 || memcmp(buf.data(), MAGIC, 8) != 0) { err = "not a GXPCH001 snapshot"; return false; }
     Cur c{ (const u8*)buf.data() + 8, buf.size() - 8 };
     u32 version = 0, endian = 0;
@@ -145,7 +145,10 @@ static bool parse_header(const std::string& buf, Header& h, std::string& err) {
     }
     if (!c.need((size_t)payload_size) || payload_size != c.n - c.at) { err = "PCH payload size mismatch"; return false; }
     const char* payload = (const char*)c.p + c.at;
-    if (hash_payload(payload, (size_t)payload_size) != payload_hash) { err = "PCH payload checksum mismatch"; return false; }
+    const double hash_t0 = hash_ms ? front_profile_clock_ms() : 0.0;
+    const u64 got_hash = hash_payload(payload, (size_t)payload_size);
+    if (hash_ms) *hash_ms += front_profile_clock_ms() - hash_t0;
+    if (got_hash != payload_hash) { err = "PCH payload checksum mismatch"; return false; }
     h.payload = (const u8*)payload;
     h.payload_size = (size_t)payload_size;
     if (h.saved_ntok < 1 || h.saved_ntok >= (1u << 26) || h.prefix_len != h.lex.pos) { err = "invalid PCH prefix state"; return false; }
@@ -269,13 +272,31 @@ inline bool pch_emit(Front& f, const char* pch_path, const char* in_path) {
 
 inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     if (!f.m.cpu) { fprintf(stderr, "PCH: --use-pch requires --cpu\n"); return false; }
+    double timer = f.prof.begin();
     std::string pbuf;
     if (!pch_io::read_file(pch_path, pbuf)) { fprintf(stderr, "PCH: cannot read %s\n", pch_path); return false; }
+    f.prof.end(timer, f.prof.pch_read_ms);
+    f.prof.pch_bytes = pbuf.size();
+    timer = f.prof.begin();
     pch_io::Header h;
     std::string err;
-    if (!pch_io::parse_header(pbuf, h, err)) { fprintf(stderr, "PCH: %s\n", err.c_str()); return false; }
+    double hash_ms = 0.0;
+    const bool parsed = pch_io::parse_header(pbuf, h, err, f.prof.enabled ? &hash_ms : nullptr);
+    if (f.prof.enabled) {
+        const double header_total = front_profile_clock_ms() - timer;
+        f.prof.pch_checksum_ms += hash_ms;
+        if (header_total > hash_ms) f.prof.pch_header_ms += header_total - hash_ms;
+    }
+    if (!parsed) { fprintf(stderr, "PCH: %s\n", err.c_str()); return false; }
+    f.prof.pch_prefix_bytes = h.prefix_len;
+    f.prof.pch_tokens = h.saved_ntok;
+    f.prof.pch_entities = h.cnts[C_ENT];
+    f.prof.pch_used = 1;
     f.text.clear();
+    timer = f.prof.begin();
     if (!f.read_into_text(in_path)) return false;
+    f.prof.end(timer, f.prof.pch_input_read_ms);
+    timer = f.prof.begin();
     std::string input = f.text;
     if (input.size() > (size_t)UINT32_MAX) { fprintf(stderr, "PCH: input source is too large\n"); return false; }
     const u32 input_bits = Front::stop_markers(input);
@@ -311,11 +332,14 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     Front::append_source_tail(f.text, h.stop_bits | input_bits);
     Front::blank_raise_handler(f.text);
     if (f.text.size() > (size_t)UINT32_MAX) { fprintf(stderr, "PCH: input source is too large\n"); return false; }
+    f.prof.end(timer, f.prof.pch_prefix_prep_ms);
     const u32 final_nsrc = (u32)f.text.size();
     const u32 prefix_at32 = (u32)prefix_at;
     f.h = Db{};
     f.d = nullptr;
+    timer = f.prof.begin();
     f.allocate_db(final_nsrc);
+    f.prof.end(timer, f.prof.pch_allocate_db_ms);
     if (h.cnts[C_ENT] > f.h.cap_ent || h.cnts[C_TPAR] > f.h.cap_tpar || h.cnts[C_PAR] > f.h.cap_par ||
         h.cnts[C_TYPE] > f.h.cap_type || h.cnts[C_LIST] > f.h.cap_list || h.cnts[C_INST] > f.h.cap_inst ||
         h.cnts[C_MEMO] > f.h.cap_memo || h.cnts[C_NODE] > f.h.cap_node) {
@@ -327,6 +351,7 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
         fprintf(stderr, "PCH: entity count exceeds name hash table capacity\n");
         return false;
     }
+    timer = f.prof.begin();
     for (u32 i = 0; i < C_N; i++) f.set(i, h.cnts[i]);
     auto copy_to = [&](void* dst, size_t off, size_t bytes) { if (bytes) memcpy(dst, h.payload + off, bytes); };
     copy_to(f.h.ent, h.off_ent, (size_t)h.cnts[C_ENT] * sizeof(Ent));
@@ -339,6 +364,7 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     copy_to(f.h.node, h.off_node, (size_t)h.cnts[C_NODE] * sizeof(Node));
     copy_to(f.h.sel, h.off_sel, (size_t)h.cnts[C_TYPE] * sizeof(u32));
     copy_to(f.h.selargs, h.off_selargs, (size_t)h.cnts[C_TYPE] * sizeof(u32));
+    f.prof.end(timer, f.prof.pch_copy_tables_ms);
     // Rebuild the name hash table deterministically from entity records.
     auto rebuild_names = [&](u32 nent) -> bool {
         memset(f.h.names, 0, (size_t)name_slots * sizeof(u32));
@@ -357,13 +383,16 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
         }
         return true;
     };
+    timer = f.prof.begin();
     if (!rebuild_names(h.cnts[C_ENT])) return false;
+    f.prof.end(timer, f.prof.pch_rebuild_names_ms);
     f.items = h.items;
     // Decode the prefix tokens directly into the new token arena.
     if (prefix_end > (size_t)final_nsrc) { fprintf(stderr, "PCH: prefix does not fit source\n"); return false; }
     const u64 token_cap64 = (u64)h.saved_ntok + (u64)(final_nsrc - (u32)prefix_end) + 2ull;
     if (token_cap64 > (u64)UINT32_MAX) { fprintf(stderr, "PCH: token buffer size overflow\n"); return false; }
     const u32 token_cap = (u32)token_cap64;
+    timer = f.prof.begin();
     f.h.tok = f.m.alloc<Tok>(token_cap);
     const u8* tp = h.payload + h.off_tok;
     const u8* te = tp + (size_t)h.tok_bytes;
@@ -396,6 +425,8 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
         f.h.tok[i] = t;
     }
     if (tp != te) { fprintf(stderr, "PCH: token stream size mismatch\n"); return false; }
+    f.prof.end(timer, f.prof.pch_token_decode_ms);
+    timer = f.prof.begin();
     // Lex the suffix plus synthetic tail starting at the saved lexer state.
     LexState st = h.lex;
     if (prefix_at32 > UINT32_MAX - st.pos || prefix_at32 > UINT32_MAX - st.end || (st.attr && prefix_at32 > UINT32_MAX - st.attr)) {
@@ -428,6 +459,8 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     z.off = final_nsrc;
     f.h.tok[new_ntok] = z;
     f.lex_end = end2;
+    f.prof.end(timer, f.prof.pch_suffix_lex_ms);
+    timer = f.prof.begin();
     // Linear bracket pass for prefix + suffix + tail (equivalent to brackets()).
     std::vector<u32> stack;
     bool bad = false;
@@ -443,12 +476,16 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
         } else t.encl = stack.empty() ? 0 : stack.back();
     }
     if (!bad && !stack.empty()) { bad = true; f.set(C_ERR, stack.back()); }
+    f.prof.end(timer, f.prof.pch_brackets_ms);
     if (bad) { f.ok("this bracket has no partner"); fprintf(stderr, "PCH: bracket pass failed\n"); return false; }
+    timer = f.prof.begin();
     f.record_decl_waves = true;
     const bool dec_ok = f.declarations(h.saved_ntok);
     f.record_decl_waves = false;
     const std::vector<DeclSeg> suf_segs = f.decl_segs;
+    f.prof.end(timer, f.prof.pch_declarations_ms);
     if (!dec_ok) { fprintf(stderr, "PCH: suffix declarations failed\n"); return false; }
+    timer = f.prof.begin();
     // Put entities back into the same wave order as a non-PCH parse of prefix + suffix:
     // global wave (prefix, suffix), namespace wave 2 (prefix, suffix), ..., then lambdas.
     {
@@ -498,6 +535,7 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
             f.m.put(f.d, &f.h, 1);
         }
     }
+    f.prof.end(timer, f.prof.pch_wave_reorder_ms);
     return true;
 }
 #endif // !__CUDA_ARCH__

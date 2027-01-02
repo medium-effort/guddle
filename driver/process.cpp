@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -322,10 +323,42 @@ static std::string format_win_error(DWORD error) {
     return "[WinError " + std::to_string(error) + "] " + text;
 }
 
-RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
+static void forward_front_profile_lines(std::string& err) {
+    static const char kPrefix[] = "[front-profile]";
+    const size_t prefix_len = sizeof(kPrefix) - 1;
+    if (err.find(kPrefix) == std::string::npos) return;
+    std::string kept, moved;
+    size_t pos = 0;
+    while (pos < err.size()) {
+        size_t end = err.find('\n', pos);
+        const size_t line_end = end == std::string::npos ? err.size() : end;
+        const bool is_profile = line_end - pos >= prefix_len &&
+                                err.compare(pos, prefix_len, kPrefix) == 0;
+        if (is_profile) {
+            moved.append(err, pos, line_end - pos);
+            moved.push_back('\n');
+        } else {
+            kept.append(err, pos, line_end - pos);
+            if (end != std::string::npos) kept.push_back('\n');
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    err = std::move(kept);
+    static std::mutex profile_mu;
+    std::lock_guard<std::mutex> lock(profile_mu);
+    std::fwrite(moved.data(), 1, moved.size(), stderr);
+    std::fflush(stderr);
+}
+
+RunResult run_tool(const std::vector<std::string>& cmd, double timeout,
+                   const char* profile_label) {
     RunResult result;
     result.cmd = cmd;
     double start = perf_counter();
+    const bool prof =
+        profile_label && profile_label[0] &&
+        tool_env::get_bool(tool_env::EnvVar::FRONT_PROFILE);
     std::string command_line;
     if (!build_command_line(cmd, command_line)) {
         result.rc = 127;
@@ -380,8 +413,10 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
     si.hStdError = err_write;
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
+    const double launch_start = prof ? perf_counter() : 0.0;
     BOOL ok = CreateProcessW(application_name, cmdline_buf.data(), nullptr, nullptr, TRUE, 0,
                              nullptr, nullptr, &si, &pi);
+    if (prof) result.launch_ms = (perf_counter() - launch_start) * 1000.0;
     if (!ok) {
         DWORD e = GetLastError();
         CloseHandle(out_read);
@@ -414,10 +449,18 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
 
     std::string out_bytes;
     std::string err_bytes;
+    std::atomic<long long> first_output_us{-1};
+    auto mark_first_output = [&]() {
+        if (!prof) return;
+        const long long now_us = static_cast<long long>((perf_counter() - start) * 1e6);
+        long long expected = -1;
+        first_output_us.compare_exchange_strong(expected, now_us);
+    };
     std::thread out_reader([&]() {
         char buf[8192];
         DWORD got = 0;
         while (ReadFile(out_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            if (prof) mark_first_output();
             out_bytes.append(buf, got);
         }
     });
@@ -425,11 +468,14 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
         char buf[8192];
         DWORD got = 0;
         while (ReadFile(err_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            if (prof) mark_first_output();
             err_bytes.append(buf, got);
         }
     });
 
+    const double wait_start = prof ? perf_counter() : 0.0;
     DWORD wait = WaitForSingleObject(pi.hProcess, timeout_to_ms(timeout));
+    if (prof) result.wait_ms = (perf_counter() - wait_start) * 1000.0;
     bool timed_out = false;
     if (wait == WAIT_TIMEOUT) {
         timed_out = true;
@@ -437,6 +483,7 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
         else TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, INFINITE);
     }
+    const double drain_start = prof ? perf_counter() : 0.0;
     DWORD exit_code = 0;
     GetExitCodeProcess(pi.hProcess, &exit_code);
     out_reader.join();
@@ -446,6 +493,7 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     if (job) CloseHandle(job);
+    if (prof) result.drain_ms = (perf_counter() - drain_start) * 1000.0;
 
     result.timed_out = timed_out;
     result.rc = timed_out ? -1 : static_cast<int>(static_cast<unsigned int>(exit_code));
@@ -465,8 +513,22 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
     };
     result.out = normalize_newlines(out_bytes);
     result.err = normalize_newlines(err_bytes);
-    result.log = result.out + result.err;
     result.seconds = perf_counter() - start;
+    if (prof) {
+        const long long first_us = first_output_us.load();
+        result.first_output_ms = first_us >= 0 ? static_cast<double>(first_us) / 1000.0 : -1.0;
+        forward_front_profile_lines(result.err);
+        static std::mutex profile_mu;
+        std::lock_guard<std::mutex> lock(profile_mu);
+        std::fprintf(stderr,
+                     "gpu2exe-front-profile: role=%s rc=%d timed_out=%d launch_ms=%.3f "
+                     "first_output_ms=%.3f wait_ms=%.3f drain_ms=%.3f total_ms=%.3f\n",
+                     profile_label, result.rc, result.timed_out ? 1 : 0, result.launch_ms,
+                     result.first_output_ms, result.wait_ms, result.drain_ms,
+                     result.seconds * 1000.0);
+        std::fflush(stderr);
+    }
+    result.log = result.out + result.err;
     return result;
 }
 

@@ -57,9 +57,9 @@ int use_b(int x) {
 """
 
 
-def run(args, timeout=120):
+def run(args, timeout=120, env=None):
     t0 = time.perf_counter()
-    p = subprocess.run([str(FRONT)] + args, capture_output=True, text=True, errors="replace", timeout=timeout)
+    p = subprocess.run([str(FRONT)] + args, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
     return p.returncode, time.perf_counter() - t0, p.stdout, p.stderr
 
 
@@ -388,6 +388,41 @@ def main():
             print("FAIL accepted token offset overflow (rc=%d): %s" % (rc, err[:200]))
             return 1
         print("ok    rejects PCH token offset overflow")
+
+        # Phase 0 profile: off by default, opt-in via env/flag with phase fields.
+        rc, _, _, err_off = run(["--cpu", "--use-pch", str(pch), "--tokens", str(suffix_b)])
+        if rc != 0 or "[front-profile]" in err_off:
+            print("FAIL front profile emitted while disabled (rc=%d): %s" % (rc, err_off[:200]))
+            return 1
+        prof_file = work / "front_profile.log"
+        prof_env = dict(os.environ)
+        prof_env["GPU2EXE_FRONT_PROFILE"] = "1"
+        prof_env["GPU2EXE_FRONT_PROFILE_FILE"] = str(prof_file)
+        prof_c = work / "profC.c"
+        rc, _, out_prof, err_prof = run(
+            ["--cpu", "--all", "--use-pch", str(pch), str(full_a), str(prof_c)], env=prof_env)
+        prof_lines = [ln for ln in prof_file.read_text(encoding="utf-8").splitlines()
+                      if ln.startswith("[front-profile]")] if prof_file.is_file() else []
+        need_keys = ("wall_ms=", "startup_ms=", "pch_use_ms=", "pch_read_ms=",
+                     "pch_header_ms=", "pch_checksum_ms=", "pch_allocate_db_ms=",
+                     "pch_copy_tables_ms=", "pch_rebuild_names_ms=", "pch_token_decode_ms=",
+                     "pch_suffix_lex_ms=", "pch_brackets_ms=", "pch_declarations_ms=",
+                     "pch_wave_reorder_ms=", "compile_ms=", "write_c_ms=",
+                     "page_faults_total=", "peak_working_set_kb=")
+        base_a_path = work / "baseA.c"
+        if (rc != 0 or len(prof_lines) != 1 or "pch_used=1" not in prof_lines[0]
+                or any(k not in prof_lines[0] for k in need_keys)
+                or not base_a_path.is_file()
+                or prof_c.read_bytes() != base_a_path.read_bytes()):
+            print("FAIL front profile env file: rc=%d err=%s line=%s" % (
+                rc, (out_prof + err_prof)[:200], prof_lines[:1]))
+            return 1
+        rc, _, _, err_flag = run(["--cpu", "--all", "--front-profile", str(full_a),
+                                  str(work / "prof_cli.c")])
+        if rc != 0 or "[front-profile]" not in err_flag or "pch_used=0" not in err_flag:
+            print("FAIL front profile CLI flag (rc=%d): %s" % (rc, err_flag[:300]))
+            return 1
+        print("ok    front profile env file and --front-profile flag")
 
         # Timing: normal full-prefix compile vs PCH-assisted compile, median of 5 warm runs.
         base_t, pch_t = [], []

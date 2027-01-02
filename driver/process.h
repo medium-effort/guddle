@@ -15,6 +15,10 @@ struct RunResult {
     std::string log;
     bool timed_out = false;
     double seconds = 0.0;
+    double launch_ms = 0.0;
+    double first_output_ms = -1.0;
+    double wait_ms = 0.0;
+    double drain_ms = 0.0;
     std::vector<std::string> cmd;
 };
 
@@ -54,7 +58,8 @@ std::vector<std::string> tool_command(const std::string& path);
 // Quote one argument for the Windows CRT command-line parser. Returns nullopt
 // for arguments containing NUL, CR, LF, or VT, which cannot be passed safely.
 std::optional<std::string> quote_arg_windows(const std::string& arg);
-RunResult run_tool(const std::vector<std::string>& cmd, double timeout);
+RunResult run_tool(const std::vector<std::string>& cmd, double timeout,
+                   const char* profile_label = nullptr);
 RunResult run_gpu_tool(const std::string& tool_path, const std::vector<std::string>& cmd,
                        double timeout, bool guard_enabled, const std::string& root);
 void forward_cl_output(const RunResult& result);

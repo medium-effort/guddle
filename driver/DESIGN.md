@@ -159,6 +159,13 @@ object, preprocess-manifest and route-cache keys), and server startup config
 identity (`scope=server_start`). Changing `default_tool_name` in the JSON and
 rebuilding regenerates the header.
 
+Phase 0 front timing is off by default. `FRONT_PROFILE` (bool) enables one
+`[front-profile]` phase line per front process, written to stderr or appended to
+`FRONT_PROFILE_FILE` when set; the CPU front also accepts `--front-profile`.
+The native driver forwards `[front-profile]` lines from front child stderr and
+emits a matching `gpu2exe-front-profile:` line with process launch, first-output,
+wait, drain and total times for CPU front invocations.
+
 Python driver env names (same precedence; default prefix shown):
 
 - Tools (legacy overrides; manifest roles are the default source):

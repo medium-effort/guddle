@@ -15,6 +15,8 @@ $toolEnvPy = Join-Path $root "scripts\tool_env.py"
 function Get-ToolEnvValue([string]$suffix) { ((& python $toolEnvPy get $suffix) -join "").Trim() }
 function Get-ToolEnvName([string]$suffix) { ((& python $toolEnvPy env-name $suffix) -join "").Trim() }
 function Get-ToolEnvBool([string]$suffix) { ((& python $toolEnvPy get-bool $suffix) -join "").Trim() -eq "1" }
+& python (Join-Path $root "scripts\gen_tool_env.py")
+if ($LASTEXITCODE -ne 0) { throw "gen_tool_env.py failed" }
 
 # Serialize nvcc/ptxas builds across runners with Windows named kernel mutexes.
 # HostOnly uses cl only and takes no build guard.

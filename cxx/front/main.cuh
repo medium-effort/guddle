@@ -1,6 +1,7 @@
 // Runs the parts in order, on the GPU or (--cpu) with the same code on the CPU.
 #pragma once
 #include "print.cuh"
+#include "profile.cuh"
 static constexpr u32 STACK = 32768; // bytes for each GPU thread
 static constexpr u32 ROOMS = 4096, ROOM = 65536; // how many threads read expressions and functions at the same time, and what each may use besides its stack
 #include <algorithm>
@@ -173,6 +174,7 @@ struct HostDbCopy { // host mirror of the GPU database for the host-only Direct 
 struct DeclSeg { u32 start, count; u8 lambda; };
 
 struct Front {
+    FrontProfile prof;
     u32 waves = 0, show = 12, stack = 0; // show: most messages to print; stack: for tests, how much of the stack may be used
     bool export_all = false; // library/TU mode: also emit out-of-line class member definitions and static member variables
     bool record_decl_waves = false; std::vector<DeclSeg> decl_segs;
