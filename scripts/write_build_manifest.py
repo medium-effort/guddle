@@ -69,7 +69,8 @@ def main():
     files = {}
     seen_rel = []
     for rel in [layout["tool"], layout["driver"], layout["front"], layout["front_cpu"],
-                layout["rt_lib"], "compiler_driver.py", "toolchain_paths.py"]:
+                layout["rt_lib"], "compiler_driver.py", "toolchain_paths.py",
+                "tool_env.py", "env_contract.json"]:
         if rel not in seen_rel:
             seen_rel.append(rel)
     for rel in seen_rel:

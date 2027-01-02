@@ -16,6 +16,8 @@
 #include <memory>
 #include <unordered_set>
 
+namespace te = drv::tool_env;
+
 // Note: mark internal kernels uniquely to avoid ODR collisions with arch_abc.cu!
 // Fused Raw-Job Compaction + Per-TU Exact-Range `d_sym_map` Init + BFS Root Seeding!
 // Eliminates 114MB full-cap cudaMemset(d_sym_map), wasted d_sort_keys/vals writes,
@@ -3895,7 +3897,7 @@ void gpu_build_multi_pch(
     DeferredGlobalInit* d_pch_dinit = P.deferred_inits.ensure<DeferredGlobalInit>(max_pch_dinit);
     CUDA_CHECK(cudaMemsetAsync(d_next + 8, 0, sizeof(uint32_t) * 12));
     auto ta1 = std::chrono::high_resolution_clock::now();
-    bool tr_p = (getenv("GPUCC_TRACE") != nullptr);
+    bool tr_p = te::get_bool(te::EnvVar::TRACE);
     cudaEvent_t pe0 = nullptr, pe1 = nullptr, pe2 = nullptr, pe3 = nullptr;
     if (tr_p) {
         CUDA_CHECK(cudaEventCreate(&pe0)); CUDA_CHECK(cudaEventCreate(&pe1));
@@ -3976,7 +3978,7 @@ void gpu_build_multi_pch(
     out_pch.max_pch_syms = max_syms;
     auto t1 = std::chrono::high_resolution_clock::now();
     out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    if (getenv("GPUCC_TRACE")) {
+    if (te::get_bool(te::EnvVar::TRACE)) {
         fprintf(stderr, "[TRACE-PCH] Built %u PCHs in %.2fms (fe=%.2fms, decl=%.2fms, pch_toks=%u, pch_src=%.2fMB, max_syms=%u)\n",
                 K, out_ms, fe_ms, out_ms - fe_ms, out_pch.pch_ts.total_tokens, out_pch.pch_ts.src_size / 1048576.0, max_syms);
         fflush(stderr);
@@ -4155,7 +4157,7 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemcpyAsync(d_tu_giant_idx, h_gmap.data(), sizeof(int32_t) * num_tus, cudaMemcpyHostToDevice));
     }
 
-    bool tr = (getenv("GPUCC_TRACE") != nullptr);
+    bool tr = te::get_bool(te::EnvVar::TRACE);
     // Start background pinned-host alloc NOW (all PCH + Frontend + ArchDPool cudaMallocs are DONE -> zero lock contention!)
     if (out.start_bg_pin) out.start_bg_pin();
     // Phase 3: Optional Multi-PCH Clone (~2ms) + LPT Work-Stealing Decl Pass (non-atomic/non-volatile!)
@@ -4604,20 +4606,20 @@ void gpu_run_backend_arch_d(
     // Multi-warp-per-block (2 warps/block x 8-10 blocks/SM = 16-20 warps/SM across 82 SMs!)
     // Always set SMEM carveout >= 50% (64KB SMEM / 64KB L1D) before ParseIR (immune to ArchDPool::release_all() -> init_events() reset!)
     int parse_carveout = 50;
-    if (const char* cv_env = getenv("GPUCC_PARSE_CARVEOUT")) {
-        int v = atoi(cv_env);
+    if (auto cv_env = te::get_env(te::EnvVar::PARSE_CARVEOUT)) {
+        int v = atoi(cv_env->c_str());
         if (v >= 0 && v <= 100) parse_carveout = v;
     }
     gpu_set_smem_carveout(parse_to_ir_plain(), parse_carveout);
     gpu_set_smem_carveout(parse_to_ir_asm(), parse_carveout);
     uint32_t parse_wps = 20u;
-    if (const char* wps_env = getenv("GPUCC_PARSE_WPS")) {
-        int v = atoi(wps_env);
+    if (auto wps_env = te::get_env(te::EnvVar::PARSE_WPS)) {
+        int v = atoi(wps_env->c_str());
         if (v >= 2 && v <= 24) parse_wps = (uint32_t)v;
     }
     uint32_t parse_lpw = 1u;
-    if (const char* lpw_env = getenv("GPUCC_PARSE_LPW")) {
-        int v = atoi(lpw_env);
+    if (auto lpw_env = te::get_env(te::EnvVar::PARSE_LPW)) {
+        int v = atoi(lpw_env->c_str());
         if (v >= 1 && v <= 8) parse_lpw = (uint32_t)v;
     }
     const uint32_t max_parse_w = sm_cnt * parse_wps;
@@ -4645,7 +4647,7 @@ void gpu_run_backend_arch_d(
     uint32_t*                d_solo_ids     = nullptr;
     uint32_t*                d_solo_toks    = nullptr;
     DeferredLocalStaticInit* d_def_static   = nullptr;
-    const bool enable_par_split = (getenv("GPUCC_NO_PAR_SPLIT") == nullptr) && (total_funcs > 0);
+    const bool enable_par_split = !te::get_bool(te::EnvVar::NO_PAR_SPLIT) && (total_funcs > 0);
     {
         uint32_t fb_words = (PAR_MAX_FUNCS + SOLO_MAX_ITEMS * 2u + 3u) & ~3u;
         uint32_t ds_words = (uint32_t)((sizeof(DeferredLocalStaticInit) * DEF_STATIC_CAP + 3u) / 4u);
@@ -4663,7 +4665,7 @@ void gpu_run_backend_arch_d(
     CUDA_CHECK(cudaMemset(d_par_sched, 0, sizeof(uint32_t) * (32u + PAR_MAX_FUNCS * 2u)));
     uint32_t* d_skel_order = d_par_sched + 32u + PAR_MAX_FUNCS;
 
-    const bool enable_icf = (getenv("GPUCC_NO_ICF") == nullptr) && (num_tus > 1u) && (total_funcs > 0u);
+    const bool enable_icf = !te::get_bool(te::EnvVar::NO_ICF) && (num_tus > 1u) && (total_funcs > 0u);
     IcfHtEntry* d_icf_ht      = nullptr;
     uint64_t*   d_icf_keys    = nullptr;
     uint32_t*   d_icf_canon   = nullptr;
@@ -4685,16 +4687,17 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemsetAsync(d_icf_stats,   0, sizeof(uint32_t) * 4u));
     }
 
-    const bool enable_dual_lean = (getenv("GPUCC_DUAL_LEAN") != nullptr) && (total_funcs >= 256u);
-    const bool enable_lean = !enable_dual_lean && (getenv("GPUCC_ENABLE_LEAN") != nullptr) && (total_funcs >= 32u);
+    const bool enable_dual_lean = te::get_bool(te::EnvVar::DUAL_LEAN) && (total_funcs >= 256u);
+    const bool enable_lean = !enable_dual_lean && te::get_bool(te::EnvVar::ENABLE_LEAN) &&
+                             (total_funcs >= 32u);
     uint32_t lean_lpw = enable_dual_lean ? 4u : 1u;
-    if (const char* llpw = getenv("GPUCC_LEAN_LPW")) {
-        int v = atoi(llpw);
+    if (auto llpw = te::get_env(te::EnvVar::LEAN_LPW)) {
+        int v = atoi(llpw->c_str());
         if (v >= 1 && v <= 16) lean_lpw = (uint32_t)v;
     }
     uint32_t dual_lean_max_toks = 640u;
-    if (const char* dmt = getenv("GPUCC_DUAL_LEAN_TOKS")) {
-        int v = atoi(dmt);
+    if (auto dmt = te::get_env(te::EnvVar::DUAL_LEAN_TOKS)) {
+        int v = atoi(dmt->c_str());
         if (v >= 64 && v <= 2048) dual_lean_max_toks = (uint32_t)v;
     }
     LeanWarpBuf* d_lean_bufs  = nullptr;
@@ -4704,8 +4707,8 @@ void gpu_run_backend_arch_d(
     if (enable_lean || enable_dual_lean) {
         uint32_t max_lean_w = enable_dual_lean ? (sm_cnt * 8u) : (sm_cnt * 32u);
         if (enable_dual_lean) {
-            if (const char* dw = getenv("GPUCC_DUAL_LEAN_WPS")) {
-                int v = atoi(dw);
+            if (auto dw = te::get_env(te::EnvVar::DUAL_LEAN_WPS)) {
+                int v = atoi(dw->c_str());
                 if (v >= 2 && v <= 32) max_lean_w = sm_cnt * (uint32_t)v;
             }
         }
@@ -4809,13 +4812,13 @@ void gpu_run_backend_arch_d(
             d_scratches = P.scratches.ensure<FuncScratch>(need_sc);
         }
         uint32_t max_solo_sms = (sm_cnt > 16u) ? 16u : (sm_cnt / 2u);
-        if (const char* ss_env = getenv("GPUCC_SOLO_SMS")) {
-            int v = atoi(ss_env);
+        if (auto ss_env = te::get_env(te::EnvVar::SOLO_SMS)) {
+            int v = atoi(ss_env->c_str());
             if (v >= 0 && v <= (int)sm_cnt) max_solo_sms = (uint32_t)v;
         }
         uint32_t solo_drain_cap = 16u;
-        if (const char* sd_env = getenv("GPUCC_SOLO_DRAIN")) {
-            int v = atoi(sd_env);
+        if (auto sd_env = te::get_env(te::EnvVar::SOLO_DRAIN)) {
+            int v = atoi(sd_env->c_str());
             if (v >= 0 && v <= (int)SOLO_MAX_ITEMS) solo_drain_cap = (uint32_t)v;
         }
         uint32_t drain_lim = (n_solo_total < solo_drain_cap) ? n_solo_total : solo_drain_cap;
@@ -4842,7 +4845,7 @@ void gpu_run_backend_arch_d(
         };
 
         // 4. FUSED Phase 1: Solo-SM Top-16 + Skeletons + Dynamic Parallel Chunks + Bulk!
-        // When GPUCC_DUAL_LEAN=1, launch Upgraded Lean bottom-up on a concurrent non-blocking CUDA stream!
+        // When the contract DUAL_LEAN variable is enabled, launch Upgraded Lean bottom-up on a concurrent non-blocking CUDA stream!
         static cudaStream_t s_lean_stream = nullptr;
         static cudaEvent_t  s_lean_done   = nullptr;
         if (enable_dual_lean) {
@@ -5319,7 +5322,7 @@ void gpu_run_backend_arch_d(
         out.async_finalize_and_write = [st](const OutputSink& sink, bool append_archive) -> bool {
             const uint8_t* base_elf = st->pinned_ptr ? st->pinned_ptr : st->owned_elf_buf.data();
             const bool to_archive = !sink.archive_path.empty();
-            const bool allow_inproc = (getenv("GPUCC_NO_INPROC_ASM") == nullptr);
+            const bool allow_inproc = !te::get_bool(te::EnvVar::NO_INPROC_ASM);
 
             std::vector<std::vector<uint8_t>> arch_owned;
             std::vector<const uint8_t*> arch_ptrs;
@@ -5379,7 +5382,7 @@ void gpu_run_backend_arch_d(
             };
 
             // Fast LPT sort of Mini-GAS TUs (top_asm TUs FIRST, then heaviest func_cnt FIRST — ZERO pre-pass double-parsing!)
-            const bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
+            const bool do_trace = te::get_bool(te::EnvVar::TRACE);
             auto tg_t0 = std::chrono::high_resolution_clock::now();
             size_t n_mini = st->mini_pack.tus.size();
             size_t n_full = st->full_inputs.size();

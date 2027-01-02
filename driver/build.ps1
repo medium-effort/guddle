@@ -9,7 +9,7 @@
 .PARAMETER BuildDir
   Output folder (default: build).
 .PARAMETER Stem
-  Tool stem passed to toolchain_paths.py (default: env tool name or gpu2exe).
+  Tool stem passed to toolchain_paths.py (default: env contract tool name).
 .PARAMETER Force
   Rebuild even when the driver outputs are newer than all driver sources.
 #>
@@ -22,6 +22,8 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 if ([IO.Path]::IsPathRooted($BuildDir)) { $buildDir = $BuildDir } else { $buildDir = Join-Path $root $BuildDir }
 $objDir = Join-Path $buildDir "driver_obj"
+& python (Join-Path $root "scripts\gen_tool_env.py")
+if ($LASTEXITCODE -ne 0) { Write-Output "ERROR: gen_tool_env.py failed" -ForegroundColor Red; exit 1 }
 $layoutScript = Join-Path $root "scripts\toolchain_paths.py"
 $layoutArgs = @($layoutScript, "--layout", "--json")
 if ($Stem) { $layoutArgs += @("--stem", $Stem) }
@@ -57,7 +59,7 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUD
 New-Item -ItemType Directory -Force $buildDir | Out-Null
 New-Item -ItemType Directory -Force $objDir | Out-Null
 
-$coreSources = @("util.cpp", "options.cpp", "pch.cpp", "process.cpp", "state.cpp", "coff.cpp", "route_cache.cpp", "compile.cpp", "obj_cache.cpp", "parallel.cpp", "daemon.cpp")
+$coreSources = @("tool_env.cpp", "util.cpp", "options.cpp", "pch.cpp", "process.cpp", "state.cpp", "coff.cpp", "route_cache.cpp", "compile.cpp", "obj_cache.cpp", "parallel.cpp", "daemon.cpp")
 $commonFlags = @("/nologo", "/O2", "/std:c++17", "/EHsc", "/utf-8", "/DUNICODE", "/D_UNICODE", "/W3", "/c")
 $objects = @{}
 

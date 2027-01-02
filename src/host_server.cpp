@@ -11,6 +11,7 @@
 #include <io.h>
 #include <vector>
 #include "platform_stat.hpp"
+#include "../driver/tool_env.h"
 
 #if __has_include("build_info.h")
 #include "build_info.h"
@@ -72,6 +73,11 @@ bool is_elevated() {
     return !ok || e.TokenIsElevated != 0;
 }
 
+const std::string& server_tool_name() {
+    static const std::string name = drv::tool_env::tool_name();
+    return name;
+}
+
 std::string hex64(const std::string& key) {
     uint64_t h = 14695981039346656037ull;
     for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
@@ -100,11 +106,12 @@ const std::string& build_instance_name() {
             ? std::to_string(m.nFileSizeLow) + "|" + std::to_string(m.ftLastWriteTime.dwHighDateTime) + "|" +
                   std::to_string(m.ftLastWriteTime.dwLowDateTime)
             : std::string("none");
+        const std::string& tool = server_tool_name();
         const std::string key = std::string(TOOL_BUILD_COMMIT) + "|" + std::to_string(TOOL_BUILD_DIRTY) + "|" +
-                                user_sid() + "|" + std::to_string(session) + "|" + exe + "|" +
+                                user_sid() + "|" + std::to_string(session) + "|" + tool + "|" + exe + "|" +
                                 std::to_string(a.nFileSizeLow) + "|" + std::to_string(a.ftLastWriteTime.dwHighDateTime) + "|" +
                                 std::to_string(a.ftLastWriteTime.dwLowDateTime) + "|" + manifest_key;
-        return "gpu2exe-" + hex64(key);
+        return tool + "-" + hex64(key);
     }();
     return name;
 }
@@ -113,7 +120,7 @@ const std::string& build_instance_name() {
 // --server-stop and replacement stop every configuration of this build.
 std::string instance_name(const std::string& config) {
     if (config.empty()) return build_instance_name();
-    return "gpu2exe-" + hex64(build_instance_name() + "|" + config);
+    return server_tool_name() + "-" + hex64(build_instance_name() + "|" + config);
 }
 std::string pipe_name(const std::string& config) { return "\\\\.\\pipe\\" + instance_name(config); }
 std::string stop_event_name() { return "Local\\" + build_instance_name() + "-stop"; }

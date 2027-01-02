@@ -1,0 +1,798 @@
+{
+  "default_tool_name": "gpu2exe",
+  "tool_name_env": "GPUCC_CPP_DESCENDANT_TOOL_NAME",
+  "vars": {
+    "EXE": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE",
+        "GPU2EXE_EXE"
+      ],
+      "doc": "Override the compiler executable path."
+    },
+    "ROOT": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_ROOT"
+      ],
+      "doc": "Override the repository root used for tool discovery and guards."
+    },
+    "DRIVER": {
+      "type": "string",
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_DRIVER"
+      ],
+      "doc": "Driver backend: native (default) or python/py/oracle."
+    },
+    "DRIVER_STATE": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_DRIVER_STATE"
+      ],
+      "doc": "Override the driver JSONL state file."
+    },
+    "STATE_FILE": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_STATE_FILE"
+      ],
+      "doc": "Legacy fallback for the driver JSONL state file."
+    },
+    "DIRECT_IR": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_DIRECT_IR"
+      ],
+      "doc": "Default direct-IR routing toggle for integrations."
+    },
+    "OBJ_CACHE": {
+      "type": "bool",
+      "default": true,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_OBJ_CACHE"
+      ],
+      "doc": "Enable the content-keyed per-TU object cache."
+    },
+    "OBJ_CACHE_LIMIT_MB": {
+      "type": "int",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_OBJ_CACHE_LIMIT_MB"
+      ],
+      "doc": "Object cache LRU limit in megabytes."
+    },
+    "OBJ_CACHE_LIMIT_BYTES": {
+      "type": "int",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_OBJ_CACHE_LIMIT_BYTES"
+      ],
+      "doc": "Object cache LRU limit in bytes (overrides megabytes)."
+    },
+    "OBJ_CACHE_DIR": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_OBJ_CACHE_DIR"
+      ],
+      "doc": "Object cache base directory."
+    },
+    "PP_CACHE": {
+      "type": "bool",
+      "default": true,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_PP_CACHE"
+      ],
+      "doc": "Enable the stat-keyed preprocess dependency manifest shortcut."
+    },
+    "PREPROCESS_CACHE": {
+      "type": "bool",
+      "default": true,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_PREPROCESS_CACHE"
+      ],
+      "doc": "Equivalent disable alias for the preprocess manifest shortcut."
+    },
+    "PREPROCESS_CACHE_DIR": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_PREPROCESS_CACHE_DIR"
+      ],
+      "doc": "Preprocess manifest cache base directory."
+    },
+    "PP_CACHE_DIR": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_PP_CACHE_DIR"
+      ],
+      "doc": "Preprocess manifest cache base directory (short alias)."
+    },
+    "ROUTE_CACHE": {
+      "type": "bool",
+      "default": true,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_ROUTE_CACHE"
+      ],
+      "doc": "Enable the persistent negative route cache."
+    },
+    "SERVER": {
+      "type": "bool",
+      "default": true,
+      "scope": "server_start",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_SERVER"
+      ],
+      "doc": "Enable automatic use of the resident from-IR server."
+    },
+    "SERVER_MICROBATCH_MS": {
+      "type": "int",
+      "default": -1,
+      "scope": "server_start",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_SERVER_MICROBATCH_MS"
+      ],
+      "doc": "Resident server micro-batch coalescing window in milliseconds."
+    },
+    "COMDAT_MEMO": {
+      "type": "bool",
+      "default": true,
+      "scope": "server_start",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_COMDAT_MEMO"
+      ],
+      "doc": "Enable the resident weak COMDAT function memo."
+    },
+    "COMDAT_MEMO_MB": {
+      "type": "int",
+      "default": 64,
+      "scope": "server_start",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_COMDAT_MEMO_MB"
+      ],
+      "doc": "Resident weak COMDAT memo budget in megabytes."
+    },
+    "COMDAT_MEMO_STATS": {
+      "type": "bool",
+      "default": false,
+      "scope": "server_start",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_COMDAT_MEMO_STATS"
+      ],
+      "doc": "Print weak COMDAT memo hit/miss statistics."
+    },
+    "PASSES": {
+      "type": "int",
+      "default": 1023,
+      "scope": "server_start",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_PASSES"
+      ],
+      "doc": "Optimizer pass mask."
+    },
+    "DRIVER_DAEMON": {
+      "type": "bool",
+      "default": true,
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_DRIVER_DAEMON"
+      ],
+      "doc": "Enable the resident warm-hit driver daemon."
+    },
+    "DRIVER_DAEMON_IDLE_MS": {
+      "type": "int",
+      "default": 120000,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_DRIVER_DAEMON_IDLE_MS"
+      ],
+      "doc": "Resident driver daemon idle timeout in milliseconds."
+    },
+    "MEM_BUDGET_MB": {
+      "type": "int",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_MEM_BUDGET_MB"
+      ],
+      "doc": "Fixed memory admission budget override in megabytes."
+    },
+    "CPU_O2_TUS": {
+      "type": "string",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "CPU_O2_TUS",
+        "GPU2EXE_CPU_O2_TUS"
+      ],
+      "doc": "Extra semicolon-separated translation unit names routed to cl /O2."
+    },
+    "GUARD_HELD": {
+      "type": "bool",
+      "default": false,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_GUARD_HELD"
+      ],
+      "doc": "Internal marker set by the build/GPU guard wrapper."
+    },
+    "PYTHON": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_PYTHON"
+      ],
+      "doc": "Python interpreter used for .py tool scripts."
+    },
+    "TOOL_NAME": {
+      "type": "string",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_TOOL_NAME"
+      ],
+      "doc": "Legacy tool-stem override (bootstrap variable takes precedence)."
+    },
+    "EXE_NAME": {
+      "type": "string",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_EXE_NAME"
+      ],
+      "doc": "Legacy built compiler executable name override."
+    },
+    "RT_LIB_NAME": {
+      "type": "string",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_RT_LIB_NAME"
+      ],
+      "doc": "Legacy runtime library artifact name override."
+    },
+    "FRONT": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT"
+      ],
+      "doc": "Override the CPU frontend executable path."
+    },
+    "FRONT_EXE": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT_EXE"
+      ],
+      "doc": "Legacy alias for the CPU frontend executable path."
+    },
+    "FRONT_CPU": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT_CPU"
+      ],
+      "doc": "Preferred override for the CPU frontend executable path."
+    },
+    "FRONT_CPU_EXE": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT_CPU_EXE"
+      ],
+      "doc": "Legacy alias for the CPU frontend executable path."
+    },
+    "FRONT_GPU": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT_GPU"
+      ],
+      "doc": "Override the GPU frontend executable path."
+    },
+    "GPU_FRONT_EXE": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_GPU_FRONT_EXE"
+      ],
+      "doc": "Legacy alias for the GPU frontend executable path."
+    },
+    "GPU_FRONT": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_GPU_FRONT"
+      ],
+      "doc": "Legacy alias for the GPU frontend executable path."
+    },
+    "CL": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_CL"
+      ],
+      "doc": "Override the MSVC cl executable path."
+    },
+    "CL_EXE": {
+      "type": "path",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_CL_EXE"
+      ],
+      "doc": "Legacy alias for the MSVC cl executable path."
+    },
+    "DRIVER_PROFILE": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_DRIVER_PROFILE"
+      ],
+      "doc": "Enable driver profiling output."
+    },
+    "DRIVER_PROFILE_PCH": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_DRIVER_PROFILE_PCH"
+      ],
+      "doc": "Enable PCH driver profiling output."
+    },
+    "DRIVER_PROFILE_MEM": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_DRIVER_PROFILE_MEM"
+      ],
+      "doc": "Enable memory admission profiling output."
+    },
+    "SCCACHE": {
+      "type": "string",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_SCCACHE"
+      ],
+      "doc": "Optional sccache wrapper enable flag or executable path."
+    },
+    "VERSION": {
+      "type": "string",
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_VERSION"
+      ],
+      "doc": "Build version string override."
+    },
+    "INLINE": {
+      "type": "string",
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_INLINE"
+      ],
+      "doc": "Inline-call optimizer limit override."
+    },
+    "LONG": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPU2EXE_LONG"
+      ],
+      "doc": "Long-function optimizer thread threshold override."
+    },
+    "TRACE": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPUCC_TRACE"
+      ],
+      "doc": "Enable compiler stage tracing."
+    },
+    "NO_PCH": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_NO_PCH"
+      ],
+      "doc": "Disable automatic multi-PCH compilation."
+    },
+    "MAX_PCHS": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_MAX_PCHS"
+      ],
+      "doc": "Cap the number of multi-PCH anchors."
+    },
+    "NO_COMP_PCH": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_NO_COMP_PCH"
+      ],
+      "doc": "Disable composite PCH mode."
+    },
+    "KEEP_ASM": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPUCC_KEEP_ASM"
+      ],
+      "doc": "Keep temporary assembly files for inspection."
+    },
+    "NO_INPROC_ASM": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_NO_INPROC_ASM"
+      ],
+      "doc": "Use the external GNU assembler instead of in-process Mini-GAS."
+    },
+    "NO_TAIL_SCHED": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_NO_TAIL_SCHED"
+      ],
+      "doc": "Disable tail-wave scheduling."
+    },
+    "NO_ICF": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_NO_ICF"
+      ],
+      "doc": "Disable identical-code folding."
+    },
+    "NO_PAR_SPLIT": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_NO_PAR_SPLIT"
+      ],
+      "doc": "Disable parallel function splitting."
+    },
+    "AS": {
+      "type": "string",
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_AS"
+      ],
+      "doc": "External assembler command line."
+    },
+    "INCLUDE_DIR": {
+      "type": "path",
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_INCLUDE_DIR"
+      ],
+      "doc": "Override the bundled compiler include directory."
+    },
+    "PARSE_CARVEOUT": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPUCC_PARSE_CARVEOUT"
+      ],
+      "doc": "SMEM carveout percentage for parse kernels."
+    },
+    "PARSE_WPS": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPUCC_PARSE_WPS"
+      ],
+      "doc": "Warps per SM for parse kernels."
+    },
+    "PARSE_LPW": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPUCC_PARSE_LPW"
+      ],
+      "doc": "Scratch blocks per warp for parse kernels."
+    },
+    "DUAL_LEAN": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_DUAL_LEAN"
+      ],
+      "doc": "Enable dual-stream lean frontend mode."
+    },
+    "ENABLE_LEAN": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_ENABLE_LEAN"
+      ],
+      "doc": "Enable lean frontend mode."
+    },
+    "LEAN_LPW": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_LEAN_LPW"
+      ],
+      "doc": "Lean frontend scratch multiplier."
+    },
+    "DUAL_LEAN_TOKS": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_DUAL_LEAN_TOKS"
+      ],
+      "doc": "Dual lean frontend token threshold."
+    },
+    "DUAL_LEAN_WPS": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": true,
+      "legacy": [
+        "GPUCC_DUAL_LEAN_WPS"
+      ],
+      "doc": "Dual lean frontend warps per SM."
+    },
+    "SOLO_SMS": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPUCC_SOLO_SMS"
+      ],
+      "doc": "Maximum SM count for solo parse waves."
+    },
+    "SOLO_DRAIN": {
+      "type": "int",
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPUCC_SOLO_DRAIN"
+      ],
+      "doc": "Maximum solo drain items."
+    }
+  },
+  "fixed": [
+    "PATH",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "INCLUDE",
+    "LIB",
+    "LIBPATH",
+    "CL",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "SystemRoot",
+    "WINDIR",
+    "PATHEXT",
+    "VCToolsInstallDir",
+    "VCToolsVersion",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "LOCALAPPDATA",
+    "APPDATA"
+  ],
+  "legacy": {
+    "CPU_O2_TUS": "CPU_O2_TUS",
+    "GPU2EXE": "EXE",
+    "GPU2EXE_CL": "CL",
+    "GPU2EXE_CL_EXE": "CL_EXE",
+    "GPU2EXE_COMDAT_MEMO": "COMDAT_MEMO",
+    "GPU2EXE_COMDAT_MEMO_MB": "COMDAT_MEMO_MB",
+    "GPU2EXE_COMDAT_MEMO_STATS": "COMDAT_MEMO_STATS",
+    "GPU2EXE_CPU_O2_TUS": "CPU_O2_TUS",
+    "GPU2EXE_DIRECT_IR": "DIRECT_IR",
+    "GPU2EXE_DRIVER": "DRIVER",
+    "GPU2EXE_DRIVER_DAEMON": "DRIVER_DAEMON",
+    "GPU2EXE_DRIVER_DAEMON_IDLE_MS": "DRIVER_DAEMON_IDLE_MS",
+    "GPU2EXE_DRIVER_PROFILE": "DRIVER_PROFILE",
+    "GPU2EXE_DRIVER_PROFILE_MEM": "DRIVER_PROFILE_MEM",
+    "GPU2EXE_DRIVER_PROFILE_PCH": "DRIVER_PROFILE_PCH",
+    "GPU2EXE_DRIVER_STATE": "DRIVER_STATE",
+    "GPU2EXE_EXE": "EXE",
+    "GPU2EXE_EXE_NAME": "EXE_NAME",
+    "GPU2EXE_FRONT": "FRONT",
+    "GPU2EXE_FRONT_CPU": "FRONT_CPU",
+    "GPU2EXE_FRONT_CPU_EXE": "FRONT_CPU_EXE",
+    "GPU2EXE_FRONT_EXE": "FRONT_EXE",
+    "GPU2EXE_FRONT_GPU": "FRONT_GPU",
+    "GPU2EXE_GPU_FRONT": "GPU_FRONT",
+    "GPU2EXE_GPU_FRONT_EXE": "GPU_FRONT_EXE",
+    "GPU2EXE_GUARD_HELD": "GUARD_HELD",
+    "GPU2EXE_INLINE": "INLINE",
+    "GPU2EXE_LONG": "LONG",
+    "GPU2EXE_MEM_BUDGET_MB": "MEM_BUDGET_MB",
+    "GPU2EXE_OBJ_CACHE": "OBJ_CACHE",
+    "GPU2EXE_OBJ_CACHE_DIR": "OBJ_CACHE_DIR",
+    "GPU2EXE_OBJ_CACHE_LIMIT_BYTES": "OBJ_CACHE_LIMIT_BYTES",
+    "GPU2EXE_OBJ_CACHE_LIMIT_MB": "OBJ_CACHE_LIMIT_MB",
+    "GPU2EXE_PASSES": "PASSES",
+    "GPU2EXE_PP_CACHE": "PP_CACHE",
+    "GPU2EXE_PP_CACHE_DIR": "PP_CACHE_DIR",
+    "GPU2EXE_PREPROCESS_CACHE": "PREPROCESS_CACHE",
+    "GPU2EXE_PREPROCESS_CACHE_DIR": "PREPROCESS_CACHE_DIR",
+    "GPU2EXE_PYTHON": "PYTHON",
+    "GPU2EXE_ROOT": "ROOT",
+    "GPU2EXE_ROUTE_CACHE": "ROUTE_CACHE",
+    "GPU2EXE_RT_LIB_NAME": "RT_LIB_NAME",
+    "GPU2EXE_SCCACHE": "SCCACHE",
+    "GPU2EXE_SERVER": "SERVER",
+    "GPU2EXE_SERVER_MICROBATCH_MS": "SERVER_MICROBATCH_MS",
+    "GPU2EXE_STATE_FILE": "STATE_FILE",
+    "GPU2EXE_TOOL_NAME": "TOOL_NAME",
+    "GPU2EXE_VERSION": "VERSION",
+    "GPUCC_AS": "AS",
+    "GPUCC_DUAL_LEAN": "DUAL_LEAN",
+    "GPUCC_DUAL_LEAN_TOKS": "DUAL_LEAN_TOKS",
+    "GPUCC_DUAL_LEAN_WPS": "DUAL_LEAN_WPS",
+    "GPUCC_ENABLE_LEAN": "ENABLE_LEAN",
+    "GPUCC_INCLUDE_DIR": "INCLUDE_DIR",
+    "GPUCC_KEEP_ASM": "KEEP_ASM",
+    "GPUCC_LEAN_LPW": "LEAN_LPW",
+    "GPUCC_MAX_PCHS": "MAX_PCHS",
+    "GPUCC_NO_COMP_PCH": "NO_COMP_PCH",
+    "GPUCC_NO_ICF": "NO_ICF",
+    "GPUCC_NO_INPROC_ASM": "NO_INPROC_ASM",
+    "GPUCC_NO_PAR_SPLIT": "NO_PAR_SPLIT",
+    "GPUCC_NO_PCH": "NO_PCH",
+    "GPUCC_NO_TAIL_SCHED": "NO_TAIL_SCHED",
+    "GPUCC_PARSE_CARVEOUT": "PARSE_CARVEOUT",
+    "GPUCC_PARSE_LPW": "PARSE_LPW",
+    "GPUCC_PARSE_WPS": "PARSE_WPS",
+    "GPUCC_SOLO_DRAIN": "SOLO_DRAIN",
+    "GPUCC_SOLO_SMS": "SOLO_SMS",
+    "GPUCC_TRACE": "TRACE"
+  }
+}

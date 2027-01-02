@@ -48,21 +48,22 @@ or unmatched prefixes are skipped; any PCH emit or use failure falls back to
 the normal path; GPU frontend builds and single-source invocations skip PCH.
 
 Optional warm per-TU object cache (enabled by default; disable with
---no-obj-cache or GPU2EXE_OBJ_CACHE=0): caches final COFF objects under
-<work_dir>/gpu2exe_obj_cache keyed by source content, normalized flags,
-toolchain/frontend fingerprints, and validated header dependency mtimes.
-Cache hits copy the cached object, record route cached_obj with
-cache_hit=true, and skip cl preprocessing, frontend and gpu2exe.
---obj-cache-limit-mb sets the LRU budget (default 2048 MB).
+--no-obj-cache or the contract OBJ_CACHE variable set to 0): caches final COFF
+objects under <work_dir>/gpu2exe_obj_cache keyed by source content, normalized
+flags, toolchain/frontend fingerprints, contract cache-key variables, and
+validated header dependency mtimes. Cache hits copy the cached object, record
+route cached_obj with cache_hit=true, and skip cl preprocessing, frontend and
+gpu2exe. --obj-cache-limit-mb sets the LRU budget (default 2048 MB).
 
-Persistent negative route cache (enabled by default; disable with
-GPU2EXE_ROUTE_CACHE=0): deterministic gpu2exe_unsupported_simd and
+Persistent negative route cache (enabled by default; disable with the contract
+ROUTE_CACHE variable set to 0): deterministic gpu2exe_unsupported_simd and
 gpu2exe_limit rejections are recorded under <work_dir>/gpu2exe_route_cache
-keyed by source content, normalized flags, mode and toolchain fingerprints. A
-later matching TU is routed straight to the normal cl.exe fallback, skipping
-repeated GPU attempts while still compiling the original source with MSVC.
-GPU failure records preserve the captured diagnostic output in an optional
-gpu_fail_log state field (including after successful cl fallback).
+keyed by source content, normalized flags, mode, contract cache-key variables
+and toolchain fingerprints. A later matching TU is routed straight to the
+normal cl.exe fallback, skipping repeated GPU attempts while still compiling
+the original source with MSVC. GPU failure records preserve the captured
+diagnostic output in an optional gpu_fail_log state field (including after
+successful cl fallback).
 
 Direct-IR manifest batching (multi-source parallel --direct-ir path; enabled by
 default): two or more pending --from-ir bundles are passed to one
@@ -79,11 +80,12 @@ items once with legacy `--from-ir`.
 Memory admission (multi-source parallel path): tool processes reserve memory
 from a pool derived from available commit memory at 70 percent minus a 512 MB
 cushion; the limit is re-clamped at each acquisition against current free
-commit. GPU2EXE_MEM_BUDGET_MB overrides the automatic limit for testing or
-explicit control. Direct-IR and batch gpu2exe calls reserve 512 MB. After a
-front_oom, front_crash or gpu2exe_oom failure, PCH retry and cl fallback wait
-for memory headroom before starting. GPU2EXE_DRIVER_PROFILE=1 logs memory
-budget, slot and backoff events as gpu2exe-driver-profile lines.
+commit. The contract MEM_BUDGET_MB variable overrides the automatic limit for
+testing or explicit control. Direct-IR and batch gpu2exe calls reserve 512 MB.
+After a front_oom, front_crash or gpu2exe_oom failure, PCH retry and cl fallback
+wait for memory headroom before starting. The contract DRIVER_PROFILE variable
+set to 1 logs memory budget, slot and backoff events as gpu2exe-driver-profile
+lines.
 
 Optional heterogeneous CPU+GPU work-stealing (--work-steal or --cpu-steal,
 default off): when multi-source --jobs workers are idle, they can claim
@@ -95,17 +97,16 @@ compile fails the TU is retried once on the GPU without being stealable again.
 CPU_O2_TUS, fallback and the max-gpu-*-bytes caps keep their normal behavior.
 
 Per-TU outcomes are appended to a shared JSONL state file (default
-<TEMP>/gpu2exe_driver/state.jsonl, see --state-file / GPU2EXE_DRIVER_STATE).
-Run the driver with --summary at the end of the build to print counts,
-fallback reasons and timing:
+<TEMP>/<tool>_driver/state.jsonl, see --state-file and the contract
+DRIVER_STATE/STATE_FILE variables). Run the driver with --summary at the end of
+the build to print counts, fallback reasons and timing:
 
   python scripts/compiler_driver.py --fallback-msvc --state-file build/state.jsonl <cl args>
   python scripts/compiler_driver.py --summary --state-file build/state.jsonl
 
-Tool discovery: --gpu2exe / --front / --cl, then environment variables
-GPU2EXE / GPU2EXE_FRONT / GPU2EXE_CL, then build/gpu2exe.exe (or the
-toolchain name from toolchain_paths.py) and build/front.cpu.exe next to
-this repository, then PATH. A tool path ending in .py is run with the
+Tool discovery: --gpu2exe / --front / --cl, then the contract EXE / FRONT /
+FRONT_CPU / CL variables, then the toolchain artifacts from toolchain_paths.py
+next to this repository, then PATH. A tool path ending in .py is run with the
 current Python interpreter (useful for unit tests).
 
 The driver works from any current directory. Temporary files are created in
@@ -132,6 +133,7 @@ import traceback
 from collections import Counter, deque
 
 import toolchain_paths
+import tool_env
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_CPU_O2_TUS = ("bler_conditioner.cpp", "gdeflate_compress_avx2_msvc.c", "GDeflateCompress.cpp")
@@ -428,7 +430,7 @@ def parse_driver_args(argv):
     names = []
     if not opts["cpu_o2_no_default"]:
         names.extend(DEFAULT_CPU_O2_TUS)
-    for env_name in ("CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS"):
+    for env_name in tool_env.env_names("CPU_O2_TUS"):
         env_value = os.environ.get(env_name)
         if env_value:
             names.extend(_parse_name_list(env_value))
@@ -508,10 +510,10 @@ def tool_command(path):
 def resolve_state_file(opts):
     if opts.get("state_file"):
         return pathlib.Path(opts["state_file"])
-    env_value = os.environ.get("GPU2EXE_DRIVER_STATE") or os.environ.get("GPU2EXE_STATE_FILE")
+    env_value = tool_env.get_string("DRIVER_STATE") or tool_env.get_string("STATE_FILE")
     if env_value:
         return pathlib.Path(env_value)
-    return pathlib.Path(tempfile.gettempdir()) / "gpu2exe_driver" / "state.jsonl"
+    return pathlib.Path(tempfile.gettempdir()) / (toolchain_paths.tool_name() + "_driver") / "state.jsonl"
 
 
 OBJ_CACHE_VERSION = 1
@@ -556,8 +558,7 @@ def _cached_binary_hash(path):
 def _obj_cache_enabled(opts):
     if not opts.get("obj_cache", True):
         return False
-    env = os.environ.get("GPU2EXE_OBJ_CACHE")
-    if env is not None and env.strip().lower() in ("0", "false", "off", "no"):
+    if tool_env.is_disabled("OBJ_CACHE"):
         return False
     return True
 
@@ -565,7 +566,7 @@ def _obj_cache_enabled(opts):
 def _obj_cache_limit_bytes(opts):
     raw_bytes = opts.get("obj_cache_limit_bytes")
     if raw_bytes is None:
-        env_bytes = os.environ.get("GPU2EXE_OBJ_CACHE_LIMIT_BYTES")
+        env_bytes = tool_env.raw_env("OBJ_CACHE_LIMIT_BYTES")
         if env_bytes:
             try:
                 raw_bytes = float(env_bytes)
@@ -575,7 +576,7 @@ def _obj_cache_limit_bytes(opts):
         return max(0, int(raw_bytes))
     raw_mb = opts.get("obj_cache_limit_mb")
     if raw_mb is None:
-        env_mb = os.environ.get("GPU2EXE_OBJ_CACHE_LIMIT_MB")
+        env_mb = tool_env.raw_env("OBJ_CACHE_LIMIT_MB")
         if env_mb:
             try:
                 raw_mb = float(env_mb)
@@ -668,15 +669,15 @@ class ObjectCache:
         self.include_dirs = _flag_include_dirs(self.flags)
         self.limit_bytes = _obj_cache_limit_bytes(opts)
         self.enabled = _obj_cache_enabled(opts) and self.limit_bytes > 0
-        base = opts.get("obj_cache_dir") or os.environ.get("GPU2EXE_OBJ_CACHE_DIR") or opts.get("work_dir") or tempfile.gettempdir()
-        if not os.path.basename(base).lower().startswith("gpu2exe_obj_cache"):
+        base = opts.get("obj_cache_dir") or tool_env.get_string("OBJ_CACHE_DIR", self.env) or opts.get("work_dir") or tempfile.gettempdir()
+        if not os.path.basename(base).lower().startswith(OBJ_CACHE_DIR_NAME):
             self.root = os.path.join(base, OBJ_CACHE_DIR_NAME)
         else:
             self.root = base
         self.tool_fingerprint = ""
         if self.enabled:
             fp = hashlib.sha256()
-            for label in ("front", "gpu2exe", "cl"):
+            for label in ("front", "front_gpu", "gpu2exe", "cl"):
                 fp.update(label.encode("ascii"))
                 fp.update(b"=")
                 fp.update(_cached_binary_hash(self.tools.get(label)).encode("ascii"))
@@ -713,6 +714,9 @@ class ObjectCache:
         h.update((self.env.get("INCLUDE") or "").encode("utf-8", "replace"))
         h.update(b"\0tools=")
         h.update(self.tool_fingerprint.encode("ascii"))
+        h.update(b"\0env=")
+        for suffix, value in tool_env.cache_key_env_pairs(self.env):
+            h.update(("%s=%s\0" % (suffix, value)).encode("utf-8", "replace"))
         return h.hexdigest()
 
     def lookup(self, source, kind):
@@ -908,10 +912,7 @@ NEG_ROUTE_CACHEABLE_REASONS = ("gpu2exe_unsupported_simd", "gpu2exe_limit")
 def _route_cache_enabled(opts):
     if not opts.get("route_cache", True):
         return False
-    env = os.environ.get("GPU2EXE_ROUTE_CACHE")
-    if env is not None and env.strip().lower() in ("0", "false", "off", "no"):
-        return False
-    return True
+    return not tool_env.is_disabled("ROUTE_CACHE")
 
 
 class NegativeRouteCache:
@@ -977,6 +978,9 @@ class NegativeRouteCache:
         h.update((self.env.get("INCLUDE") or "").encode("utf-8", "replace"))
         h.update(b"\0tools=")
         h.update(self.tool_fingerprint.encode("ascii"))
+        h.update(b"\0env=")
+        for suffix, value in tool_env.cache_key_env_pairs(self.env):
+            h.update(("%s=%s\0" % (suffix, value)).encode("utf-8", "replace"))
         return h.hexdigest(), source_sha
 
     def key(self, source, kind):
@@ -1246,7 +1250,7 @@ def run_tool(cmd, timeout, cwd=None, env=None, guard=False):
 
 @contextlib.contextmanager
 def gpu_guard_context(enabled, tool_path, env):
-    if not enabled or os.environ.get("GPU2EXE_GUARD_HELD") == "1":
+    if not enabled or tool_env.get_bool("GUARD_HELD"):
         with contextlib.nullcontext():
             yield
         return
@@ -2021,6 +2025,15 @@ def _tool_layout():
     return layout, script_dir
 
 
+def _env_names_for(*suffixes):
+    names = []
+    for suffix in suffixes:
+        for name in tool_env.env_names(suffix):
+            if name not in names:
+                names.append(name)
+    return tuple(names)
+
+
 def build_tools(opts):
     layout, script_dir = _tool_layout()
     exe_name = layout["tool"]
@@ -2028,25 +2041,25 @@ def build_tools(opts):
     front_gpu_name = layout["front"]
     gpu2exe = resolve_tool(
         opts.get("gpu2exe"),
-        ("GPU2EXE", "GPU2EXE_EXE"),
+        _env_names_for("EXE"),
         (str(script_dir / exe_name), "build/" + exe_name, exe_name),
         (exe_name, os.path.splitext(exe_name)[0]),
     )
     front = resolve_tool(
         opts.get("front"),
-        ("GPU2EXE_FRONT_CPU", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE"),
+        _env_names_for("FRONT_CPU", "FRONT", "FRONT_EXE"),
         (str(script_dir / front_cpu), "build/" + front_cpu, front_cpu),
         (front_cpu, os.path.splitext(front_cpu)[0]),
     )
     front_gpu = resolve_tool(
         opts.get("front_gpu"),
-        ("GPU2EXE_FRONT_GPU", "GPU2EXE_GPU_FRONT_EXE", "GPU2EXE_GPU_FRONT"),
+        _env_names_for("FRONT_GPU", "GPU_FRONT_EXE", "GPU_FRONT"),
         (str(script_dir / front_gpu_name), "build/" + front_gpu_name, front_gpu_name),
         (front_gpu_name, os.path.splitext(front_gpu_name)[0]),
     )
     cl = resolve_tool(
         opts.get("cl"),
-        ("GPU2EXE_CL", "GPU2EXE_CL_EXE"),
+        _env_names_for("CL", "CL_EXE"),
         (),
         ("cl.exe", "cl"),
     )
@@ -2602,7 +2615,7 @@ PCH_EMIT_LOW_HEADROOM_LIMIT = 2
 
 
 def _parse_mem_budget_mb(env):
-    raw = (env or {}).get("GPU2EXE_MEM_BUDGET_MB")
+    raw = tool_env.raw_env("MEM_BUDGET_MB", env)
     if raw is None:
         return None
     text = str(raw).strip()
@@ -2679,8 +2692,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
     overall_rc = [0]
     seq = [0]
     batch_dirs = []
-    profile_enabled = str(env.get("GPU2EXE_DRIVER_PROFILE", "")).strip().lower() in (
-        "1", "true", "yes", "on")
+    profile_enabled = tool_env.get_bool("DRIVER_PROFILE", env)
     profile_start = time.perf_counter()
 
     def mem_profile(message):
@@ -4347,16 +4359,17 @@ def print_help(stream=None):
 def _maybe_delegate_to_native(argv):
     """Run the shipped hybrid compiler driver by default.
 
-    GPU2EXE_DRIVER=python (or py/oracle) keeps this Python implementation active
-    for development, parity testing and bisect; unset/native runs the native
-    driver when it is built next to this script or in build/.
+    Setting the contract DRIVER variable to python (or py/oracle) keeps this
+    Python implementation active for development, parity testing and bisect;
+    unset/native runs the native driver when it is built next to this script or
+    in build/.
     """
-    mode = os.environ.get("GPU2EXE_DRIVER", "").strip().lower()
+    mode = tool_env.get_string("DRIVER").strip().lower()
     if mode in ("python", "py", "oracle"):
         return None
     if mode not in ("", "native", "exe"):
-        print("gpu2exe-driver: unknown GPU2EXE_DRIVER value: %s (use native or python)" % mode,
-              file=sys.stderr)
+        print("gpu2exe-driver: unknown %s value: %s (use native or python)" % (
+            tool_env.env_name("DRIVER"), mode), file=sys.stderr)
         return 2
     layout, script_dir = _tool_layout()
     driver_name = layout["driver"]

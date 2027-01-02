@@ -1109,7 +1109,7 @@ inline void run_gpu_data_parallel_lexer(
     k_lex_find_starts<<<grid, 256>>>(ts.d_src, n, d_chunk_prefix, d_chunk_starts, num_chunks);
     CUDA_CHECK(cudaEventRecord(L.e1));
 
-    bool tr_lex = (getenv("GPUCC_TRACE") != nullptr);
+    bool tr_lex = drv::tool_env::get_bool(drv::tool_env::EnvVar::TRACE);
     cudaEvent_t el_c = nullptr, el_s = nullptr, el_e = nullptr;
     if (tr_lex) { cudaEventCreate(&el_c); cudaEventCreate(&el_s); cudaEventCreate(&el_e); }
 

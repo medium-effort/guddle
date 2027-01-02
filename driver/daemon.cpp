@@ -25,6 +25,7 @@
 #include "options.h"
 #include "process.h"
 #include "state.h"
+#include "tool_env.h"
 #include "util.h"
 
 #pragma comment(lib, "advapi32.lib")
@@ -38,16 +39,6 @@ constexpr DWORD kDaemonIdleMs = 120000;
 constexpr DWORD kDaemonStartWaitMs = 3000;
 constexpr size_t kDaemonMaxMessage = 16u << 20;
 
-bool env_value_disabled(const std::string& raw) {
-    std::string low = lower_ascii(trim_copy(raw));
-    return low == "0" || low == "false" || low == "off" || low == "no";
-}
-
-bool env_name_disabled(const char* name) {
-    auto value = getenv_opt(name);
-    return value.has_value() && env_value_disabled(*value);
-}
-
 bool wide_starts_with_ci(const wchar_t* text, const wchar_t* prefix) {
     while (*prefix) {
         wchar_t a = *text++;
@@ -59,30 +50,12 @@ bool wide_starts_with_ci(const wchar_t* text, const wchar_t* prefix) {
     return true;
 }
 
-const std::vector<std::string>& fixed_env_names() {
-    static const std::vector<std::string> names = {
-        "PATH", "INCLUDE", "PATHEXT", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOMEDRIVE",
-        "HOMEPATH", "SystemRoot", "WINDIR", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS",
-        "GPU2EXE", "GPU2EXE_EXE", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE",
-        "GPU2EXE_FRONT_CPU", "GPU2EXE_FRONT_CPU_EXE", "GPU2EXE_GPU_FRONT",
-        "GPU2EXE_GPU_FRONT_EXE", "GPU2EXE_CL", "GPU2EXE_CL_EXE",
-        "GPU2EXE_DRIVER", "GPU2EXE_DRIVER_DAEMON", "GPU2EXE_DRIVER_STATE",
-        "GPU2EXE_STATE_FILE", "GPU2EXE_ROOT", "GPU2EXE_PYTHON", "GPU2EXE_TOOL_NAME",
-        "GPU2EXE_EXE_NAME", "GPU2EXE_RT_LIB_NAME", "GPU2EXE_OBJ_CACHE",
-        "GPU2EXE_OBJ_CACHE_LIMIT_MB", "GPU2EXE_OBJ_CACHE_LIMIT_BYTES",
-        "GPU2EXE_OBJ_CACHE_DIR", "GPU2EXE_PP_CACHE", "GPU2EXE_PREPROCESS_CACHE",
-        "GPU2EXE_PP_CACHE_DIR", "GPU2EXE_PREPROCESS_CACHE_DIR", "GPU2EXE_ROUTE_CACHE",
-        "GPU2EXE_MEM_BUDGET_MB", "GPU2EXE_DRIVER_PROFILE", "GPU2EXE_DRIVER_PROFILE_PCH",
-        "GPU2EXE_DRIVER_PROFILE_MEM", "GPU2EXE_SERVER", "GPU2EXE_GUARD_HELD",
-    };
-    return names;
-}
-
 std::map<std::string, std::optional<std::string>> snapshot_managed_env() {
     std::map<std::string, std::optional<std::string>> out;
-    for (const std::string& name : fixed_env_names()) {
+    for (const std::string& name : tool_env::managed_env_names()) {
         out[name] = getenv_opt(name.c_str());
     }
+    const std::wstring prefix = wide_from_utf8(tool_env::env_prefix());
     LPWCH block = GetEnvironmentStringsW();
     if (!block) return out;
     for (LPWCH p = block; *p;) {
@@ -90,7 +63,7 @@ std::map<std::string, std::optional<std::string>> snapshot_managed_env() {
         std::wstring entry(p, len);
         p += len + 1;
         if (entry.empty() || entry[0] == L'=') continue;
-        if (!wide_starts_with_ci(entry.c_str(), L"GPU2EXE_")) continue;
+        if (!wide_starts_with_ci(entry.c_str(), prefix.c_str())) continue;
         size_t eq = entry.find(L'=');
         if (eq == std::wstring::npos) continue;
         std::string name = utf8_from_wide(entry.substr(0, eq));
@@ -145,7 +118,8 @@ const std::wstring& daemon_instance_name() {
             (static_cast<unsigned long long>(attr.ftLastWriteTime.dwHighDateTime) << 32) |
             static_cast<unsigned long long>(attr.ftLastWriteTime.dwLowDateTime);
         std::string exe_sha = sha256_file_hex(utf8_from_wide(exe));
-        std::wstring key = current_user_sid() + L"|" + std::to_wstring(session) + L"|" + exe +
+        std::wstring key = current_user_sid() + L"|" + std::to_wstring(session) + L"|" +
+                           wide_from_utf8(tool_env::tool_name()) + L"|" + exe +
                            L"|" + std::to_wstring(size) + L"|" + std::to_wstring(stamp) + L"|" +
                            wide_from_utf8(exe_sha) + L"|" + std::to_wstring(kDaemonProtocolVersion);
         std::string utf8 = utf8_from_wide(key);
@@ -360,7 +334,7 @@ public:
                const std::string& cwd) {
         touched_.clear();
         for (const auto& kv : baseline_.env) touched_.insert(kv.first);
-        for (const std::string& name : fixed_env_names()) touched_.insert(name);
+        for (const std::string& name : tool_env::managed_env_names()) touched_.insert(name);
         for (const auto& kv : req_env) touched_.insert(kv.first);
         active_ = true;
         for (const std::string& name : touched_) {
@@ -608,7 +582,7 @@ void answer_pipe(HANDLE pipe, const JsonValue& response) {
 }
 
 DWORD daemon_idle_ms() {
-    std::string raw = trim_copy(getenv_str("GPU2EXE_DRIVER_DAEMON_IDLE_MS"));
+    std::string raw = trim_copy(tool_env::get_string(tool_env::EnvVar::DRIVER_DAEMON_IDLE_MS));
     if (raw.empty()) return kDaemonIdleMs;
     char* end = nullptr;
     double value = std::strtod(raw.c_str(), &end);
@@ -704,7 +678,7 @@ int run_server_impl() {
 }  // namespace
 
 bool driver_daemon_disabled() {
-    return env_name_disabled("GPU2EXE_DRIVER_DAEMON");
+    return !tool_env::get_bool(tool_env::EnvVar::DRIVER_DAEMON);
 }
 
 int driver_daemon_server_main() {
@@ -715,7 +689,7 @@ int driver_daemon_server_main() {
 int driver_daemon_try_client(int argc, wchar_t** wargv) {
     if (driver_daemon_disabled()) return -1;
     if (argc < 2) return -1;
-    if (env_name_disabled("GPU2EXE_OBJ_CACHE")) return -1;
+    if (tool_env::is_disabled(tool_env::EnvVar::OBJ_CACHE)) return -1;
     bool has_compile = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = lower_ascii(utf8_from_wide(wargv[i]));

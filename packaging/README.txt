@@ -36,7 +36,8 @@ For SCons / cl.exe-style builds, the default hybrid compiler driver is:
   build\gpu2exe_driver.exe <cl args>
 
 The Python reference driver in scripts\compiler_driver.py is only the optional fallback
-(set GPU2EXE_DRIVER=python); the default driver does not need Python.
+(set the contract DRIVER variable, default GPU2EXE_DRIVER=python); the default
+driver does not need Python.
 
 Windows may warn about an unknown publisher: these programs are not signed. You can also build
 gpu2exe yourself, see the project page.

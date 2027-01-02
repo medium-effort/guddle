@@ -98,7 +98,7 @@ gpu2exe uninstall [--prefix <dir>] [--no-path]
 
 Default folder: `%LOCALAPPDATA%\Programs\<stem>`. Each install writes `install-manifest.txt` and, when present, `build-manifest.json`.
 
-Install copies the manifest role artifacts (`tool`, `<stem>_driver.exe`, front/front_cpu role binaries, runtime library) plus `include\`, `mingw\`, `compiler_driver.py` and `toolchain_paths.py`. `install --help` names the computed driver file for the executable being installed; renamed tools such as `mytool.exe` install `mytool_driver.exe` and their manifest role binaries. The installed default path runs `mytool_driver.exe` without Python; `GPU2EXE_DRIVER=python` is the optional Python fallback.
+Install copies the manifest role artifacts (`tool`, `<stem>_driver.exe`, front/front_cpu role binaries, runtime library) plus `include\`, `mingw\`, `compiler_driver.py`, `toolchain_paths.py`, `tool_env.py` and `env_contract.json`. `install --help` names the computed driver file for the executable being installed; renamed tools such as `mytool.exe` install `mytool_driver.exe` and their manifest role binaries. The installed default path runs `mytool_driver.exe` without Python; `GPU2EXE_DRIVER=python` (or the renamed canonical driver variable) is the optional Python fallback.
 
 ## 7. Using the hybrid compiler driver
 
@@ -116,16 +116,26 @@ Install copies the manifest role artifacts (`tool`, `<stem>_driver.exe`, front/f
 Driver tool discovery order (each role independently):
 
 1. Explicit CLI options: `--gpu2exe`, `--front`, `--front-gpu`, `--cl`.
-2. Environment overrides: `GPU2EXE` / `GPU2EXE_EXE` (compiler), `GPU2EXE_FRONT_CPU` / `GPU2EXE_FRONT` / `GPU2EXE_FRONT_EXE` (front_cpu), `GPU2EXE_FRONT_GPU` / `GPU2EXE_GPU_FRONT_EXE` / `GPU2EXE_GPU_FRONT` (front), `GPU2EXE_CL` / `GPU2EXE_CL_EXE` (cl).
+2. Environment overrides from `scripts/env_contract.json`: with the default tool name `gpu2exe` the canonical names are `GPU2EXE_EXE` (plus legacy `GPU2EXE`), `GPU2EXE_FRONT_CPU` / `GPU2EXE_FRONT` / `GPU2EXE_FRONT_EXE`, `GPU2EXE_FRONT_GPU` / `GPU2EXE_GPU_FRONT_EXE` / `GPU2EXE_GPU_FRONT`, and `GPU2EXE_CL` / `GPU2EXE_CL_EXE`.
 3. Manifest roles from `build-manifest.json` beside the running driver, resolved in the driver's own directory (with repository `build\` fallback).
 4. Names derived from the driver executable's own stem (for example `mytool_driver.exe` -> `mytool.exe`, `mytool_front.exe`, `mytool_front_cpu.exe`; default `gpu2exe_driver.exe` -> `front.exe`, `front.cpu.exe`, `gpu2exe.exe`).
 5. `PATH`.
 
+### Environment contract
+
+`scripts/env_contract.json` is the single source of truth for the default tool name and environment variable names. `scripts/tool_env.py` resolves them for Python, and `scripts/gen_tool_env.py` regenerates `driver/tool_env_generated.h` before C++ builds. Changing `default_tool_name` in the JSON is a one-line change; rebuilds regenerate the header.
+
+- Tool name: fixed bootstrap `GPUCC_CPP_DESCENDANT_TOOL_NAME` (value = tool name), then legacy `GPU2EXE_TOOL_NAME`, then `default_tool_name` (`gpu2exe` today).
+- Canonical prefix: uppercase the tool name, replace non-alphanumeric runs with `_`, trim, append `_`. Examples: `gpu2exe` -> `GPU2EXE_`, `guddle` -> `GUDDLE_`, `my-tool` -> `MY_TOOL_`.
+- Every tool/upstream variable is `<PREFIX><SUFFIX>` (for example `ROOT`, `DRIVER`, `OBJ_CACHE_*`, `PP_CACHE`, `ROUTE_CACHE`, `SERVER`, `SERVER_MICROBATCH_MS`, `COMDAT_MEMO*`, `PASSES`, `TRACE`). Upstream `GPUCC_*` names and old `GPU2EXE_*` names are accepted as legacy aliases where declared in the contract.
+- Fixed OS/toolchain variables stay literal (`PATH`, `TMP`, `TEMP`, `TMPDIR`, `INCLUDE`, `LIB`, `LIBPATH`, `CL`, etc.).
+- Server-forwarded variables and cache-key variables come from contract metadata. Client and `server_start` scoped variables are forwarded per request; startup-scoped variables stay fixed in the server process. Cache keys include every `cache_key=true` variable (including server/memo/microbatch/passes toggles); `server_start` variables are part of the server config identity and an explicit mismatch starts a replacement server with the client's environment.
+
 Set `GPU2EXE_DRIVER=python` to run the Python reference driver for parity/bisect; the default is the native hybrid compiler driver (`GPU2EXE_DRIVER=native` may also be set explicitly).
 
-A persistent negative route cache is enabled by default under `<work_dir>\gpu2exe_route_cache`. Deterministic `gpu2exe_unsupported_simd` rejections are recorded only after a successful `cl.exe` fallback, keyed by source content, normalized flags, mode flags, `INCLUDE` and `gpu2exe`/`front`/`front_gpu` tool path plus binary hashes. A later matching TU skips repeated GPU attempts, still runs the normal `cl /c` fallback and records `route_cache_hit=true`; strict/no-fallback ignores the cache and `GPU2EXE_ROUTE_CACHE=0` disables it.
+A persistent negative route cache is enabled by default under `<work_dir>\gpu2exe_route_cache`. Deterministic `gpu2exe_unsupported_simd` and `gpu2exe_limit` rejections are recorded only after a successful `cl.exe` fallback, keyed by source content, normalized flags, mode flags, `INCLUDE`, contract cache-key variables and `gpu2exe`/`front`/`front_gpu` tool path plus binary hashes. A later matching TU skips repeated GPU attempts, still runs the normal `cl /c` fallback and records `route_cache_hit=true`; strict/no-fallback ignores the cache and `GPU2EXE_ROUTE_CACHE=0` disables it.
 
-For `--direct-ir`, compile-only `--from-ir` requests automatically use and, when absent, quietly start the resident gpu2exe background server. The auto-started server stops after 2 idle minutes (the manual `--server-start` option keeps its 15-minute idle timeout), accounts its high-water IR workspace against the GPU VRAM budget, releases that workspace after a short idle period, and releases cached VFS/PCH pools on low-VRAM cards before direct-IR work. No manual `--server-start` is required. Set `GPU2EXE_SERVER=0` to disable automatic server use and force local processes; if the server cannot start or a request fails, compilation falls back to a local process. The server coalesces concurrent single-TU compile-only `--from-ir` clients for a short window (default 10 ms; `--server-microbatch-ms <n>` or `GPU2EXE_SERVER_MICROBATCH_MS`, 0 disables) and runs their bundles in one GPU optimize/lower wave before returning each object to its client. It also keeps a bounded in-memory memo of compiled weak COMDAT functions across requests (enabled by default; `GPU2EXE_COMDAT_MEMO=0` disables it). Server pipe identity includes the build (tool timestamp, size, build manifest) and startup-scoped configuration (microbatch, memo, and pass settings), so rebuilding or starting with different startup settings replaces the server of this build instead of reusing it; `--server-stop` stops every configuration of the current build.
+For `--direct-ir`, compile-only `--from-ir` requests automatically use and, when absent, quietly start the resident gpu2exe background server. The auto-started server stops after 2 idle minutes (the manual `--server-start` option keeps its 15-minute idle timeout), accounts its high-water IR workspace against the GPU VRAM budget, releases that workspace after a short idle period, and releases cached VFS/PCH pools on low-VRAM cards before direct-IR work. No manual `--server-start` is required. Set `GPU2EXE_SERVER=0` to disable automatic server use and force local processes; if the server cannot start or a request fails, compilation falls back to a local process. The server coalesces concurrent single-TU compile-only `--from-ir` clients for a short window (default 10 ms; `--server-microbatch-ms <n>` or `GPU2EXE_SERVER_MICROBATCH_MS`, 0 disables) and runs their bundles in one GPU optimize/lower wave before returning each object to its client. It also keeps a bounded in-memory memo of compiled weak COMDAT functions across requests (enabled by default; `GPU2EXE_COMDAT_MEMO=0` disables it; budget via `GPU2EXE_COMDAT_MEMO_MB`). Server pipe identity includes the build (tool timestamp, size, build manifest) and contract `server_start` configuration (microbatch, memo, and pass settings), so rebuilding or starting with different startup settings replaces the server of this build instead of reusing it; `--server-stop` stops every configuration of the current build.
 
 ## 8. Using gpu2exe directly
 
@@ -148,6 +158,7 @@ Front-end (`front.exe` / `front.cpu.exe`) options include `--cpu`, `--all`, `--e
 
 - `tests/win64/test_cli.py`
 - `tests/win64/test_install.py`
+- `tests/win64/test_env_contract.py`
 - `tests/win64/test_hybrid_driver.py`
 - `tests/win64/test_optimizer.py`
 - `cxx/test.py`, `cxx/test_meta.py`, `cxx/test_front_pch.py`
@@ -173,7 +184,7 @@ Keep upstream and fork-measured numbers separate.
 powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
 ```
 
-The package includes the manifest role artifacts (`build\gpu2exe.exe`, `build\gpu2exe_driver.exe`, `build\front.exe`, `build\front.cpu.exe`, `build\gpu2exe_rt.lib`), `build\build-manifest.json`, and `scripts\compiler_driver.py`, `scripts\toolchain_paths.py`, `scripts\gpu_guard.py` for the optional Python fallback; verify the produced zip before release.
+The package includes the manifest role artifacts (`build\gpu2exe.exe`, `build\gpu2exe_driver.exe`, `build\front.exe`, `build\front.cpu.exe`, `build\gpu2exe_rt.lib`), `build\build-manifest.json`, and `scripts\compiler_driver.py`, `scripts\toolchain_paths.py`, `scripts\tool_env.py`, `scripts\env_contract.json`, `scripts\gpu_guard.py` for the optional Python fallback; verify the produced zip before release.
 
 ## 12. Repository layout
 
@@ -187,7 +198,7 @@ The package includes the manifest role artifacts (`build\gpu2exe.exe`, `build\gp
 ## 13. Naming and fork status
 
 - This is an independent fork. Default artifact names remain `gpu2exe` / `gpu2exe_rt.lib`, for now.
-- `scripts/toolchain_paths.py` supports renaming via environment variables.
+- `scripts/env_contract.json` owns the default tool name; `scripts/toolchain_paths.py` derives renamed artifacts and `scripts/tool_env.py` resolves environment names.
 - Upstream attribution: kklemon/gpucc and sebvannistel/gpu2exe.
 
 ## 14. Contributing and support

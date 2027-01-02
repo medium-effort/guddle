@@ -8,6 +8,7 @@
 
 #include <string>
 #include <atomic>
+#include "../driver/tool_env.h"
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
     if (_err != cudaSuccess) { \

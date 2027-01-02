@@ -25,8 +25,7 @@
   others. For quick host-side changes; run a normal build before relying on the result.
 
 .PARAMETER ExeName
-  Base name of the built executable and runtime library (default: gpu2exe, which produces
-  build\gpu2exe.exe and build\gpu2exe_rt.lib).
+  Base name of the built executable and runtime library (default: env contract tool name).
 
 .PARAMETER NoGlobalGuard
   Skip the machine-wide nvcc guard mutex (the workspace guard is still held).
@@ -47,8 +46,8 @@ param(
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
     [string]$BuildDir = "build",
     [string[]]$Only,
-    [string]$ExeName = "gpu2exe",
-    [string]$Version = "0.1.1",
+    [string]$ExeName = "",
+    [string]$Version = "",
     [switch]$NoGlobalGuard,
     [switch]$List,
     [switch]$NoCard
@@ -57,11 +56,15 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root "src"
 $build = Join-Path $root $BuildDir
+$toolEnvPy = Join-Path $root "scripts\tool_env.py"
+function Get-ToolEnvValue([string]$suffix) { ((& python $toolEnvPy get $suffix) -join "").Trim() }
+function Get-ToolEnvName([string]$suffix) { ((& python $toolEnvPy env-name $suffix) -join "").Trim() }
+function Get-ToolEnvBool([string]$suffix) { ((& python $toolEnvPy get-bool $suffix) -join "").Trim() -eq "1" }
 if ($Only) { $Only = @($Only | ForEach-Object { $_ -split "," } | Where-Object { $_ }) }
 
 # Serialize nvcc/ptxas builds across runners with Windows named kernel mutexes.
-# The wrapper sets GPU2EXE_GUARD_HELD so the nested build does not guard twice.
-if (-not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
+# The wrapper sets the contract GUARD_HELD variable so the nested build does not guard twice.
+if (-not $NoGlobalGuard -and -not (Get-ToolEnvBool "GUARD_HELD")) {
     $guardArgs = @((Join-Path $PSScriptRoot "gpu_guard.py"), "--kind", "nvcc", "--workspace", $root, "--",
         "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
     if ($Arch -and $Arch.Count) { $guardArgs += @("-Arch", ($Arch -join ",")) }
@@ -78,12 +81,11 @@ if (-not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
 
 # ---- Single tool layout source (scripts\toolchain_paths.py) ----
 if (-not $PSBoundParameters.ContainsKey("ExeName")) {
-    $envTool = if ($env:GPU2EXE_TOOL_NAME) { $env:GPU2EXE_TOOL_NAME.Trim() } else { "" }
-    if ($envTool) { $ExeName = $envTool }
+    $ExeName = ((& python $toolEnvPy tool-name) -join "").Trim()
 }
 $stem = $ExeName.Trim()
 if ($stem -match '(?i)\.exe$') { $stem = $stem.Substring(0, $stem.Length - 4) }
-if (-not $stem) { $stem = "gpu2exe" }
+if (-not $stem) { $stem = ((& python $toolEnvPy tool-name) -join "").Trim() }
 $layoutJson = & python (Join-Path $PSScriptRoot "toolchain_paths.py") --layout --json --stem $stem
 if ($LASTEXITCODE -ne 0 -or -not $layoutJson) { throw "toolchain_paths.py failed" }
 $layout = ($layoutJson -join "`n") | ConvertFrom-Json
@@ -103,8 +105,10 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     }
 }
 
-# ---- Host-only hybrid compiler driver (cl only; names/roles from the shared layout) ----
+# ---- Regenerate the env contract header, then build the host-only driver ----
 if (-not $List) {
+    & python (Join-Path $root "scripts\gen_tool_env.py")
+    if ($LASTEXITCODE -ne 0) { throw "gen_tool_env.py failed" }
     $driverScript = Join-Path $root "driver\build.ps1"
     if (Test-Path $driverScript) {
         & $driverScript -BuildDir $BuildDir -Stem $stem -Force:$Clean
@@ -141,15 +145,17 @@ if (-not $nvcc) {
 }
 if (-not $nvcc) { throw "nvcc.exe not found: install the CUDA Toolkit or add its bin folder to PATH" }
 
-# Optional sccache wrapper for nvcc compilations: set GPU2EXE_SCCACHE=1 (or a path to sccache.exe).
+# Optional sccache wrapper for nvcc compilations: set the contract SCCACHE variable to 1 (or a path to sccache.exe).
+$sccacheSetting = Get-ToolEnvValue "SCCACHE"
+$sccacheName = Get-ToolEnvName "SCCACHE"
 $sccache = $null
-if ($env:GPU2EXE_SCCACHE -and $env:GPU2EXE_SCCACHE -notin @("0", "false", "off")) {
-    if ($env:GPU2EXE_SCCACHE -in @("1", "true", "on")) {
+if ($sccacheSetting -and $sccacheSetting -notin @("0", "false", "off")) {
+    if ($sccacheSetting -in @("1", "true", "on", "1".ToLower())) {
         $sc = Get-Command sccache.exe -ErrorAction SilentlyContinue
-        if (-not $sc) { throw "sccache.exe not found on PATH (set GPU2EXE_SCCACHE to its path)" }
+        if (-not $sc) { throw "sccache.exe not found on PATH (set $sccacheName to its path)" }
         $sccache = $sc.Source
     } else {
-        $sccache = $env:GPU2EXE_SCCACHE
+        $sccache = $sccacheSetting
         if (-not (Test-Path $sccache)) { throw "sccache not found: $sccache" }
     }
 }
@@ -167,7 +173,7 @@ if (-not $Arch) {
 New-Item -ItemType Directory -Force $build | Out-Null
 
 # Generate build_info.h before compiling so TOOL_BUILD_* macros are available.
-if (-not $Version) { $Version = $env:GPU2EXE_VERSION }
+if (-not $Version) { $Version = Get-ToolEnvValue "VERSION" }
 if (-not $Version) { $Version = "0.1.1" }
 $cudaVer = "unknown"
 try {
@@ -221,18 +227,26 @@ $units = @(
 # Next to each object file, <name>.made_from says what it was made from: the contents of its source file and of every header
 # that one includes, also through other headers, the compilers and the options. If that is still the same, it is not built again.
 # Contents, not times: this also notices a file that was saved during a build, and other graphics cards than last time.
-$headers = @(Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", ".hpp" } | ForEach-Object { $_.Name })
+$headerPaths = @{}
+foreach ($h in Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", ".hpp" }) { $headerPaths[$h.Name] = $h.FullName }
+foreach ($hname in @("tool_env.h", "tool_env_generated.h")) {
+    $hp = Join-Path $root "driver\$hname"
+    if (Test-Path $hp) { $headerPaths[$hname] = $hp }
+}
+$headers = @($headerPaths.Keys)
 $sources = @{}
 function Read-SourceFile([string]$name) {
     if (-not $sources.ContainsKey($name)) {
-        # build_info.h is generated into the build dir, not src; resolve it there.
+        # build_info.h is generated into the build dir, not src; driver headers live in driver\.
         if ($name -eq "build_info.h") { $path = Join-Path $build $name }
+        elseif ($headerPaths.ContainsKey($name)) { $path = $headerPaths[$name] }
         else { $path = Join-Path $src $name }
         $includes = @()
         if (Test-Path $path) {
             foreach ($m in [regex]::Matches([IO.File]::ReadAllText($path), '(?m)^[ \t]*#[ \t]*include[ \t]*(["<])([^">\r\n]+)[">]')) {
                 $file = $m.Groups[2].Value
-                if ($headers -contains $file -or $file -eq "build_info.h") { $includes += $file }
+                $leaf = Split-Path -Leaf ($file -replace '/', '\')
+                if ($headerPaths.ContainsKey($leaf) -or $leaf -eq "build_info.h") { $includes += $leaf }
                 elseif ($m.Groups[1].Value -eq '"') { $includes += $headers } # not found: rather too many than too few
             }
             $hash = (Get-FileHash $path -Algorithm SHA256).Hash
@@ -331,7 +345,7 @@ foreach ($f in Get-ChildItem (Join-Path $root "runtime") -Filter *.c) {
 Push-Location $build # the library remembers the path of each file it is given
 try { & lib.exe /nologo "/out:$($layout.rt_lib)" @rtObjs; $code = $LASTEXITCODE } finally { Pop-Location }
 if ($code -ne 0) { throw "lib.exe failed" }
-if (-not $Version) { $Version = $env:GPU2EXE_VERSION }
+if (-not $Version) { $Version = Get-ToolEnvValue "VERSION" }
 if (-not $Version) { $Version = "0.1.1" }
 $cudaVer = "unknown"
 try {

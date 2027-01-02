@@ -64,7 +64,8 @@ The driver itself never touches CUDA; GPU work stays in child compiler calls.
 
 ### Single layout source (one stem -> all role names)
 
-`scripts/toolchain_paths.py` is the single source of truth. One stem (from `-ExeName` /
+`scripts/toolchain_paths.py` is the single source of truth. One stem (from `-ExeName` or
+the contract tool name: bootstrap `GPUCC_CPP_DESCENDANT_TOOL_NAME`, legacy
 `GPU2EXE_TOOL_NAME`, default `gpu2exe`) derives every role:
 
 | Role | Default stem `gpu2exe` | Renamed stem `mytool` |
@@ -137,10 +138,31 @@ argument, optional `:`), `/Fe`/`/Fd`/`/Fm` (consumed, ignored), `/mp*` (ignored)
 
 ## 4. Environment contract
 
-Existing Python driver env names (same precedence):
+`scripts/env_contract.json` is the single source of truth for the default tool
+name and environment variables. `scripts/tool_env.py` resolves names for Python;
+`scripts/gen_tool_env.py` emits `driver/tool_env_generated.h`, consumed by the
+header helper `driver/tool_env.h` (with a compile-check translation unit in
+`driver/tool_env.cpp`). The fixed bootstrap variable is
+`GPUCC_CPP_DESCENDANT_TOOL_NAME`; when unset, legacy `GPU2EXE_TOOL_NAME` and then
+`default_tool_name` apply. The canonical prefix uppercases the tool name,
+replaces non-alphanumeric runs with `_`, trims, and appends `_`
+(`gpu2exe` -> `GPU2EXE_`, `my-tool` -> `MY_TOOL_`). Every tool/upstream variable
+is `<PREFIX><SUFFIX>`; names below use the default `GPU2EXE_` prefix. Old
+`GPU2EXE_*` and upstream `GPUCC_*` names are accepted only through the contract's
+legacy alias table. Fixed OS/toolchain names (`PATH`, `TMP`, `TEMP`, `TMPDIR`,
+`INCLUDE`, `LIB`, `LIBPATH`, `CL`, etc.) stay literal.
+
+Contract metadata drives server forwarding (`forward=true` for `client` and
+`server_start` scopes; startup-scoped variables are never applied per request),
+cache-key inputs (`cache_key=true`, appended as canonical `suffix=value` pairs to
+object, preprocess-manifest and route-cache keys), and server startup config
+identity (`scope=server_start`). Changing `default_tool_name` in the JSON and
+rebuilding regenerates the header.
+
+Python driver env names (same precedence; default prefix shown):
 
 - Tools (legacy overrides; manifest roles are the default source):
-  `GPU2EXE`, `GPU2EXE_EXE`, `GPU2EXE_FRONT_CPU` (alias), `GPU2EXE_FRONT`,
+  `GPU2EXE` / `GPU2EXE_EXE`, `GPU2EXE_FRONT_CPU` (alias), `GPU2EXE_FRONT`,
   `GPU2EXE_FRONT_EXE`, `GPU2EXE_FRONT_GPU`, `GPU2EXE_GPU_FRONT_EXE`,
   `GPU2EXE_GPU_FRONT`, `GPU2EXE_CL`, `GPU2EXE_CL_EXE`
 - Branding/toolchain: `GPU2EXE_TOOL_NAME`, `GPU2EXE_EXE_NAME`, `GPU2EXE_RT_LIB_NAME`
@@ -168,7 +190,16 @@ Existing Python driver env names (same precedence):
   lookup and recording; enabled by default)
 - Direct-IR resident server: `GPU2EXE_SERVER` (`0`/`false`/`off`/`no`/`disable`
   forces local compile-only `--from-ir` processes; default auto-starts and reuses
-  the quiet 2-minute-idle server)
+  the quiet 2-minute-idle server), `GPU2EXE_SERVER_MICROBATCH_MS`,
+  `GPU2EXE_COMDAT_MEMO`, `GPU2EXE_COMDAT_MEMO_MB`, `GPU2EXE_COMDAT_MEMO_STATS`,
+  `GPU2EXE_PASSES`. The server request carries the tool name and forwarded env
+  snapshot; explicit `server_start` values that differ from the running server's
+  captured startup config force a server stop/restart with the client's env.
+- Upstream compiler knobs (canonical names under the prefix, legacy `GPUCC_*`
+  accepted): `TRACE`, `NO_PCH`, `MAX_PCHS`, `NO_COMP_PCH`, `KEEP_ASM`,
+  `NO_INPROC_ASM`, `NO_TAIL_SCHED`, `NO_ICF`, `NO_PAR_SPLIT`, `AS`,
+  `INCLUDE_DIR`, `PARSE_*`, `DUAL_LEAN*`, `ENABLE_LEAN`, `LEAN_LPW`,
+  `SOLO_SMS`, `SOLO_DRAIN`, `INLINE`, `LONG`.
 
 Native-only shims (documented; not used by callers in production):
 
@@ -182,6 +213,7 @@ Native-only shims (documented; not used by callers in production):
 | File | Responsibility | Python counterpart |
 |---|---|---|
 | `util.h/.cpp` | strings, paths, UTF-8/Wide, SHA-256 (BCrypt), file helpers, temp dirs | os/pathlib/hashlib/tempfile helpers |
+| `tool_env.h/.cpp`, `tool_env_generated.h` | env contract runtime: tool name/prefix, canonical and legacy names, typed getters, forwarding and cache-key pairs | `tool_env.py`, `gen_tool_env.py` |
 | `options.h/.cpp` | response files, driver args, env CPU-O2 list, cl args, normalization, TU list helpers | `parse_driver_args`, `_parse_name_list`, `parse_cl_args`, `normalize_cl_flags`, `force_o2`, `translate_gpu_c_flags`, `source_kind`, `output_path_for`, `display_tu`, `is_cpu_o2` |
 | `pch.h/.cpp` | GXPCH001 validation, frontend fingerprint, markers, inert-prelude/prefix checks, prefix length, cluster planning, cache digest/path | `pch_cache_file_valid`, `pch_front_fingerprint`, `pch_marker_offsets`, `pch_common_anchor*`, `pch_leading_is_inert_bytes`, `pch_prelude_is_inert`, `pch_prefix_skip_reason`, `longest_common_prefix_len`, `pch_plan_groups`, `build_cached_pch` key part |
 | `process.h/.cpp` | manifest-role/sibling tool discovery, `.py` command shaping, CreateProcessW + pipes + job object + timeout, output forwarding, GPU guard mutex | `resolve_tool`, `tool_command`, `build_tools`, `run_tool`, `gpu_guard_context`, `run_gpu_tool` |
@@ -256,7 +288,8 @@ and compare with the Python driver.
   logs from cl/front/gpu2exe are expected ASCII. This is a deliberate, documented
   divergence for non-ASCII child output.
 - GPU guard: when enabled, the tool is not `.py`, `<root>/scripts/gpu_guard.py` exists and
-  `GPU2EXE_GUARD_HELD != 1`, the driver acquires the same named kernel mutexes as
+  the contract `GUARD_HELD` variable (default `GPU2EXE_GUARD_HELD`) is not truthy, the
+  driver acquires the same named kernel mutexes as
   `gpu_guard.py`: workspace mutex `<tool>_ws_<sha256(normalized_cwd)[:16]>` then global
   mutex `<tool>_gpu_global`, waiting indefinitely. The receipt JSON in `%TEMP%` is not
   written by the scaffold (mutex semantics and serialization are identical; only
@@ -264,8 +297,9 @@ and compare with the Python driver.
 
 ## 7. State JSONL schema and summary
 
-- Path: `--state-file`, else `GPU2EXE_DRIVER_STATE` / `GPU2EXE_STATE_FILE`, else
-  `<temp>/gpu2exe_driver/state.jsonl`.
+- Path: `--state-file`, else the contract `DRIVER_STATE` / `STATE_FILE` variables
+  (default `GPU2EXE_DRIVER_STATE` / `GPU2EXE_STATE_FILE`), else
+  `<temp>/<tool>_driver/state.jsonl`.
 - Append: lock `<state>.lock` (1-byte exclusive lock), append one
   `json.dumps(record, ensure_ascii=True, sort_keys=True)` line plus `\n`, UTF-8 no BOM.
   Lock/IO errors are swallowed for `append_record` exactly like Python.

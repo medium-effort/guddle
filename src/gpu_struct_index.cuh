@@ -355,7 +355,7 @@ inline void run_gpu_structural_indexer(
     CUDA_CHECK(cudaMemcpy(&total_eofs, d_num_eofs, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(&num_braces, d_blk_bcnt_pre + num_blocks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (total_eofs > eof_cap) total_eofs = eof_cap;
-    if (getenv("GPUCC_TRACE") && total_eofs != num_tus) {
+    if (drv::tool_env::get_bool(drv::tool_env::EnvVar::TRACE) && total_eofs != num_tus) {
         fprintf(stderr, "[TRACE-IDX-WARN] total_eofs=%u != num_tus=%u (N=%u)\n", total_eofs, num_tus, N);
         fflush(stderr);
     }

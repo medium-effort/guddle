@@ -11933,7 +11933,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         C.cached_predefs_len == vfs.predefs_len && C.tmpl_hash_cap == want_hash_cap) {
         return; // Pass 0 + Template ALREADY CACHED!
     }
-    bool tr0 = (getenv("GPUCC_TRACE") != nullptr);
+    bool tr0 = drv::tool_env::get_bool(drv::tool_env::EnvVar::TRACE);
     cudaEvent_t p0e[8], p0c[5];
     if (tr0) {
         for (int i = 0; i < 8; i++) cudaEventCreate(&p0e[i]);
@@ -12238,7 +12238,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             k_vfs_compile_ifs<<<(h_num_ifs + 127u) / 128u, 128u>>>(
                 vfs, d_dirs, d_if_list, h_num_ifs, d_if_bc, d_cnts + 15, max_if_bc);
         }
-        if (getenv("GPUCC_TRACE")) {
+        if (drv::tool_env::get_bool(drv::tool_env::EnvVar::TRACE)) {
             CUDA_CHECK(cudaMemcpy(&h_folded, d_cnts + 14, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         }
     }
@@ -12365,7 +12365,7 @@ inline void run_gpu_preprocessor(
     bool heavy_hdrs = (vfs.num_files > 400 || linux_hdrs);
     CUDA_CHECK(cudaEventRecord(C.e0));
 
-    bool tr = (getenv("GPUCC_TRACE") != nullptr);
+    bool tr = drv::tool_env::get_bool(drv::tool_env::EnvVar::TRACE);
     cudaEvent_t et0, et1, et2, et3;
     if (tr) { cudaEventCreate(&et0); cudaEventCreate(&et1); cudaEventCreate(&et2); cudaEventCreate(&et3); }
 

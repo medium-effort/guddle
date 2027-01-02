@@ -743,12 +743,12 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
 
 #if defined(_WIN32)
 // Windows: no posix_spawn or /dev/shm. Write the `.s` to a temp file and run a GNU-compatible
-// assembler: `as --64` from PATH, or GPUCC_AS (command + leading args), which receives
-// `-o <out.o> <in.s>`, e.g. GPUCC_AS="zig cc -target x86_64-linux-gnu -c -x assembler".
+// assembler: `as --64` from PATH, or the contract AS variable (command + leading
+// args), which receives `-o <out.o> <in.s>`, e.g. a zig cc assembler command.
 static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
     static std::atomic<uint32_t> seq_gen{0};
     uint32_t seq = seq_gen.fetch_add(1);
-    bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
+    bool keep_s = drv::tool_env::get_bool(drv::tool_env::EnvVar::KEEP_ASM);
 
     char base[96];
     snprintf(base, sizeof(base), "/gpucc_as_%d_%u_%u", (int)getpid(), uid, seq);
@@ -762,7 +762,8 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     if (fclose(fp) != 0) wrote = false;
     if (!wrote) { unlink(spath.c_str()); return false; }
 
-    std::vector<std::string> args = plat_split_cmdline(getenv("GPUCC_AS"));
+    auto as_cmd = drv::tool_env::get_env(drv::tool_env::EnvVar::AS);
+    std::vector<std::string> args = plat_split_cmdline(as_cmd ? as_cmd->c_str() : nullptr);
     if (args.empty()) { args.push_back("as"); args.push_back("--64"); }
     args.push_back("-o");
     args.push_back(opath);
@@ -772,10 +773,12 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     if (rc != 0) {
         if (rc == -1) {
             fprintf(stderr, "gpu2exe: error: a source file has inline assembly that gpu2exe cannot assemble itself. "
-                            "Turn that assembly off, or set GPUCC_AS to a GNU assembler that writes x86-64 ELF objects\n");
+                            "Turn that assembly off, or set %s to a GNU assembler that writes x86-64 ELF objects\n",
+                    drv::tool_env::env_name(drv::tool_env::EnvVar::AS).c_str());
         } else {
-            fprintf(stderr, "gpucc: assembler '%s' failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect %s)\n",
-                    args[0].c_str(), rc, uid, spath.c_str());
+            fprintf(stderr, "gpucc: assembler '%s' failed (status=%d) on uid=%u (set %s=1 to inspect %s)\n",
+                    args[0].c_str(), rc, uid,
+                    drv::tool_env::env_name(drv::tool_env::EnvVar::KEEP_ASM).c_str(), spath.c_str());
         }
         unlink(opath.c_str());
         return false;
@@ -803,7 +806,7 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     static std::atomic<uint32_t> seq_gen{0};
     uint32_t seq = seq_gen.fetch_add(1);
     pid_t pid = getpid();
-    bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
+    bool keep_s = drv::tool_env::get_bool(drv::tool_env::EnvVar::KEEP_ASM);
 
     char opath[128];
     snprintf(opath, sizeof(opath), "/dev/shm/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
@@ -848,8 +851,9 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     int status = 0;
     waitpid(cpid, &status, 0);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "gpucc: /usr/bin/as failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect)\n",
-                WEXITSTATUS(status), uid);
+        fprintf(stderr, "gpucc: /usr/bin/as failed (status=%d) on uid=%u (set %s=1 to inspect)\n",
+                WEXITSTATUS(status), uid,
+                drv::tool_env::env_name(drv::tool_env::EnvVar::KEEP_ASM).c_str());
         unlink(opath);
         return false;
     }

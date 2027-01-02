@@ -8,8 +8,7 @@
 .PARAMETER SkipBuild
   Packs what is in build now, for example after running the tests on it.
 .PARAMETER ExeName
-  Base name of the built executable and runtime library (default: gpu2exe, which packs
-  build\gpu2exe.exe and build\gpu2exe_rt.lib).
+  Base name of the built executable and runtime library (default: env contract tool name).
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.1
 #>
@@ -17,15 +16,19 @@ param(
     [Parameter(Mandatory)][string]$Version,
     [string]$Arch = "sm_61,sm_75,sm_86,sm_120",
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount - 2),
-    [string]$ExeName = "gpu2exe",
+    [string]$ExeName = "",
     [switch]$SkipBuild
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build"
+$toolEnvPy = Join-Path $PSScriptRoot "tool_env.py"
+if (-not $PSBoundParameters.ContainsKey("ExeName") -or -not $ExeName) {
+    $ExeName = ((& python $toolEnvPy tool-name) -join "").Trim()
+}
 $stem = $ExeName.Trim()
 if ($stem -match '(?i)\.exe$') { $stem = $stem.Substring(0, $stem.Length - 4) }
-if (-not $stem) { $stem = "gpu2exe" }
+if (-not $stem) { $stem = ((& python $toolEnvPy tool-name) -join "").Trim() }
 $layoutJson = & python (Join-Path $PSScriptRoot "toolchain_paths.py") --layout --json --stem $stem
 if ($LASTEXITCODE -ne 0 -or -not $layoutJson) { throw "toolchain_paths.py failed" }
 $layout = ($layoutJson -join "`n") | ConvertFrom-Json
@@ -65,7 +68,7 @@ Copy-Item $programs "$out\build"
 Copy-Item $manifestPath "$out\build"
 Copy-Item (Join-Path $root "LICENSE") $out
 Copy-Item (Join-Path $root "cxx\cpp2exe.ps1") "$out\cxx"
-foreach ($script in "compiler_driver.py", "toolchain_paths.py", "gpu_guard.py") {
+foreach ($script in "compiler_driver.py", "toolchain_paths.py", "tool_env.py", "env_contract.json", "gpu_guard.py") {
     Copy-Item (Join-Path $root "scripts\$script") "$out\scripts"
 }
 Copy-Item -Recurse (Join-Path $root "include"), (Join-Path $root "mingw") $out

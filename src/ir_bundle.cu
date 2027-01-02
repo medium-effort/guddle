@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+namespace te = drv::tool_env;
+
 struct IrBundleWorkspace::Impl {
     IrOp* d_ops = nullptr; size_t cap_ops = 0;
     FuncJob* d_jobs = nullptr; size_t cap_jobs = 0;
@@ -507,36 +509,17 @@ struct ComdatMemoEntry {
     uint32_t token_count = 0;
 };
 
-static std::string memo_env_lower(const char* name) {
-    const char* raw = getenv(name);
-    if (!raw) return {};
-    std::string v;
-    for (const char* p = raw; *p; ++p) {
-        char c = *p;
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') v.push_back(c);
-    }
-    return v;
-}
-
 static bool memo_env_disabled() {
-    const std::string v = memo_env_lower("GPU2EXE_COMDAT_MEMO");
-    return v == "0" || v == "false" || v == "off" || v == "no" || v == "disable" || v == "disabled";
+    return !te::get_bool(te::EnvVar::COMDAT_MEMO);
 }
 
 static bool memo_stats_enabled() {
-    const std::string v = memo_env_lower("GPU2EXE_COMDAT_MEMO_STATS");
-    return !(v.empty() || v == "0" || v == "false" || v == "off" || v == "no" || v == "disable" || v == "disabled");
+    return te::get_bool(te::EnvVar::COMDAT_MEMO_STATS);
 }
 
 static size_t memo_budget_bytes() {
-    const char* raw = getenv("GPU2EXE_COMDAT_MEMO_MB");
-    long mb = 64;
-    if (raw && *raw) {
-        char* endp = nullptr;
-        const long v = strtol(raw, &endp, 10);
-        if (endp && endp != raw && *endp == '\0' && v > 0) mb = v;
-    }
+    long mb = static_cast<long>(te::get_int(te::EnvVar::COMDAT_MEMO_MB));
+    if (mb <= 0) mb = 64;
     if (mb > 1024) mb = 1024;
     if (mb < 1) mb = 1;
     return (size_t)mb * 1024u * 1024u;
@@ -927,10 +910,7 @@ static bool ir_bundle_compile_impl(const std::vector<std::string>& paths,
     IrBundleMemo::Impl* memo_impl = (memo && memo->impl && memo->impl->enabled) ? memo->impl : nullptr;
     const bool memo_on = memo_impl != nullptr;
     const bool stats_on = memo_on && memo_stats_enabled();
-    const uint32_t pass_mask = [] {
-        const char* only = getenv("GPU2EXE_PASSES");
-        return only ? (uint32_t)atoi(only) : 1023u;
-    }();
+    const uint32_t pass_mask = static_cast<uint32_t>(te::get_int(te::EnvVar::PASSES));
     IrBundleMemo::Impl::Snapshot stats_before{};
     if (stats_on) stats_before = memo_impl->snapshot();
 

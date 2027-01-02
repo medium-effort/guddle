@@ -62,6 +62,7 @@ $suites = [ordered]@{
     "cxx_test_to_ir" = @{ cmd = "python cxx/test_to_ir.py"; timeout = 180 }
     "cxx_test_cxx20_cpu" = @{ cmd = "python cxx/test_cxx20.py --cpu"; timeout = 180 }
     "cxx_test_front_regressions" = @{ cmd = "python cxx/test_front_regressions.py"; timeout = 180 }
+    "test_env_contract" = @{ cmd = "python tests/win64/test_env_contract.py"; timeout = 60 }
     "test_native_driver" = @{ cmd = "python tests/win64/test_native_driver.py"; timeout = 240 }
     # Placeholder hook for the native doctest quick tier: runs the native runner
     # if it has been built, otherwise succeeds as a no-op so quick tier stays green.

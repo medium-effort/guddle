@@ -24,8 +24,8 @@ Python runners:
     with gpu_guard.acquire("gpu", workspace=ROOT):
         ...
 
-PowerShell runners re-exec through the CLI wrapper and check
-GPU2EXE_GUARD_HELD so the nested process does not guard twice:
+PowerShell runners re-exec through the CLI wrapper and check the contract
+GUARD_HELD variable so the nested process does not guard twice:
 
     python scripts/gpu_guard.py --kind nvcc --workspace <root> -- <command...>
 """
@@ -41,6 +41,7 @@ import tempfile
 import time
 
 import toolchain_paths
+import tool_env
 
 
 def global_names():
@@ -238,7 +239,7 @@ def _main(argv=None):
     with acquire(args.kind, workspace=args.workspace, no_global_guard=args.no_global_guard,
                  label=label, timeout=args.timeout):
         env = dict(os.environ)
-        env["GPU2EXE_GUARD_HELD"] = "1"
+        env[tool_env.env_name("GUARD_HELD")] = "1"
         try:
             return subprocess.run(command, env=env).returncode
         except FileNotFoundError:

@@ -11,10 +11,14 @@
 param([string]$Name = "front", [string[]]$Arch = @(), [switch]$HostOnly, [switch]$NoGlobalGuard, [string]$Stem = "")
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
+$toolEnvPy = Join-Path $root "scripts\tool_env.py"
+function Get-ToolEnvValue([string]$suffix) { ((& python $toolEnvPy get $suffix) -join "").Trim() }
+function Get-ToolEnvName([string]$suffix) { ((& python $toolEnvPy env-name $suffix) -join "").Trim() }
+function Get-ToolEnvBool([string]$suffix) { ((& python $toolEnvPy get-bool $suffix) -join "").Trim() -eq "1" }
 
 # Serialize nvcc/ptxas builds across runners with Windows named kernel mutexes.
 # HostOnly uses cl only and takes no build guard.
-if (-not $HostOnly -and -not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
+if (-not $HostOnly -and -not $NoGlobalGuard -and -not (Get-ToolEnvBool "GUARD_HELD")) {
     $guardArgs = @((Join-Path $root "scripts\gpu_guard.py"), "--kind", "nvcc", "--workspace", $root, "--",
         "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "-Name", $Name)
     if ($Arch -and $Arch.Count) { $guardArgs += @("-Arch", ($Arch -join ",")) }
@@ -83,15 +87,17 @@ if ($HostOnly) {
     $Arch = @($Arch | ForEach-Object { $_ -split "," } | Where-Object { $_ })
     # sm_120 is made from the general code for sm_86. From its own, CUDA 12.8 was still busy with arch_d.cu after 25 minutes; this way takes 3.
     $target = @(if ($Arch.Count -eq 1 -and $Arch[0] -ne "sm_120") { "-arch=$Arch" } else { $Arch | ForEach-Object { "-gencode=arch=$($_ -replace 'sm_120', 'sm_86' -replace 'sm_', 'compute_'),code=$_" } })
-    # Optional sccache wrapper: set GPU2EXE_SCCACHE=1 (or a path to sccache.exe).
+    # Optional sccache wrapper: set the contract SCCACHE variable to 1 (or a path to sccache.exe).
+    $sccacheSetting = Get-ToolEnvValue "SCCACHE"
+    $sccacheName = Get-ToolEnvName "SCCACHE"
     $sccache = $null
-    if ($env:GPU2EXE_SCCACHE -and $env:GPU2EXE_SCCACHE -notin @("0", "false", "off")) {
-        if ($env:GPU2EXE_SCCACHE -in @("1", "true", "on")) {
+    if ($sccacheSetting -and $sccacheSetting -notin @("0", "false", "off")) {
+        if ($sccacheSetting -in @("1", "true", "on")) {
             $sc = Get-Command sccache.exe -ErrorAction SilentlyContinue
-            if (-not $sc) { throw "sccache.exe not found on PATH (set GPU2EXE_SCCACHE to its path)" }
+            if (-not $sc) { throw "sccache.exe not found on PATH (set $sccacheName to its path)" }
             $sccache = $sc.Source
         } else {
-            $sccache = $env:GPU2EXE_SCCACHE
+            $sccache = $sccacheSetting
             if (-not (Test-Path $sccache)) { throw "sccache not found: $sccache" }
         }
     }

@@ -10,19 +10,24 @@
 .PARAMETER NoGlobalGuard
   Skip the machine-wide GPU guard mutex (the workspace guard is still held).
 .PARAMETER ExeName
-  Base name of the compiler executable in build (default: gpu2exe).
+  Base name of the compiler executable in build (default: env contract tool name).
 #>
-param([switch]$MsvcOnly, [string]$Headers = (Join-Path (Split-Path -Parent $PSScriptRoot) "mingw\include"), [string]$ExeName = "gpu2exe", [switch]$NoGlobalGuard)
+param([switch]$MsvcOnly, [string]$Headers = (Join-Path (Split-Path -Parent $PSScriptRoot) "mingw\include"), [string]$ExeName = "", [switch]$NoGlobalGuard)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+$toolEnvPy = Join-Path $root "scripts\tool_env.py"
+if (-not $PSBoundParameters.ContainsKey("ExeName") -or -not $ExeName) {
+    $ExeName = ((& python $toolEnvPy tool-name) -join "").Trim()
+}
 $src = Join-Path $root "tests\win64"
 $exe = Join-Path $root "build\$ExeName.exe"
 $out = Join-Path $root "build\win64"
 New-Item -ItemType Directory -Force $out | Out-Null
 
 # Serialize GPU test runs across runners with Windows named kernel mutexes.
-# The wrapper sets GPU2EXE_GUARD_HELD so the nested run does not guard twice.
-if (-not $NoGlobalGuard -and -not $env:GPU2EXE_GUARD_HELD) {
+# The wrapper sets the contract GUARD_HELD variable so the nested run does not guard twice.
+$guardHeld = ((& python $toolEnvPy get-bool GUARD_HELD) -join "").Trim() -eq "1"
+if (-not $NoGlobalGuard -and -not $guardHeld) {
     $guardArgs = @((Join-Path $root "scripts\gpu_guard.py"), "--kind", "gpu", "--workspace", $root, "--",
         "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
     if ($MsvcOnly) { $guardArgs += "-MsvcOnly" }

@@ -13,6 +13,7 @@
 
 #include "obj_cache.h"
 #include "state.h"
+#include "tool_env.h"
 #include "util.h"
 
 namespace drv {
@@ -32,10 +33,7 @@ std::mutex g_route_cache_mutex;
 std::atomic<unsigned long long> g_route_temp_seq{0};
 
 bool route_cache_env_disabled() {
-    auto env = getenv_opt("GPU2EXE_ROUTE_CACHE");
-    if (!env.has_value()) return false;
-    std::string low = lower_ascii(trim_copy(*env));
-    return low == "0" || low == "false" || low == "off" || low == "no";
+    return tool_env::is_disabled(tool_env::EnvVar::ROUTE_CACHE);
 }
 
 bool touch_file_mtime(const std::string& path) {
@@ -145,6 +143,14 @@ NegativeRouteCache::EntryKey NegativeRouteCache::build_key(const std::string& so
     h.push_back('\0');
     h += "tools=";
     h += tool_fingerprint_;
+    h.push_back('\0');
+    h += "env=";
+    for (const auto& entry : tool_env::cache_key_env_pairs()) {
+        h += entry.first;
+        h.push_back('=');
+        h += entry.second;
+        h.push_back('\0');
+    }
     out.key = sha256_hex(h);
     return out;
 }

@@ -49,11 +49,13 @@ if (Test-Path "$Drive\") { throw "Drive $Drive is already in use; pass -Drive wi
 $tmpDir = Join-Path $repoRoot ".cache\tmp"
 $cacheDir = Join-Path $repoRoot ".cache\sccache"
 New-Item -ItemType Directory -Force $tmpDir | Out-Null
-$oldTmp = $env:TMP; $oldTemp = $env:TEMP; $oldCacheDir = $env:SCCACHE_DIR; $oldUseSccache = $env:GPU2EXE_SCCACHE
+$sccacheEnv = ((& python (Join-Path $root "scripts\tool_env.py") env-name SCCACHE) -join "").Trim()
+$oldTmp = $env:TMP; $oldTemp = $env:TEMP; $oldCacheDir = $env:SCCACHE_DIR
+$oldUseSccache = [Environment]::GetEnvironmentVariable($sccacheEnv, "Process")
 $env:TMP = $tmpDir
 $env:TEMP = $tmpDir
 if (-not $env:SCCACHE_DIR) { $env:SCCACHE_DIR = $cacheDir }
-if (-not $env:GPU2EXE_SCCACHE) { $env:GPU2EXE_SCCACHE = "1" }
+if (-not $oldUseSccache) { [Environment]::SetEnvironmentVariable($sccacheEnv, "1", "Process") }
 & cmd /c "subst $Drive `"$root`""
 if ($LASTEXITCODE -ne 0) { throw "subst $Drive failed" }
 $code = 1
@@ -70,6 +72,6 @@ try {
     if ($null -eq $oldTmp) { Remove-Item Env:TMP -ErrorAction SilentlyContinue } else { $env:TMP = $oldTmp }
     if ($null -eq $oldTemp) { Remove-Item Env:TEMP -ErrorAction SilentlyContinue } else { $env:TEMP = $oldTemp }
     if ($null -eq $oldCacheDir) { Remove-Item Env:SCCACHE_DIR -ErrorAction SilentlyContinue } else { $env:SCCACHE_DIR = $oldCacheDir }
-    if ($null -eq $oldUseSccache) { Remove-Item Env:GPU2EXE_SCCACHE -ErrorAction SilentlyContinue } else { $env:GPU2EXE_SCCACHE = $oldUseSccache }
+    if ($null -eq $oldUseSccache) { [Environment]::SetEnvironmentVariable($sccacheEnv, $null, "Process") } else { [Environment]::SetEnvironmentVariable($sccacheEnv, $oldUseSccache, "Process") }
 }
 exit $code

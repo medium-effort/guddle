@@ -15,6 +15,7 @@
 #include <tuple>
 
 #include "state.h"
+#include "tool_env.h"
 #include "util.h"
 
 namespace fs = std::filesystem;
@@ -34,7 +35,6 @@ static std::atomic<unsigned long long> g_temp_seq{0};
 // Process-lifetime cache of parsed pp_cache manifests. In a short-lived driver
 // process this is a single use; in the warm-hit daemon it avoids re-reading and
 // re-parsing the same manifest on every request.
-static std::map<std::string, JsonValue> g_pp_manifest_cache;
 static std::mutex g_binary_cache_mutex;
 static std::map<std::string, std::shared_ptr<BinaryHashCache>> g_binary_caches;
 
@@ -58,20 +58,13 @@ static std::vector<std::string> show_includes_lines(const std::string& log) {
     return out;
 }
 
-static bool env_cache_disabled(const char* name) {
-    auto env = getenv_opt(name);
-    if (!env.has_value()) return false;
-    std::string low = lower_ascii(trim_copy(*env));
-    return low == "0" || low == "false" || low == "off" || low == "no";
-}
-
 static bool obj_cache_env_disabled() {
-    return env_cache_disabled("GPU2EXE_OBJ_CACHE");
+    return tool_env::is_disabled(tool_env::EnvVar::OBJ_CACHE);
 }
 
 static bool pp_cache_env_disabled() {
-    return env_cache_disabled("GPU2EXE_PP_CACHE") ||
-           env_cache_disabled("GPU2EXE_PREPROCESS_CACHE");
+    return tool_env::is_disabled(tool_env::EnvVar::PP_CACHE) ||
+           tool_env::is_disabled(tool_env::EnvVar::PREPROCESS_CACHE);
 }
 
 static bool json_to_int64(const JsonValue& v, long long& out) {
@@ -116,7 +109,7 @@ static long long obj_cache_limit_bytes(const Options& opts) {
         if (v < 0) return 0;
         return static_cast<long long>(v);
     }
-    std::string env_bytes = getenv_str("GPU2EXE_OBJ_CACHE_LIMIT_BYTES");
+    std::string env_bytes = tool_env::get_string(tool_env::EnvVar::OBJ_CACHE_LIMIT_BYTES);
     if (!env_bytes.empty()) {
         double v = 0.0;
         if (parse_float_strict(env_bytes, v)) {
@@ -131,7 +124,7 @@ static long long obj_cache_limit_bytes(const Options& opts) {
         have_mb = true;
     }
     if (!have_mb) {
-        std::string env_mb = getenv_str("GPU2EXE_OBJ_CACHE_LIMIT_MB");
+        std::string env_mb = tool_env::get_string(tool_env::EnvVar::OBJ_CACHE_LIMIT_MB);
         if (!env_mb.empty()) {
             double v = 0.0;
             if (parse_float_strict(env_mb, v)) {
@@ -291,7 +284,7 @@ ObjectCacheHook::ObjectCacheHook(const Options& opts, const Tools& tools,
     if (opts_.obj_cache_dir.has_value() && !opts_.obj_cache_dir->empty()) {
         base = *opts_.obj_cache_dir;
     } else {
-        std::string env_dir = getenv_str("GPU2EXE_OBJ_CACHE_DIR");
+        std::string env_dir = tool_env::get_string(tool_env::EnvVar::OBJ_CACHE_DIR);
         if (!env_dir.empty()) base = env_dir;
         else base = opts_.work_dir.has_value() ? *opts_.work_dir : temp_dir();
     }
@@ -300,8 +293,8 @@ ObjectCacheHook::ObjectCacheHook(const Options& opts, const Tools& tools,
     } else {
         root_ = join_path(base, kObjCacheDirName);
     }
-    std::string pp_env_dir = getenv_str("GPU2EXE_PREPROCESS_CACHE_DIR");
-    if (pp_env_dir.empty()) pp_env_dir = getenv_str("GPU2EXE_PP_CACHE_DIR");
+    std::string pp_env_dir = tool_env::get_string(tool_env::EnvVar::PREPROCESS_CACHE_DIR);
+    if (pp_env_dir.empty()) pp_env_dir = tool_env::get_string(tool_env::EnvVar::PP_CACHE_DIR);
     if (!pp_env_dir.empty()) {
         if (starts_with(lower_ascii(basename(pp_env_dir)), kPpCacheDirName)) {
             pp_root_ = pp_env_dir;
@@ -368,6 +361,14 @@ std::string ObjectCacheHook::lookup_key(const std::string& source, const std::st
     h.push_back('\0');
     h += "tools=";
     h += tool_fingerprint_;
+    h.push_back('\0');
+    h += "env=";
+    for (const auto& entry : tool_env::cache_key_env_pairs()) {
+        h += entry.first;
+        h.push_back('=');
+        h += entry.second;
+        h.push_back('\0');
+    }
     return sha256_hex(h);
 }
 
@@ -402,6 +403,14 @@ std::string ObjectCacheHook::manifest_key(const std::string& source, const std::
     h.push_back('\0');
     h += "tools=";
     h += tool_fingerprint_;
+    h.push_back('\0');
+    h += "env=";
+    for (const auto& entry : tool_env::cache_key_env_pairs()) {
+        h += entry.first;
+        h.push_back('=');
+        h += entry.second;
+        h.push_back('\0');
+    }
     return sha256_hex(h);
 }
 
@@ -619,7 +628,6 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
     std::string source_norm = normcase_path(source_abs);
     std::lock_guard<std::mutex> lock(g_obj_cache_mutex);
     auto invalid = [&]() {
-        g_pp_manifest_cache.erase(manifest_path);
         remove_file(manifest_path);
         return miss;
     };
@@ -691,6 +699,10 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
     if (!ost.ok || ost.is_dir || ost.size <= 0 || ost.size != expected_size) {
         return invalid();
     }
+    const JsonValue* obj_sha = manifest.get("object_sha256");
+    if (obj_sha && obj_sha->is_string()) {
+        if (sha256_file_hex(object_path) != obj_sha->s) return invalid();
+    }
     std::vector<std::string> notes;
     const JsonValue* notes_field = manifest.get("include_notes");
     if (notes_field) {
@@ -710,6 +722,7 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
 
 void ObjectCacheHook::store_manifest_locked(const std::string& source, const std::string& kind,
                                             const std::string& obj_key, long long obj_size,
+                                            const std::string& obj_sha256,
                                             const std::vector<Dep>& deps,
                                             const std::vector<std::string>& notes) {
     if (!pp_enabled_) return;
@@ -738,6 +751,7 @@ void ObjectCacheHook::store_manifest_locked(const std::string& source, const std
     }
     manifest.set("deps", std::move(deps_json));
     manifest.set("size", JsonValue::make_int(obj_size));
+    manifest.set("object_sha256", JsonValue::make_string(obj_sha256));
     JsonValue notes_json = JsonValue::make_array();
     for (const std::string& note : notes) notes_json.push(JsonValue::make_string(note));
     manifest.set("include_notes", std::move(notes_json));
@@ -758,7 +772,6 @@ void ObjectCacheHook::store_manifest_locked(const std::string& source, const std
         remove_file(tmp);
         return;
     }
-    g_pp_manifest_cache.erase(dst_path);
 }
 
 bool ObjectCacheHook::has_cache_hit(const std::string& source, const std::string& kind) {
@@ -820,7 +833,6 @@ ObjCacheHit ObjectCacheHook::lookup_restore(const std::string& source, const std
             }
             {
                 std::lock_guard<std::mutex> lock(g_obj_cache_mutex);
-                g_pp_manifest_cache.erase(hit.manifest_path);
                 remove_file(hit.manifest_path);
             }
         }
@@ -873,7 +885,8 @@ void ObjectCacheHook::store(const std::string& source, const std::string& kind,
     manifest.set("object_path", JsonValue::make_string(object_path));
     manifest.set("size", JsonValue::make_int(obj_size));
     manifest.set("output_size", JsonValue::make_int(obj_size));
-    manifest.set("object_sha256", JsonValue::make_string(sha256_file_hex(obj_abs)));
+    const std::string obj_sha = sha256_file_hex(obj_abs);
+    manifest.set("object_sha256", JsonValue::make_string(obj_sha));
     manifest.set("source", JsonValue::make_string(absolute_path(source)));
     manifest.set("source_sha256", JsonValue::make_string(source_sha));
     manifest.set("preprocessed_sha256", JsonValue::make_string(pre_sha));
@@ -929,7 +942,7 @@ void ObjectCacheHook::store(const std::string& source, const std::string& kind,
     if (ok) {
         evict_locked();
         if (!pre_sha.empty() && deps_complete && file_exists(object_path)) {
-            store_manifest_locked(source, kind, key, obj_size, deps, notes);
+            store_manifest_locked(source, kind, key, obj_size, obj_sha, deps, notes);
         }
     }
 }

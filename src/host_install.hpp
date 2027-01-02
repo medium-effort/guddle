@@ -22,6 +22,8 @@
 #include <system_error>
 #include <vector>
 
+#include "../driver/tool_env.h"
+
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -488,7 +490,7 @@ static std::wstring install_help_text(const std::wstring& stem, const std::wstri
            L"\n"
            L"Copies the running executable and its portable hybrid compiler driver bundle\n"
            L"(" + driver_name + L", " + front_name + L", " + front_cpu_name + L", " + rt_name + L",\n"
-           L"include\\, mingw\\, compiler_driver.py, toolchain_paths.py) from the folder of\n"
+           L"include\\, mingw\\, compiler_driver.py, toolchain_paths.py, tool_env.py, env_contract.json) from the folder of\n"
            L"the running program into a folder on this computer.\n"
            L"\n"
            L"Default folder: " + default_dir + L"\n"
@@ -750,7 +752,7 @@ static int cmd_install(const std::vector<std::wstring>& args, const std::wstring
         if (!copy_named(driver_src, L"compiler_driver.py", false)) return 1;
     }
     // Python fallback support module (needed by compiler_driver.py when the
-    // explicit GPU2EXE_DRIVER=python escape is used).
+    // explicit DRIVER=python escape is used).
     fs::path toolchain_src;
     {
         const fs::path parent = src_dir.parent_path();
@@ -769,6 +771,29 @@ static int cmd_install(const std::vector<std::wstring>& args, const std::wstring
         print_msg(L"  skipped (not found): toolchain_paths.py\n");
     } else {
         if (!copy_named(toolchain_src, L"toolchain_paths.py", false)) return 1;
+    }
+    // Env contract resolver and data used by compiler_driver.py and toolchain_paths.py.
+    const wchar_t* support_names[] = { L"tool_env.py", L"env_contract.json" };
+    for (const wchar_t* support_name : support_names) {
+        fs::path support_src;
+        {
+            const fs::path parent = src_dir.parent_path();
+            std::vector<fs::path> cands;
+            if (!driver_src.empty()) cands.push_back(driver_src.parent_path() / support_name);
+            cands.push_back(src_dir / support_name);
+            if (!parent.empty()) cands.push_back(parent / L"scripts" / support_name);
+            for (const auto& c : cands) {
+                if (path_is_file(c)) {
+                    support_src = c;
+                    break;
+                }
+            }
+        }
+        if (support_src.empty()) {
+            print_msg(L"  skipped (not found): " + std::wstring(support_name) + L"\n");
+        } else if (!copy_named(support_src, support_name, false)) {
+            return 1;
+        }
     }
 
     if (!copy_named(source_manifest, L"build-manifest.json", true)) return 1;
@@ -1055,7 +1080,8 @@ inline int verify_install(const std::wstring& prefix, const std::wstring& stem) 
             if (has_suffix_ci(name, L"_rt.lib")) add_candidate(name);
         }
     }
-    for (const wchar_t* name : { L"compiler_driver.py", L"toolchain_paths.py", L"build-manifest.json" }) {
+    for (const wchar_t* name : { L"compiler_driver.py", L"toolchain_paths.py", L"tool_env.py",
+                                 L"env_contract.json", L"build-manifest.json" }) {
         add_candidate(name);
     }
     std::set<std::wstring> seen;
@@ -1083,7 +1109,7 @@ inline int verify_install(const std::wstring& prefix, const std::wstring& stem) 
 
 inline std::wstring current_exe_stem() {
     std::wstring p;
-    if (!module_exe_path(p)) return L"gpu2exe";
+    if (!module_exe_path(p)) return utf8_to_wide(std::string(drv::tool_env::default_tool_name()));
     return exe_stem(p);
 }
 

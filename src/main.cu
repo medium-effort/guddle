@@ -20,6 +20,8 @@
 #include <cstdlib>
 #include <cstring>
 
+namespace te = drv::tool_env;
+
 static std::string self_exe_path() {
 #if defined(_WIN32)
     char* p = nullptr;
@@ -34,6 +36,13 @@ static std::string self_exe_path() {
 #endif
 }
 
+static std::string runtime_lib_path() {
+    std::filesystem::path exe(self_exe_path());
+    std::string stem = exe.stem().string();
+    if (stem.empty()) stem = te::tool_name();
+    return (exe.parent_path() / (stem + "_rt.lib")).string();
+}
+
 // Windows and C library headers that come with gpu2exe (see mingw/README.md); searched last.
 static std::string bundled_headers(const std::string& builtin_inc) {
     std::error_code ec;
@@ -45,9 +54,9 @@ static std::string bundled_headers(const std::string& builtin_inc) {
 }
 
 static std::string resolve_builtin_inc() {
-    if (const char* env_inc = getenv("GPUCC_INCLUDE_DIR")) {
-        if (env_inc[0] && std::filesystem::is_directory(env_inc)) {
-            std::string s = env_inc;
+    if (auto env_inc = te::get_env(te::EnvVar::INCLUDE_DIR)) {
+        if (!env_inc->empty() && std::filesystem::is_directory(*env_inc)) {
+            std::string s = *env_inc;
             plat_fwd_slashes(s);
             return s;
         }
@@ -582,7 +591,8 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
     HostVfsBuilder vfs_b;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
-    bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
+    bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 &&
+                       !te::get_bool(te::EnvVar::NO_PCH));
     uint32_t max_pchs = 0u;
     if (enable_pch) {
         size_t n_in = opt.inputs.size();
@@ -597,8 +607,8 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
         } else if (n_in >= 400) max_pchs = high_vram ? 20u : 12u;
         else if (n_in >= 128)  max_pchs = 8u;
         else                   max_pchs = 4u;
-        if (const char* env_pchs = getenv("GPUCC_MAX_PCHS")) {
-            int v = atoi(env_pchs);
+        if (auto env_pchs = te::get_env(te::EnvVar::MAX_PCHS)) {
+            int v = atoi(env_pchs->c_str());
             if (v >= 0 && v <= 32) max_pchs = (uint32_t)v;
         }
     }
@@ -623,7 +633,7 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
         req_key.reserve(env_key.size() + opt.inputs.size() * 64 + 64);
         req_key.append(env_key);
         req_key.push_back(enable_pch ? 'P' : 'N');
-        req_key.push_back(getenv("GPUCC_NO_COMP_PCH") ? 'S' : 'C');
+        req_key.push_back(te::get_bool(te::EnvVar::NO_COMP_PCH) ? 'S' : 'C');
         req_key.append(std::to_string(max_pchs)); req_key.push_back('\0');
         for (const auto& s : opt.inputs) { req_key.append(s); req_key.push_back('\0'); }
     }
@@ -646,7 +656,7 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
         pch_plan        = daemon->vfs_snap.cached_pch_plan;
         cur_pch_sig_lo  = daemon->vfs_snap.pch_sig_lo;
         cur_pch_sig_hi  = daemon->vfs_snap.pch_sig_hi;
-        if (getenv("GPUCC_TRACE")) {
+        if (te::get_bool(te::EnvVar::TRACE)) {
             fprintf(stderr, "[TRACE-VFS] Daemon Tier-1 VRAM VFS+Pass0 cache HIT (%zu files, %zu dirs validated)\n",
                     daemon->vfs_snap.tracked_files.size(), daemon->vfs_snap.tracked_dirs.size());
             fflush(stderr);
@@ -725,7 +735,8 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
     // TUs across Waves 0..W-2 (balanced VRAM & GPU load), preserving exact original `gidx` filenames!
     std::vector<uint32_t> wave_order(total_tus);
     for (uint32_t i = 0; i < total_tus; i++) wave_order[i] = i;
-    if (num_waves > 1 && !getenv("GPUCC_NO_TAIL_SCHED") && tu_tail_weights.size() == total_tus) {
+    if (num_waves > 1 && !te::get_bool(te::EnvVar::NO_TAIL_SCHED) &&
+        tu_tail_weights.size() == total_tus) {
         std::vector<uint32_t> sorted_idx(total_tus);
         for (uint32_t i = 0; i < total_tus; i++) sorted_idx[i] = i;
         std::sort(sorted_idx.begin(), sorted_idx.end(), [&](uint32_t a, uint32_t b) {
@@ -903,7 +914,7 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
                 // Tier-1 HIT: VFS + Pass0 + C.pch_states + GpuPchContext ALL hot in VRAM -> 0.00ms!
                 active_pch = &daemon->cached_pch;
                 pch_build_ms = 0.0;
-                if (getenv("GPUCC_TRACE")) {
+                if (te::get_bool(te::EnvVar::TRACE)) {
                     fprintf(stderr, "[TRACE-PCH] Daemon Tier-1 VRAM PCH cache HIT (%u PCHs, 0.00ms!)\n", active_pch->num_pchs);
                     fflush(stderr);
                 }
@@ -912,7 +923,7 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
                 // Reuse GpuPchContext (skip PCH Pass2/Lex/Idx/Decl!) and refresh Pass0 + PCH Pass1 states only!
                 gpu_pp_refresh_pch_states(vfs, pch_plan.synth_fids, pch_build_ms);
                 active_pch = &daemon->cached_pch;
-                if (getenv("GPUCC_TRACE")) {
+                if (te::get_bool(te::EnvVar::TRACE)) {
                     fprintf(stderr, "[TRACE-PCH] Daemon Tier-2 VRAM PCH cache HIT (%u PCHs, refresh=%.2fms!)\n",
                             active_pch->num_pchs, pch_build_ms);
                     fflush(stderr);
@@ -957,7 +968,7 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
     TokenStreamSoA local_ts{};
     TokenStreamSoA& ts = daemon ? daemon->ts : local_ts;
 
-    bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
+    bool do_trace = te::get_bool(te::EnvVar::TRACE);
     for (uint32_t w = 0; w < num_waves; w++) {
         if (gpu_low_vram() && w > 0 && gpu_vram_under_pressure()) gpu_arch_d_release_pool();
         auto tw_s0 = std::chrono::high_resolution_clock::now();
@@ -1193,10 +1204,6 @@ static int run_compile(const CliOpts& opt_in, DaemonState* daemon, bool exit_whe
 // ============================================================
 // Compiling in the background process (see host_server.hpp)
 // ============================================================
-static const char* const FORWARDED_ENV[] = {
-    "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH", "GPUCC_KEEP_ASM",
-    "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_NO_ICF", "GPUCC_NO_PAR_SPLIT", "GPUCC_AS", "PATH"
-};
 
 static void put(std::string& b, const std::string& s) {
     const uint32_t n = (uint32_t)s.size();
@@ -1233,7 +1240,8 @@ static std::string pack_request(const CliOpts& o) {
     std::string b;
     char cwd[4096];
     put(b, ::getcwd(cwd, sizeof(cwd)) ? cwd : "");
-    for (const char* k : FORWARDED_ENV) { const char* v = getenv(k); put(b, v ? v : ""); }
+    put(b, te::tool_name());
+    for (const auto& entry : te::forwarded_env_pairs()) put(b, entry.second);
     for (const auto* v : {&o.inputs, &o.inc_dirs, &o.after_inc_dirs, &o.defines, &o.force_includes}) put(b, *v);
     for (const auto* v : {&o.out_file, &o.out_dir, &o.emit_archive, &o.builtin_inc, &o.from_ir,
                           &o.from_ir_list, &o.from_ir_status}) put(b, *v);
@@ -1244,13 +1252,16 @@ static std::string pack_request(const CliOpts& o) {
 struct DecodedRequest {
     CliOpts opt;
     std::string cwd;
+    std::string tool_name;
     std::vector<std::string> env;
 };
 static bool decode_request(const std::string& b, DecodedRequest& out) {
     Reader r{b};
     out.cwd = r.str();
+    out.tool_name = r.str();
     out.env.clear();
-    for (size_t i = 0; i < sizeof(FORWARDED_ENV) / sizeof(FORWARDED_ENV[0]); ++i) {
+    const size_t env_count = te::forwarded_env_entries().size();
+    for (size_t i = 0; i < env_count; ++i) {
         out.env.push_back(r.str());
     }
     for (auto* v : {&out.opt.inputs, &out.opt.inc_dirs, &out.opt.after_inc_dirs, &out.opt.defines,
@@ -1266,9 +1277,27 @@ static bool decode_request(const std::string& b, DecodedRequest& out) {
     out.opt.compile_flags = (uint32_t)r.num();
     return r.ok && r.pos == b.size();
 }
+static void set_request_env(const std::string& name, const std::string& value) {
+    if (value.empty()) ::unsetenv(name.c_str());
+    else ::setenv(name.c_str(), value.c_str(), 1);
+}
 static void apply_request_env(const DecodedRequest& req) {
-    for (size_t i = 0; i < sizeof(FORWARDED_ENV) / sizeof(FORWARDED_ENV[0]); ++i) {
-        ::setenv(FORWARDED_ENV[i], i < req.env.size() ? req.env[i].c_str() : "", 1);
+    const auto entries = te::forwarded_env_entries();
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        const std::string value = i < req.env.size() ? req.env[i] : std::string();
+        if (entry.var < 0) {
+            set_request_env(entry.name, value);
+            continue;
+        }
+        const te::EnvVar var = static_cast<te::EnvVar>(entry.var);
+        const te::generated::VarInfo& def = te::info(var);
+        const bool server_start = def.scope && std::strcmp(def.scope, "server_start") == 0;
+        if (server_start && value.empty()) continue;
+        set_request_env(entry.name, value);
+        for (const std::string& alias : te::legacy_names(var)) {
+            if (alias != entry.name) set_request_env(alias, std::string());
+        }
     }
 }
 static bool unpack_request(const std::string& b, CliOpts& o) {
@@ -1280,19 +1309,17 @@ static bool unpack_request(const std::string& b, CliOpts& o) {
 }
 
 static unsigned int resolve_server_microbatch_ms(int requested);
-static const char* const kServerConfigEnv[] = {
-    "GPU2EXE_COMDAT_MEMO", "GPU2EXE_COMDAT_MEMO_MB", "GPU2EXE_COMDAT_MEMO_STATS", "GPU2EXE_PASSES"
-};
 
 static std::string server_config_token(int requested_microbatch_ms) {
     const unsigned int mb = resolve_server_microbatch_ms(requested_microbatch_ms);
-    std::string key = "mb=" + std::to_string(mb);
-    for (const char* name : kServerConfigEnv) {
-        key += "|";
-        key += name;
-        key += "=";
-        const char* v = getenv(name);
-        if (v) key += v;
+    std::string key;
+    for (te::EnvVar var : te::vars_in_scope("server_start")) {
+        const te::generated::VarInfo& def = te::info(var);
+        key += def.suffix ? def.suffix : "";
+        key.push_back('=');
+        if (var == te::EnvVar::SERVER_MICROBATCH_MS) key += std::to_string(mb);
+        else key += te::normalized_env_value(var);
+        key.push_back('\0');
     }
     uint64_t h = 14695981039346656037ull;
     for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
@@ -1303,8 +1330,9 @@ static std::string server_config_token(int requested_microbatch_ms) {
 
 static bool server_config_explicit(const CliOpts& opt) {
     if (opt.server_microbatch_ms >= 0) return true;
-    if (getenv("GPU2EXE_SERVER_MICROBATCH_MS") != nullptr) return true;
-    for (const char* name : kServerConfigEnv) if (getenv(name) != nullptr) return true;
+    for (te::EnvVar var : te::vars_in_scope("server_start")) {
+        if (te::env_is_set(var)) return true;
+    }
     return false;
 }
 
@@ -1393,12 +1421,11 @@ static unsigned int resolve_server_microbatch_ms(int requested) {
     long v = -1;
     if (requested >= 0) {
         v = requested;
-    } else {
-        const char* raw = getenv("GPU2EXE_SERVER_MICROBATCH_MS");
-        if (raw && *raw) {
+    } else if (auto raw = te::get_env(te::EnvVar::SERVER_MICROBATCH_MS)) {
+        if (!raw->empty()) {
             char* endp = nullptr;
-            const long parsed = strtol(raw, &endp, 10);
-            if (endp && endp != raw && *endp == '\0' && parsed >= 0) v = parsed;
+            const long parsed = strtol(raw->c_str(), &endp, 10);
+            if (endp && endp != raw->c_str() && *endp == '\0' && parsed >= 0) v = parsed;
         }
     }
     if (v < 0) v = kServerMicrobatchDefaultMs;
@@ -1549,7 +1576,7 @@ static std::vector<std::string> handle_server_batch(const std::vector<std::strin
             const CliOpts& o = decoded[j].opt;
             if (!o.from_ir_list.empty() || !o.from_ir_status.empty() || o.from_ir.empty() ||
                 !from_ir_compile_only(o) || !o.emit_archive.empty()) break;
-            if (decoded[j].env != decoded[i].env) break;
+            if (decoded[j].env != decoded[i].env || decoded[j].tool_name != decoded[i].tool_name) break;
             ServerFromIrItem item;
             if (!prepare_from_ir_server_item(decoded[j], item)) break;
             const std::string key = path_key_for_compare(item.out_abs);
@@ -1653,7 +1680,7 @@ static int run_compile_and_link(const CliOpts& opt) {
         const bool dll = std::find(opt.link_flags.begin(), opt.link_flags.end(), "-shared") != opt.link_flags.end();
         lo.output = !opt.out_file.empty() ? opt.out_file : fast_stem(opt.inputs.empty() ? opt.link_inputs[0] : opt.inputs[0]);
         if (opt.out_file.empty() || !std::filesystem::path(lo.output).has_extension()) lo.output += dll ? ".dll" : ".exe";
-        lo.runtime_lib = (std::filesystem::path(self_exe_path()).parent_path() / "gpu2exe_rt.lib").string();
+        lo.runtime_lib = runtime_lib_path();
         if (!std::filesystem::exists(lo.runtime_lib, ec)) lo.runtime_lib.clear();
         lo.response_file = tmp_dir + "/link.rsp";
 
@@ -1743,7 +1770,7 @@ static int run_from_ir_local(const CliOpts& opt, DaemonState* daemon) {
     const bool dll = std::find(opt.link_flags.begin(), opt.link_flags.end(), "-shared") != opt.link_flags.end();
     lo.output = !opt.out_file.empty() ? opt.out_file : fast_stem(opt.from_ir);
     if (opt.out_file.empty() || !std::filesystem::path(lo.output).has_extension()) lo.output += dll ? ".dll" : ".exe";
-    lo.runtime_lib = (std::filesystem::path(self_exe_path()).parent_path() / "gpu2exe_rt.lib").string();
+    lo.runtime_lib = runtime_lib_path();
     if (!std::filesystem::exists(lo.runtime_lib, ec)) lo.runtime_lib.clear();
     lo.response_file = tmp_dir + "/link.rsp";
     int rc = host_link::link(toolchain, lo);
@@ -1990,16 +2017,7 @@ static int run_from_ir_list_local(const CliOpts& opt, DaemonState* daemon) {
 }
 
 static bool from_ir_server_disabled() {
-    const char* raw = getenv("GPU2EXE_SERVER");
-    if (!raw) return false;
-    std::string v;
-    for (const char* p = raw; *p; ++p) {
-        char c = *p;
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        v.push_back(c);
-    }
-    return v == "0" || v == "false" || v == "off" || v == "no" || v == "disable" || v == "disabled";
+    return !te::get_bool(te::EnvVar::SERVER);
 }
 
 static constexpr unsigned long long kAutoServerIdleMs = 2ULL * 60ULL * 1000ULL;

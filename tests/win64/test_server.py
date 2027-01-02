@@ -17,6 +17,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import toolchain_paths
+import tool_env
 
 GPU2EXE = toolchain_paths.exe_path(ROOT / "build")
 TESTS = pathlib.Path(__file__).resolve().parent
@@ -24,7 +25,8 @@ TESTS = pathlib.Path(__file__).resolve().parent
 
 def run(d, *args, exe=GPU2EXE, env_extra=None):
     env = dict(os.environ)
-    env.pop("GPU2EXE_SERVER", None)
+    for key in tool_env.env_names("SERVER"):
+        env.pop(key, None)
     if env_extra:
         env.update(env_extra)
     r = subprocess.run([str(exe), *map(str, args)], cwd=d, capture_output=True, text=True, timeout=60, env=env)
@@ -572,6 +574,19 @@ def main():
                   and local_b.is_file() and off_b.read_bytes() == local_b.read_bytes(),
                   (rc_oa, out_oa, rc_ob, out_ob))
             check("comdat memo disabled server stops cleanly", run(d, "--server-stop")[0] == 0)
+
+            # A client that explicitly requests a different server_start value
+            # forces a server restart with the client's environment.
+            check("comdat memo mismatch test server starts",
+                  run(d, "--server-start", env_extra={"GPU2EXE_SERVER_MICROBATCH_MS": "0",
+                                                       "GPU2EXE_COMDAT_MEMO_STATS": "0"})[0] == 0)
+            mismatch_obj = memo_dir / "mismatch_stats.obj"
+            rc_mm, out_mm = run(d, "-c", "--from-ir", str(memo_a), "-o", str(mismatch_obj),
+                                env_extra={"GPU2EXE_COMDAT_MEMO_STATS": "1"})
+            check("server_start env mismatch restarts server with client config",
+                  rc_mm == 0 and mismatch_obj.is_file() and memo_counts(out_mm) is not None,
+                  (rc_mm, out_mm))
+            check("mismatch-restarted server stops cleanly", run(d, "--server-stop")[0] == 0)
 
             # Concurrent group reuses one COMDAT within a single wave and keeps byte parity.
             check("comdat memo microbatch server starts",

@@ -77,6 +77,7 @@ FAKE_TOOL = FAKE_TOOL[:_APPEND_START] + _ROBUST_APPEND_LOG + FAKE_TOOL[_MAIN_STA
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import compiler_driver as cd  # noqa: E402
+import tool_env  # noqa: E402
 
 
 def fake_pch_bytes():
@@ -121,20 +122,7 @@ def selftest_json(args, cwd, env=None):
 
 def clean_env(extra=None):
     env = dict(os.environ)
-    for key in ("GPU2EXE", "GPU2EXE_EXE", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE",
-                "GPU2EXE_FRONT_CPU", "GPU2EXE_FRONT_GPU", "GPU2EXE_GPU_FRONT_EXE",
-                "GPU2EXE_GPU_FRONT", "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE",
-                "GPU2EXE_STATE_FILE", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS", "GPU2EXE_GUARD_HELD",
-                "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
-                "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_OBJ_CACHE_DIR",
-                "GPU2EXE_PP_CACHE", "GPU2EXE_PREPROCESS_CACHE",
-                "GPU2EXE_PREPROCESS_CACHE_DIR", "GPU2EXE_PP_CACHE_DIR",
-                "GPU2EXE_ROUTE_CACHE", "GPU2EXE_SERVER", "GPU2EXE_DRIVER_PROFILE",
-                "GPU2EXE_DRIVER_PROFILE_PCH", "GPU2EXE_DRIVER_PROFILE_MEM",
-                "GPU2EXE_MEM_BUDGET_MB", "GPU2EXE_DRIVER",
-                "GPU2EXE_DRIVER_DAEMON", "GPU2EXE_DRIVER_DAEMON_IDLE_MS",
-                "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME", "GPU2EXE_RT_LIB_NAME",
-                "GPU2EXE_ROOT"):
+    for key in tool_env.tool_env_names():
         env.pop(key, None)
     if extra:
         env.update(extra)
@@ -171,13 +159,13 @@ class Harness:
 
     def env(self, extra=None):
         env = clean_env(extra)
-        env.setdefault("GPU2EXE_DRIVER_DAEMON", "0")
+        env.setdefault(tool_env.env_name("DRIVER_DAEMON"), "0")
         env["TEMP"] = str(self.tmp)
         env["TMP"] = str(self.tmp)
         env["FAKE_TOOL_LOG"] = str(self.log)
         env["FAKE_TOOL_CONFIG"] = str(self.config)
         env["PYTHONIOENCODING"] = "utf-8"
-        env["GPU2EXE_PYTHON"] = PY
+        env[tool_env.env_name("PYTHON")] = PY
         return env
 
     def compile(self, driver, cwd, state, args, config=None, driver_opts=None,
@@ -205,7 +193,7 @@ class Harness:
         cmd += list(args)
         call_env = dict(env_extra or {})
         if driver == "python":
-            call_env.setdefault("GPU2EXE_DRIVER", "python")
+            call_env.setdefault(tool_env.env_name("DRIVER"), "python")
         proc = subprocess.run(cmd, cwd=str(cwd), env=self.env(call_env), capture_output=True,
                               text=True, errors="replace", timeout=60)
         calls = self.read_log()
@@ -1084,7 +1072,30 @@ def main():
               (cold_f[0].stderr, disable_f[0].stderr, disable_f[1], disable_f[2],
                pp_manifest_files(work_f)))
 
-        # --- 4c. Warm-hit daemon: in-memory manifest/sidecar cache, invalidation, stop. ---
+        # The preprocess-manifest fast path verifies the cached object's sha256.
+        case_s, work_s, src_s, hdr_s, cfg_s, args_s, opts_s = make_pp_case("object_sha")
+        cold_s = compile_pp(case_s, work_s, "cold.jsonl", args_s, cfg_s, opts_s)
+        obj_s = work_s / "out" / "warm.obj"
+        cached_objs_s = list((work_s / "gpu2exe_obj_cache").glob("*/object.obj")) \
+            if (work_s / "gpu2exe_obj_cache").is_dir() else []
+        if cached_objs_s:
+            data_s = cached_objs_s[0].read_bytes()
+            cached_objs_s[0].write_bytes(b"X" + data_s[1:])
+            entry_manifest_s = cached_objs_s[0].parent / "manifest.json"
+            if entry_manifest_s.is_file():
+                entry_manifest_s.unlink()
+        if obj_s.is_file():
+            obj_s.unlink()
+        tampered_s = compile_pp(case_s, work_s, "tampered.jsonl", args_s, cfg_s, opts_s)
+        check("pp manifest object sha mismatch invalidates and reruns cl /P",
+              cold_s[0].returncode == 0 and bool(cached_objs_s)
+              and tampered_s[0].returncode == 0 and bool(tampered_s[2])
+              and tampered_s[2][-1].get("cache_hit") is False
+              and tampered_s[2][-1].get("route") != "cached_obj"
+              and bool(cl_prep_calls(tampered_s[1])),
+              (cold_s[0].stderr, tampered_s[0].stderr, tampered_s[1], tampered_s[2]))
+
+        # --- 4c. Warm-hit daemon: disk manifest reload, sidecar cache, invalidation, stop. ---
         def daemon_control(flag):
             return subprocess.run([str(DRIVER), flag], cwd=str(base),
                                   env=h.env({"GPU2EXE_DRIVER_DAEMON": "0"}),
@@ -1134,11 +1145,11 @@ def main():
                 pass
             hot_g = compile_pp(case_g, work_g, "hot.jsonl", args_g, cfg_g, opts_g,
                                env_extra=daemon_env)
-            check("daemon warm hit keeps pp manifest in RAM after disk eviction",
-                  hot_g[0].returncode == 0 and not hot_g[1]
-                  and bool(hot_g[2]) and hot_g[2][-1].get("route") == "cached_obj"
-                  and hot_g[2][-1].get("cache_hit") is True
-                  and not pp_manifest_files(work_g) and not sidecar_g.exists(),
+            check("daemon warm hit reloads pp manifest from disk and misses after eviction",
+                  hot_g[0].returncode == 0 and bool(hot_g[1])
+                  and bool(hot_g[2]) and hot_g[2][-1].get("cache_hit") is False
+                  and hot_g[2][-1].get("route") != "cached_obj"
+                  and bool(pp_manifest_files(work_g)),
                   (hot_g[0].stderr, hot_g[1], hot_g[2], pp_manifest_files(work_g),
                    sidecar_g.exists()))
             hdr_g.write_text("int pp_dep = 987654321;\n", encoding="utf-8")
@@ -2533,8 +2544,7 @@ if __name__ == "__main__":
             return sorted(pathlib.Path(str(key)).name.lower() for key in data)
 
         obj_tool_names = sorted(pathlib.Path(str(h.tools / name)).name.lower()
-                                for name in ("front.py", "gpu2exe.py", "cl.py"))
-        route_only_tool = pathlib.Path(str(h.tools / "front_gpu.py")).name.lower()
+                                for name in ("front.py", "front_gpu.py", "gpu2exe.py", "cl.py"))
 
         def make_warm_route_case(name):
             case = base / ("warm_route_" + name)
@@ -2567,7 +2577,6 @@ if __name__ == "__main__":
               and nv_warm_wo[2][0].get("route") == "cached_obj"
               and nv_warm_wo[2][0].get("cache_hit") is True
               and all(name in wo_sidecar for name in obj_tool_names)
-              and route_only_tool not in wo_sidecar
               and route_cache_files(wo_work) == []
               and sorted_records(nv_warm_wo[2]) == sorted_records(py_warm_wo[2])
               and sorted_calls(nv_warm_wo[1]) == sorted_calls(py_warm_wo[1]),
@@ -2597,7 +2606,6 @@ if __name__ == "__main__":
               and all(rec.get("route") == "cached_obj" and rec.get("cache_hit") is True
                       for rec in wo2_recs)
               and all(name in wo2_sidecar for name in obj_tool_names)
-              and route_only_tool not in wo2_sidecar
               and route_cache_files(wo2_work) == []
               and sorted_records(nv_warm_wo2[2]) == sorted_records(py_warm_wo2[2])
               and sorted_calls(nv_warm_wo2[1]) == sorted_calls(py_warm_wo2[1]),
@@ -2630,7 +2638,6 @@ if __name__ == "__main__":
               and pp_warm[2][-1].get("cache_hit") is True
               and len(pp_warm_manifests) == 1
               and all(name in pp_warm_sidecar for name in obj_tool_names)
-              and route_only_tool not in pp_warm_sidecar
               and route_cache_files(pp_warm_work) == [],
               (pp_warm[0].returncode, pp_warm[0].stderr, pp_warm[1], pp_warm[2],
                pp_warm_manifests, pp_warm_sidecar, route_cache_files(pp_warm_work)))
@@ -2663,7 +2670,6 @@ if __name__ == "__main__":
                       for rec in pp2_recs)
               and len(pp2_manifests) == 2
               and all(name in pp2_sidecar for name in obj_tool_names)
-              and route_only_tool not in pp2_sidecar
               and route_cache_files(pp2_work) == [],
               (pp2_warm[0].returncode, pp2_warm[0].stderr, pp2_warm[1], pp2_recs,
                pp2_manifests, pp2_sidecar, route_cache_files(pp2_work)))
@@ -2689,8 +2695,7 @@ if __name__ == "__main__":
               rs_share_cold[0].returncode == 0 and len(rs_share_files) == 1
               and rs_share_entry.get("reason") == "gpu2exe_unsupported_simd"
               and len(str(rs_share_entry.get("tool_fingerprint", ""))) == 64
-              and all(name in rs_share_sidecar for name in obj_tool_names)
-              and route_only_tool in rs_share_sidecar,
+              and all(name in rs_share_sidecar for name in obj_tool_names),
               (rs_share_cold[0].returncode, rs_share_cold[0].stderr, rs_share_sidecar,
                rs_share_files, rs_share_entry))
 

@@ -9,10 +9,10 @@ derived from it and written into build-manifest.json by write_build_manifest.py:
     front_cpu           front.cpu.exe        (default stem only) / <stem>_front_cpu.exe
     runtime library     <stem>_rt.lib        (default gpu2exe_rt.lib)
 
-Default names stay upstream-compatible.  Renaming the stem with -ExeName or
-GPU2EXE_TOOL_NAME propagates all roles automatically.  Legacy env vars
-GPU2EXE_EXE_NAME / GPU2EXE_RT_LIB_NAME are still accepted as backward-compatible
-aliases for the corresponding role.
+Default names stay upstream-compatible. Renaming the stem with -ExeName or the
+contract TOOL_NAME variable propagates all roles automatically. Legacy names
+for EXE_NAME and RT_LIB_NAME are still accepted through the env contract as
+backward-compatible aliases for the corresponding role.
 """
 from __future__ import annotations
 
@@ -21,17 +21,20 @@ import os
 import pathlib
 import sys
 
-DEFAULT_TOOL_STEM = "gpu2exe"
-ENV_TOOL_NAME = "GPU2EXE_TOOL_NAME"
-ENV_EXE_NAME = "GPU2EXE_EXE_NAME"
-ENV_RT_LIB_NAME = "GPU2EXE_RT_LIB_NAME"
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import tool_env
+
+DEFAULT_TOOL_STEM = tool_env.default_tool_name()
+ENV_TOOL_NAME = tool_env.env_name("TOOL_NAME")
+ENV_EXE_NAME = tool_env.env_name("EXE_NAME")
+ENV_RT_LIB_NAME = tool_env.env_name("RT_LIB_NAME")
 DEFAULT_FRONT = "front.exe"
 DEFAULT_FRONT_CPU = "front.cpu.exe"
 
 
-def _env_value(name):
-    value = os.environ.get(name, "").strip()
-    return value or None
+def _env_value(suffix):
+    raw = tool_env.raw_env(suffix)
+    return raw.strip() if raw else None
 
 
 def _basename(value):
@@ -48,10 +51,13 @@ def tool_stem(explicit=None):
     """Return the canonical tool stem (single source of truth)."""
     if explicit and str(explicit).strip():
         return _strip_exe(_basename(str(explicit).strip()))
-    env_tool = _env_value(ENV_TOOL_NAME)
+    bootstrap = str(os.environ.get(tool_env.TOOL_NAME_ENV, "") or "").strip()
+    if bootstrap:
+        return _strip_exe(_basename(bootstrap))
+    env_tool = _env_value("TOOL_NAME")
     if env_tool:
         return _strip_exe(_basename(env_tool))
-    env_exe = _env_value(ENV_EXE_NAME)
+    env_exe = _env_value("EXE_NAME")
     if env_exe:
         return _strip_exe(_basename(env_exe))
     return DEFAULT_TOOL_STEM
@@ -64,11 +70,11 @@ def artifact_names(explicit_stem=None):
     front, front_cpu, rt_lib.
     """
     stem = tool_stem(explicit_stem)
-    legacy_exe = _env_value(ENV_EXE_NAME)
-    legacy_rt = _env_value(ENV_RT_LIB_NAME)
+    legacy_exe = _env_value("EXE_NAME")
+    legacy_rt = _env_value("RT_LIB_NAME")
     tool = _basename(legacy_exe) if legacy_exe else stem + ".exe"
     rt_lib = _basename(legacy_rt) if legacy_rt else stem + "_rt.lib"
-    if stem.lower() == DEFAULT_TOOL_STEM:
+    if stem.lower() == DEFAULT_TOOL_STEM.lower():
         front = DEFAULT_FRONT
         front_cpu = DEFAULT_FRONT_CPU
     else:

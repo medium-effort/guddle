@@ -87,8 +87,13 @@ The remaining plausible native contributors, in priority order:
 
 ### Instrumentation added (env-gated, default off)
 
-`driver/parallel.cpp` now emits phase lines to stderr when
-`GPU2EXE_DRIVER_PROFILE=1` or `GPU2EXE_DRIVER_PROFILE_PCH=1`:
+Environment names in this document use the default `GPU2EXE_` prefix from
+`scripts/env_contract.json`; the contract suffix (`DRIVER_PROFILE` or
+`DRIVER_PROFILE_PCH`) follows the configured tool prefix.
+
+`driver/parallel.cpp` now emits phase lines to stderr when the contract
+`DRIVER_PROFILE` or `DRIVER_PROFILE_PCH` variable is enabled (default
+`GPU2EXE_DRIVER_PROFILE=1` or `GPU2EXE_DRIVER_PROFILE_PCH=1`):
 
 - `run_start`, `items_built`, `cache_prefetch_done`, `pch_setup_done`
 - `pch_prepass_start candidates=N`, `pch_prepass_done good=N`
@@ -106,7 +111,7 @@ Default runs produce no extra output, so parity tests and normal builds are unch
 
 Setup: 4 C++ TUs in two 2-TU header clusters, `--pch --jobs 2 --no-obj-cache`, PCH cache
 cleared before every trial, real `gpu2exe.exe`/`front.cpu.exe`/`cl.exe` from the primary
-build, `GPU2EXE_DRIVER_PROFILE_PCH=1` on the native driver. Full JSON:
+build, contract `DRIVER_PROFILE_PCH` enabled (default `GPU2EXE_DRIVER_PROFILE_PCH=1`) on the native driver. Full JSON:
 `build/pch_profile_result.json` (gitignored). All trials: rc 0, all 4 TUs `pch_used`,
 `pch_cache_hit=0`, two anchors, prefix lengths 277/279, routes `gpu_cpp`.
 
@@ -142,7 +147,7 @@ profile instrumentation for future regressions. Keep the hardened fake-log write
 1. Rebuild host-only and run the expanded fake parity suite to confirm 281/281 still
    passes with the instrumentation and hardened test logger.
 2. Run the 4-TU real PCH cold scenario (two clusters, `--pch --jobs 2 --no-obj-cache`,
-   cache cleared before each trial) 5-7 trials with `GPU2EXE_DRIVER_PROFILE_PCH=1` under
+   cache cleared before each trial) 5-7 trials with contract `DRIVER_PROFILE_PCH` enabled under
    `scripts/perf_guard.ps1`, capturing stderr profile lines and wall time. Use a small
    scratch script (not tracked) or the existing debug runner.
 3. Read the profile:

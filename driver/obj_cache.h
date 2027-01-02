@@ -91,6 +91,7 @@ private:
                                    bool* all_resolved = nullptr);
     void store_manifest_locked(const std::string& source, const std::string& kind,
                                const std::string& obj_key, long long obj_size,
+                               const std::string& obj_sha256,
                                const std::vector<Dep>& deps,
                                const std::vector<std::string>& notes);
     void evict_locked();

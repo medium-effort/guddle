@@ -31,6 +31,7 @@
 #include "coff.h"
 #include "route_cache.h"
 #include "state.h"
+#include "tool_env.h"
 #include "util.h"
 
 namespace fs = std::filesystem;
@@ -56,7 +57,7 @@ long long pch_emit_reserve_mb(const std::string& prefix) {
 }
 
 long long env_mem_budget_mb() {
-    std::string raw = trim_copy(getenv_str("GPU2EXE_MEM_BUDGET_MB"));
+    std::string raw = trim_copy(tool_env::get_string(tool_env::EnvVar::MEM_BUDGET_MB));
     if (raw.empty()) return -1;
     char* end = nullptr;
     double value = std::strtod(raw.c_str(), &end);
@@ -406,9 +407,9 @@ public:
           pch_emitter_(pch_emitter ? pch_emitter : &default_pch_emitter_) {}
 
     int run() {
-        profile_enabled_ = env_is_truthy("GPU2EXE_DRIVER_PROFILE") ||
-                           env_is_truthy("GPU2EXE_DRIVER_PROFILE_PCH") ||
-                           env_is_truthy("GPU2EXE_DRIVER_PROFILE_MEM");
+        profile_enabled_ = tool_env::get_bool(tool_env::EnvVar::DRIVER_PROFILE) ||
+                           tool_env::get_bool(tool_env::EnvVar::DRIVER_PROFILE_PCH) ||
+                           tool_env::get_bool(tool_env::EnvVar::DRIVER_PROFILE_MEM);
         profile_start_ = perf_counter();
         profile_log("run_start");
         jobs_ = std::max(1, opts_.jobs);

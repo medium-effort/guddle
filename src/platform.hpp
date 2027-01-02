@@ -276,7 +276,7 @@ inline std::string plat_temp_dir() {
 #endif
 }
 
-// Splits a command line (e.g. from GPUCC_CC / GPUCC_AS) on whitespace;
+// Splits a command line (e.g. from the contract AS variable) on whitespace;
 // double quotes group an argument that contains spaces.
 inline std::vector<std::string> plat_split_cmdline(const char* s) {
     std::vector<std::string> out;

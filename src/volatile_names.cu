@@ -199,7 +199,7 @@ void find_volatile(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, FuncJ
         if (state[1]) break;
     }
     k_volatile_functions<<<blocks, 128>>>(ts, pch_ts, jobs, num_funcs, names, count);
-    if (getenv("GPUCC_TRACE")) {
+    if (drv::tool_env::get_bool(drv::tool_env::EnvVar::TRACE)) {
         uint32_t n[2];
         CUDA_CHECK(cudaMemcpy(n, count, sizeof(n), cudaMemcpyDeviceToHost));
         fprintf(stderr, "[TRACE] Of %u functions, %u may use volatile memory everywhere and %u in some statements\n", num_funcs, n[0], n[1]);

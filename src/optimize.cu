@@ -17,6 +17,8 @@
 #include "compiler_api.hpp"
 #include "optimize.hpp"
 
+namespace te = drv::tool_env;
+
 namespace {
 
 // ---- What each operation reads and writes ----
@@ -2525,8 +2527,7 @@ __global__ void k_lower_x86(
 
 void optimize_functions(const FuncJob* jobs, const uint32_t* order, const TuEnv* envs, uint32_t num_funcs,
                         uint32_t* next_job, IrOp* ir, IrFuncMeta* meta, uint32_t* scratch, uint32_t blocks) {
-    const char* only = getenv("GPU2EXE_PASSES"); // for finding mistakes: a sum of the numbers in docs/development.md
-    const uint32_t passes = only ? (uint32_t)atoi(only) : 1023u;
+    const uint32_t passes = static_cast<uint32_t>(te::get_int(te::EnvVar::PASSES));
     static uint32_t* counters = nullptr; // number of operations, used blocks, next long function
     static uint4* work = nullptr;
     static uint32_t work_size = 0u;
@@ -2548,7 +2549,7 @@ void optimize_functions(const FuncJob* jobs, const uint32_t* order, const TuEnv*
         CUDA_CHECK(cudaMalloc(&tables, (size_t)num_tables * sizeof(SlotTable)));
     }
     uint32_t limit = LONG_FUNCTION;
-    if (const char* l = getenv("GPU2EXE_LONG")) limit = (uint32_t)atoi(l); // for tests
+    if (auto l = te::get_env(te::EnvVar::LONG)) limit = (uint32_t)atoi(l->c_str()); // for tests
     // Short functions first: they only get shorter. A long one can end up below the limit and must not be done twice.
     k_optimize<32, 2><<<blocks * 2, 64>>>(jobs, order, envs, num_funcs, next_job, ir, meta, scratch, work, counters + 1, tables, limit, passes);
     k_optimize<BIG_TEAM, 1><<<blocks, BIG_TEAM>>>(jobs, order, envs, num_funcs, counters + 2, ir, meta, scratch, work, counters + 1, tables, limit, passes);

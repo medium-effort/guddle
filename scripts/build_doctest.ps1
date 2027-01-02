@@ -8,6 +8,8 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+& python (Join-Path $PSScriptRoot "gen_tool_env.py")
+if ($LASTEXITCODE -ne 0) { throw "gen_tool_env.py failed" }
 if ([IO.Path]::IsPathRooted($BuildDir)) { $buildDir = $BuildDir } else { $buildDir = Join-Path $root $BuildDir }
 $objDir = Join-Path $buildDir "doctest_obj"
 New-Item -ItemType Directory -Force $buildDir, $objDir | Out-Null
@@ -28,7 +30,7 @@ foreach ($i in $inc) { $flags += "/I$i" }
 
 $driverObjs = @("util.cpp", "options.cpp")
 $objects = @()
-foreach ($name in (@("util.cpp", "options.cpp", "coff.cpp", "main.cpp", "test_driver_core.cpp", "test_driver_options.cpp", "test_coff.cpp"))) {
+foreach ($name in (@("util.cpp", "options.cpp", "coff.cpp", "tool_env.cpp", "main.cpp", "test_driver_core.cpp", "test_driver_options.cpp", "test_coff.cpp", "test_tool_env.cpp"))) {
     $srcPath = Join-Path $root "tests\doctest\$name"
     if (-not (Test-Path $srcPath)) { $srcPath = Join-Path $src $name }
     $obj = Join-Path $objDir ($name + ".obj")

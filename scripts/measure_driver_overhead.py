@@ -40,6 +40,9 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import tool_env  # noqa: E402
+import toolchain_paths  # noqa: E402
 
 FAKE_TOOL = r'''import os
 import pathlib
@@ -219,19 +222,14 @@ class Bench:
 
     def env(self, scenario_dir, extra=None):
         env = dict(os.environ)
-        for key in ("GPU2EXE", "GPU2EXE_EXE", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE",
-                    "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE", "GPU2EXE_STATE_FILE",
-                    "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS", "GPU2EXE_GUARD_HELD",
-                    "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB", "GPU2EXE_OBJ_CACHE_LIMIT_BYTES",
-                    "GPU2EXE_DRIVER", "GPU2EXE_FRONT_CPU", "GPU2EXE_DRIVER_PROFILE",
-                    "GPU2EXE_DRIVER_PROFILE_PCH"):
+        for key in tool_env.tool_env_names():
             env.pop(key, None)
         tmp = scenario_dir / "tmp"
         tmp.mkdir(parents=True, exist_ok=True)
         env["TEMP"] = str(tmp)
         env["TMP"] = str(tmp)
         env["PYTHONIOENCODING"] = "utf-8"
-        env["GPU2EXE_PYTHON"] = sys.executable
+        env[tool_env.env_name("PYTHON")] = sys.executable
         if extra:
             env.update(extra)
         return env
@@ -267,7 +265,7 @@ class Bench:
             "--no-guard",
         ]
         if driver == "native":
-            # GPU2EXE_PYTHON is read by the native driver; Python ignores it.
+            # The PYTHON contract variable is read by the native driver; Python ignores it.
             pass
         cmd += list(driver_opts)
         cmd += list(cl_args)
@@ -279,9 +277,9 @@ class Bench:
                               tools=tools)
         env = self.env(scenario, extra=env_extra)
         if driver == "python":
-            env["GPU2EXE_DRIVER"] = "python"
+            env[tool_env.env_name("DRIVER")] = "python"
         else:
-            env["GPU2EXE_DRIVER"] = "native"
+            env[tool_env.env_name("DRIVER")] = "native"
         start = time.perf_counter()
         proc = subprocess.run(cmd, cwd=str(scenario), env=env, capture_output=True, text=True,
                               errors="replace", timeout=120)
@@ -348,9 +346,13 @@ class Bench:
 
         # 2. driver --help (startup + full imports + arg parse).
         base_env = dict(os.environ)
-        base_env.pop("GPU2EXE_DRIVER", None)
-        py_oracle_env = dict(base_env, GPU2EXE_DRIVER="python")
-        native_env = dict(base_env, GPU2EXE_DRIVER="native")
+        driver_env = tool_env.env_name("DRIVER")
+        for key in tool_env.env_names("DRIVER"):
+            base_env.pop(key, None)
+        py_oracle_env = dict(base_env)
+        py_oracle_env[driver_env] = "python"
+        native_env = dict(base_env)
+        native_env[driver_env] = "native"
         vals = []
         for _ in range(n):
             t = time.perf_counter()
@@ -479,9 +481,9 @@ class Bench:
                               tools=tools)
         env = self.env(scenario, extra=env_extra)
         if driver == "python":
-            env["GPU2EXE_DRIVER"] = "python"
+            env[tool_env.env_name("DRIVER")] = "python"
         else:
-            env["GPU2EXE_DRIVER"] = "native"
+            env[tool_env.env_name("DRIVER")] = "native"
         start = time.perf_counter()
         proc = subprocess.run(cmd, cwd=str(scenario), env=env, capture_output=True, text=True,
                               errors="replace", timeout=240)
@@ -700,10 +702,11 @@ class Bench:
         if self.args.real:
             build = pathlib.Path(self.args.real_build_dir)
             real_cl = self.args.real_cl or "cl.exe"
+            layout = toolchain_paths.layout_from_manifest(build / "build-manifest.json")
             tools = {
-                "gpu2exe": build / "gpu2exe.exe",
-                "front": build / "front.cpu.exe",
-                "front_gpu": build / "front.exe",
+                "gpu2exe": build / layout["tool"],
+                "front": build / layout["front_cpu"],
+                "front_gpu": build / layout["front"],
                 "cl": pathlib.Path(real_cl),
             }
             missing = [k for k, v in tools.items() if k != "cl" and not v.is_file()]
@@ -874,7 +877,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--python-driver", default=str(ROOT / "scripts" / "compiler_driver.py"))
-    parser.add_argument("--native-driver", default=str(ROOT / "build" / "gpu2exe_driver.exe"))
+    parser.add_argument("--native-driver", default=str(ROOT / "build" / toolchain_paths.driver_name()))
     parser.add_argument("--trials", type=int, default=15)
     parser.add_argument("--work-dir", default=None)
     parser.add_argument("--out", default=None)

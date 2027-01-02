@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "state.h"
+#include "tool_env.h"
 #include "util.h"
 
 namespace drv {
@@ -41,7 +42,7 @@ std::string exe_directory() {
 }
 
 std::string repo_root_from_exe() {
-    std::string env_root = getenv_str("GPU2EXE_ROOT");
+    std::string env_root = tool_env::get_string(tool_env::EnvVar::ROOT);
     if (!env_root.empty()) return absolute_path(env_root);
     std::string exe = exe_path_utf8();
     if (exe.empty()) return current_dir();
@@ -72,7 +73,7 @@ LayoutNames layout_names_from_exe(const std::string& exe_dir) {
     static std::map<std::string, LayoutNames> cache;
     const std::string manifest_path = join_path(exe_dir, "build-manifest.json");
     FileStat mst = stat_file(manifest_path);
-    std::string cache_key = exe_dir + "|" + getenv_str("GPU2EXE_TOOL_NAME") + "|" +
+    std::string cache_key = exe_dir + "|" + tool_env::tool_name() + "|" +
                             (mst.ok ? std::to_string(mst.size) + "|" + std::to_string(mst.mtime_ns)
                                     : std::string("none"));
     {
@@ -93,7 +94,7 @@ LayoutNames layout_names_from_exe(const std::string& exe_dir) {
     layout.tool = base + ".exe";
     layout.driver = own_exe.empty() ? (base + "_driver.exe") : own_exe;
     layout.rt_lib = base + "_rt.lib";
-    if (lower_ascii(base) == "gpu2exe") {
+    if (lower_ascii(base) == lower_ascii(tool_env::default_tool_name())) {
         layout.front = "front.exe";
         layout.front_cpu = "front.cpu.exe";
     } else {
@@ -138,18 +139,17 @@ LayoutNames layout_names_from_exe(const std::string& exe_dir) {
 }
 
 std::string python_interpreter() {
-    std::string value = getenv_str("GPU2EXE_PYTHON");
+    std::string value = tool_env::get_string(tool_env::EnvVar::PYTHON);
     if (!value.empty()) return value;
     return "python";
 }
 
 std::string toolchain_tool_name() {
-    std::string value = trim_copy(getenv_str("GPU2EXE_TOOL_NAME"));
-    return value.empty() ? "gpu2exe" : value;
+    return trim_copy(tool_env::tool_name());
 }
 
 std::string toolchain_exe_name() {
-    std::string value = trim_copy(getenv_str("GPU2EXE_EXE_NAME"));
+    std::string value = trim_copy(tool_env::get_string(tool_env::EnvVar::EXE_NAME));
     if (!value.empty()) return value;
     return toolchain_tool_name() + ".exe";
 }
@@ -191,31 +191,45 @@ std::optional<std::string> resolve_tool(const std::optional<std::string>& explic
     return std::nullopt;
 }
 
+static std::vector<std::string> env_names_for(
+    std::initializer_list<tool_env::EnvVar> vars) {
+    std::vector<std::string> out;
+    for (tool_env::EnvVar var : vars) {
+        for (const std::string& name : tool_env::env_names(var)) {
+            if (std::find(out.begin(), out.end(), name) == out.end()) out.push_back(name);
+        }
+    }
+    return out;
+}
+
 Tools build_tools(const Options& opts, const std::string& root) {
     std::string exe_dir = exe_directory();
     LayoutNames layout = layout_names_from_exe(exe_dir);
     Tools tools;
-    // Discovery order for each role: CLI option, legacy env override, sibling
-    // artifact next to this driver (name from build-manifest.json roles, or names
-    // derived from the driver executable's own stem), repository build folder,
-    // then PATH. GPU2EXE_FRONT_CPU is accepted as an alias for front.cpu.exe.
+    // Discovery order for each role: CLI option, environment override from the
+    // env contract, sibling artifact next to this driver (name from
+    // build-manifest.json roles, or names derived from the driver executable's own
+    // stem), repository build folder, then PATH.
     std::vector<std::string> gpu_candidates = {
         join_path(exe_dir, layout.tool),
         join_path(join_path(root, "build"), layout.tool),
         join_path(root, layout.tool),
     };
     std::string tool_stem_name = stem(layout.tool);
-    tools.gpu2exe = resolve_tool(opts.gpu2exe, {"GPU2EXE", "GPU2EXE_EXE"}, gpu_candidates,
-                                 {layout.tool, tool_stem_name}, root);
+    tools.gpu2exe = resolve_tool(
+        opts.gpu2exe, env_names_for({tool_env::EnvVar::EXE}), gpu_candidates,
+        {layout.tool, tool_stem_name}, root);
     std::vector<std::string> front_candidates = {
         join_path(exe_dir, layout.front_cpu),
         join_path(join_path(root, "build"), layout.front_cpu),
         join_path(root, layout.front_cpu),
     };
     std::string front_stem_name = stem(layout.front_cpu);
-    tools.front = resolve_tool(opts.front,
-                               {"GPU2EXE_FRONT_CPU", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE"},
-                               front_candidates, {layout.front_cpu, front_stem_name}, root);
+    tools.front = resolve_tool(
+        opts.front,
+        env_names_for({tool_env::EnvVar::FRONT_CPU, tool_env::EnvVar::FRONT,
+                       tool_env::EnvVar::FRONT_EXE}),
+        front_candidates, {layout.front_cpu, front_stem_name}, root);
     std::vector<std::string> front_gpu_candidates = {
         join_path(exe_dir, layout.front),
         join_path(join_path(root, "build"), layout.front),
@@ -224,9 +238,12 @@ Tools build_tools(const Options& opts, const std::string& root) {
     std::string front_gpu_stem = stem(layout.front);
     tools.front_gpu = resolve_tool(
         opts.front_gpu,
-        {"GPU2EXE_FRONT_GPU", "GPU2EXE_GPU_FRONT_EXE", "GPU2EXE_GPU_FRONT"},
+        env_names_for({tool_env::EnvVar::FRONT_GPU, tool_env::EnvVar::GPU_FRONT_EXE,
+                       tool_env::EnvVar::GPU_FRONT}),
         front_gpu_candidates, {layout.front, front_gpu_stem}, root);
-    tools.cl = resolve_tool(opts.cl, {"GPU2EXE_CL", "GPU2EXE_CL_EXE"}, {}, {"cl.exe", "cl"}, root);
+    tools.cl = resolve_tool(opts.cl,
+                            env_names_for({tool_env::EnvVar::CL, tool_env::EnvVar::CL_EXE}),
+                            {}, {"cl.exe", "cl"}, root);
     return tools;
 }
 
@@ -457,7 +474,7 @@ class GpuGuard {
 public:
     GpuGuard(const std::string& tool_path, bool enabled, const std::string& root) {
         if (!enabled) return;
-        if (getenv_str("GPU2EXE_GUARD_HELD") == "1") return;
+        if (tool_env::get_bool(tool_env::EnvVar::GUARD_HELD)) return;
         if (tool_path.empty() || ends_with(lower_ascii(tool_path), ".py")) return;
         if (!file_exists(join_path(join_path(root, "scripts"), "gpu_guard.py"))) return;
         std::string tool = toolchain_tool_name();

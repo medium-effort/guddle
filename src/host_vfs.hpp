@@ -1438,7 +1438,7 @@ struct HostVfsBuilder {
             }
         }
 
-        const bool allow_composite = (getenv("GPUCC_NO_COMP_PCH") == nullptr);
+        const bool allow_composite = !drv::tool_env::get_bool(drv::tool_env::EnvVar::NO_COMP_PCH);
         const uint64_t min_pch_gain = (nt >= 256) ? (2ULL * 1024 * 1024) : (1ULL * 1024 * 1024);
 
         std::vector<uint64_t> tu_saved(nt, 0);
@@ -1678,7 +1678,7 @@ struct HostVfsBuilder {
                 int32_t hf = comp_fids[hi];
                 std::string apath(paths_buf.c_str() + files[hf].path_off, files[hf].path_len);
                 vsrc += "#include \"" + apath + "\"\n";
-                if (getenv("GPUCC_TRACE")) {
+                if (drv::tool_env::get_bool(drv::tool_env::EnvVar::TRACE)) {
                     if (hi > 0) trace_names += " + ";
                     size_t sl = apath.rfind("/include/");
                     trace_names += (sl != std::string::npos) ? apath.substr(sl + 9) : apath;
@@ -1686,7 +1686,7 @@ struct HostVfsBuilder {
             }
             int32_t sfid = add_virtual_file(vpath, vsrc);
             plan.synth_fids.push_back(sfid);
-            if (getenv("GPUCC_TRACE")) {
+            if (drv::tool_env::get_bool(drv::tool_env::EnvVar::TRACE)) {
                 fprintf(stderr, "[TRACE-PCH] PCH %2d: [%s] (%.0fKB -> +%.1fMB, %u TUs)\n",
                         (int)pid, trace_names.c_str(), comp_bytes / 1024.0, comp_gain / 1048576.0, cnt);
             }

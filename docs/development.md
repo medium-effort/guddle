@@ -61,6 +61,11 @@ Found by measuring, with CUDA 12.8 on one RTX 3060 Ti:
 
 ## The optimizer
 
+Environment names in this section use the default `GPU2EXE_` prefix from
+`scripts/env_contract.json`; the canonical prefix derives from the tool name
+(see the README environment contract). Legacy upstream `GPUCC_*` aliases remain
+accepted where the contract declares them.
+
 The parser writes simple code: every value goes through RAX and the stack. `optimize.cu` improves it in these steps:
 
 | `GPU2EXE_PASSES` | Step |
@@ -114,7 +119,7 @@ If a program differs:
    which one goes wrong.
 3. Remove lines for as long as the result stays wrong, then look at the machine code with `dumpbin /disasm`.
 
-`GPUCC_TRACE=1` prints how long each stage takes.
+`GPU2EXE_TRACE=1` (legacy `GPUCC_TRACE=1`) prints how long each stage takes.
 
 If the same program does not give the same code every time, the result depends on which GPU thread comes first. That is
 rare and hard to repeat, so build the optimizer with random pauses, here of at most 20,000 ns. They make it happen often:

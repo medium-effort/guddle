@@ -13,6 +13,8 @@
 #include "compiler_api.hpp"
 #include "optimize.hpp"
 
+namespace te = drv::tool_env;
+
 namespace {
 
 struct Candidate { uint32_t off, len, frame; }; // len 0: cannot be placed in other functions
@@ -269,8 +271,8 @@ void inline_calls(FuncJob* jobs, const TuEnv* envs, uint32_t num_funcs, const ui
     // placed, gave little for the time and the size it cost.
     InlineLimits limit{200u, 40u, 3000u};
     uint32_t rounds = 1u;
-    if (const char* s = getenv("GPU2EXE_INLINE")) sscanf(s, "%u,%u,%u,%u", &rounds, &limit.leaf, &limit.calling, &limit.growth); // for tests
-    const bool trace = getenv("GPUCC_TRACE") != nullptr;
+    if (auto s = te::get_env(te::EnvVar::INLINE)) sscanf(s->c_str(), "%u,%u,%u,%u", &rounds, &limit.leaf, &limit.calling, &limit.growth); // for tests
+    const bool trace = te::get_bool(te::EnvVar::TRACE);
     CUDA_CHECK(cudaMemsetAsync(placed, 0, 2 * sizeof(uint32_t)));
     for (uint32_t r = 0; r < rounds; r++) {
         CUDA_CHECK(cudaMemsetAsync(keys, 0, (size_t)cap * sizeof(uint64_t)));

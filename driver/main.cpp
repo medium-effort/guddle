@@ -11,13 +11,22 @@
 #include "parallel.h"
 #include "process.h"
 #include "state.h"
+#include "tool_env.h"
 #include "util.h"
 
 using namespace drv;
 
 static void print_help() {
+    const std::string driver_env = tool_env::env_name(tool_env::EnvVar::DRIVER);
+    const std::string exe_env = tool_env::env_name(tool_env::EnvVar::EXE);
+    const std::string front_env = tool_env::env_name(tool_env::EnvVar::FRONT);
+    const std::string front_cpu_env = tool_env::env_name(tool_env::EnvVar::FRONT_CPU);
+    const std::string cl_env = tool_env::env_name(tool_env::EnvVar::CL);
+    const std::string pp_env = tool_env::env_name(tool_env::EnvVar::PP_CACHE);
+    const std::string obj_env = tool_env::env_name(tool_env::EnvVar::OBJ_CACHE);
+    const std::string daemon_env = tool_env::env_name(tool_env::EnvVar::DRIVER_DAEMON);
     std::printf(
-        "gpu2exe hybrid compiler driver (cl.exe drop-in wrapper)\n"
+        "%s hybrid compiler driver (cl.exe drop-in wrapper)\n"
         "\n"
         "Accepts cl.exe-style arguments plus driver options:\n"
         "  --front PATH --front-gpu PATH --gpu2exe PATH --cl PATH\n"
@@ -33,26 +42,29 @@ static void print_help() {
         "  --obj-cache-limit-bytes N --obj-cache-dir PATH --help\n"
         "\n"
         "Tool roles are read from build-manifest.json next to this driver (or derived\n"
-        "from its own stem). CLI options and GPU2EXE/GPU2EXE_FRONT/GPU2EXE_FRONT_CPU/\n"
-        "GPU2EXE_CL env vars override discovery. Set GPU2EXE_DRIVER=python to run the\n"
-        "Python reference driver (compiler_driver.py) for parity/bisect;\n"
-        "GPU2EXE_DRIVER=native (the default) runs this driver. Set\n"
-        "GPU2EXE_PP_CACHE=0 to disable only the stat/mtime manifest shortcut, or\n"
-        "GPU2EXE_OBJ_CACHE=0 to disable the content-hash object cache. The resident\n"
-        "warm-hit daemon starts automatically; set GPU2EXE_DRIVER_DAEMON=0 to disable it.\n"
+        "from its own stem). CLI options and %s/%s/%s/%s env vars override discovery.\n"
+        "Set %s=python to run the Python reference driver (compiler_driver.py) for\n"
+        "parity/bisect; %s=native (the default) runs this driver. Set %s=0 to\n"
+        "disable only the stat/mtime manifest shortcut, or %s=0 to disable the\n"
+        "content-hash object cache. The resident warm-hit daemon starts automatically;\n"
+        "set %s=0 to disable it.\n"
         "\n"
-        "Reference implementation and full contract: scripts/compiler_driver.py and driver/DESIGN.md\n");
+        "Reference implementation and full contract: scripts/compiler_driver.py and driver/DESIGN.md\n",
+        tool_env::tool_name().c_str(), exe_env.c_str(), front_env.c_str(), front_cpu_env.c_str(),
+        cl_env.c_str(), driver_env.c_str(), driver_env.c_str(), pp_env.c_str(), obj_env.c_str(),
+        daemon_env.c_str());
     std::fflush(stdout);
 }
 
 static int maybe_run_python_driver(int argc, wchar_t** wargv, const std::string& root,
                                    const std::string& exe_dir) {
-    std::string mode = lower_ascii(trim_copy(getenv_str("GPU2EXE_DRIVER")));
+    const std::string driver_env = tool_env::env_name(tool_env::EnvVar::DRIVER);
+    std::string mode = lower_ascii(trim_copy(tool_env::get_string(tool_env::EnvVar::DRIVER)));
     if (mode.empty() || mode == "native" || mode == "exe") return -1;
     if (!(mode == "python" || mode == "py" || mode == "oracle")) {
         std::fprintf(stderr,
-                     "gpu2exe-driver: unknown GPU2EXE_DRIVER value: %s (use native or python)\n",
-                     mode.c_str());
+                     "gpu2exe-driver: unknown %s value: %s (use native or python)\n",
+                     driver_env.c_str(), mode.c_str());
         return 2;
     }
     std::vector<std::string> candidates;
@@ -75,8 +87,8 @@ static int maybe_run_python_driver(int argc, wchar_t** wargv, const std::string&
     }
     if (script.empty()) {
         std::fprintf(stderr,
-                     "gpu2exe-driver: GPU2EXE_DRIVER=python selected but compiler_driver.py was "
-                     "not found\n");
+                     "gpu2exe-driver: %s=python selected but compiler_driver.py was not found\n",
+                     driver_env.c_str());
         return 1;
     }
     std::vector<std::string> cmd = tool_command(script);

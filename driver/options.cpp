@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "tool_env.h"
 #include "util.h"
 
 namespace drv {
@@ -363,8 +364,9 @@ std::pair<Options, std::vector<std::string>> parse_driver_args(
     if (!opts.cpu_o2_no_default) {
         for (const char* name : kDefaultCpuO2Tus) names.push_back(name);
     }
-    for (const char* env_name : {"CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS"}) {
-        std::string env_value = getenv_str(env_name);
+    for (const std::string& env_name :
+         tool_env::env_names(tool_env::EnvVar::CPU_O2_TUS)) {
+        std::string env_value = getenv_str(env_name.c_str());
         if (!env_value.empty()) {
             auto parsed = parse_name_list(env_value);
             names.insert(names.end(), parsed.begin(), parsed.end());
@@ -638,10 +640,10 @@ std::string display_tu(const std::string& source) {
 
 std::string resolve_state_file(const Options& opts) {
     if (opts.state_file.has_value()) return *opts.state_file;
-    std::string env_value = getenv_str("GPU2EXE_DRIVER_STATE");
-    if (env_value.empty()) env_value = getenv_str("GPU2EXE_STATE_FILE");
+    std::string env_value = tool_env::get_string(tool_env::EnvVar::DRIVER_STATE);
+    if (env_value.empty()) env_value = tool_env::get_string(tool_env::EnvVar::STATE_FILE);
     if (!env_value.empty()) return env_value;
-    return join_path(join_path(temp_dir(), "gpu2exe_driver"), "state.jsonl");
+    return join_path(join_path(temp_dir(), tool_env::tool_name() + "_driver"), "state.jsonl");
 }
 
 }  // namespace drv

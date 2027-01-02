@@ -10,7 +10,7 @@ void gpu_run_frontend(
     CompileProfile& prof,
     const int8_t* d_tu_pch_id)
 {
-    bool tr = (getenv("GPUCC_TRACE") != nullptr);
+    bool tr = drv::tool_env::get_bool(drv::tool_env::EnvVar::TRACE);
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
     run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
     prof.total_pp_bytes = ts.src_size;
