@@ -318,7 +318,16 @@
             Val r = pr == 1 && isp(p, '{') ? listval(p, &s) : expr(p, s, pr == 1 || pr == -1 ? 1 : pr + 1); if (bad) break;
             if (pr == -1) { l = after(l, r); continue; }
             if ((l.t && ty(l.t).dep) || (r.t && ty(r.t).dep)) { l = unknown(); continue; }
-            { const Val ab[2] = { l, r }; Val o; if (overloaded(op, ab, 2, s, at, o)) { l = o; continue; } if (bad) break; }
+            {
+                const Val ab[2] = { l, r };
+                // An implicitly declared copy/move assignment operator belongs to this class and
+                // hides base operator=; synthesize it instead of selecting an inherited one.
+                const i32 ld = pr == 1 && op == '=' && is_class(l.t) ? def_of(l.t) : -1;
+                const bool implicit_class_assign = ld >= 0 && find(en(ld).sub, h_oper('=')) < 0;
+                Val o;
+                if (!implicit_class_assign && overloaded(op, ab, 2, s, at, o)) { l = o; continue; }
+                if (bad) break;
+            }
             if (pr == 14) { l = to_member(l, r, op, at); continue; }
             l = pr == 1 ? assignment(l, r, op, at) : arith(l, r, op, pr, at);
         }
