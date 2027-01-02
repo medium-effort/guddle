@@ -355,6 +355,16 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     for (u32 i = 0; i < C_N; i++) f.set(i, h.cnts[i]);
     auto copy_to = [&](void* dst, size_t off, size_t bytes) { if (bytes) memcpy(dst, h.payload + off, bytes); };
     copy_to(f.h.ent, h.off_ent, (size_t)h.cnts[C_ENT] * sizeof(Ent));
+    // Prefix class entity uuid offsets are source offsets, not token indices.
+    // Relocate them with the same leading-prelude shift as token offsets.
+    for (u32 i = 0; i < h.cnts[C_ENT]; i++) {
+        Ent& e = f.h.ent[i];
+        if ((e.kind == E_CLASS || e.kind == E_SPEC) && e.bits) {
+            if (prefix_at32 > UINT32_MAX - e.bits) { fprintf(stderr, "PCH: uuid offset overflow\n"); return false; }
+            e.bits += prefix_at32;
+            if (e.bits > final_nsrc) { fprintf(stderr, "PCH: uuid offset outside source\n"); return false; }
+        }
+    }
     copy_to(f.h.tpar, h.off_tpar, (size_t)h.cnts[C_TPAR] * sizeof(TPar));
     copy_to(f.h.par, h.off_par, (size_t)h.cnts[C_PAR] * sizeof(Par));
     copy_to(f.h.type, h.off_type, (size_t)h.cnts[C_TYPE] * sizeof(Type));
@@ -420,8 +430,14 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
         const u64 toff = (u64)prefix_at32 + (u64)prev_off;
         Tok t{}; t.h = hv;
         if (toff > (u64)final_nsrc || ln > (u64)final_nsrc - toff) { fprintf(stderr, "PCH: token outside source\n"); return false; }
+        u64 attr_toff = 0;
+        if (at) {
+            if (at > (u64)(UINT32_MAX - prefix_at32)) { fprintf(stderr, "PCH: token offset overflow\n"); return false; }
+            attr_toff = at + (u64)prefix_at32;
+            if (attr_toff > (u64)final_nsrc) { fprintf(stderr, "PCH: token outside source\n"); return false; }
+        }
         t.off = (u32)toff; t.len = (u32)ln;
-        t.kind = kind; t.adj = adj; t.pack = (u8)pk; t.align = (u8)al; t.attr = (u32)at;
+        t.kind = kind; t.adj = adj; t.pack = (u8)pk; t.align = (u8)al; t.attr = (u32)attr_toff;
         f.h.tok[i] = t;
     }
     if (tp != te) { fprintf(stderr, "PCH: token stream size mismatch\n"); return false; }

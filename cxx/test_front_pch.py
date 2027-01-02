@@ -212,6 +212,48 @@ def main():
             return 1
         print("ok    leading-prelude PCH preserves LexState.end sentinel")
 
+        # UUID source offsets saved in PCH tokens and prefix entities must be
+        # relocated by prefix_at32 for a leading-prelude TU.
+        uuid_header = (
+            '#line 1 "uuid_shared.hpp"\n'
+            "typedef struct _GUID { unsigned long Data1; unsigned short Data2; "
+            "unsigned short Data3; unsigned char Data4[8]; } GUID;\n"
+            'struct __declspec(uuid("01020304-0506-0708-090a-0b0c0d0e0f10")) UuidPch { int v; };\n'
+        )
+        uuid_body = "unsigned long uuid_from_pch() { GUID g = __uuidof(UuidPch); return g.Data1; }\n"
+        uuid_path = work / "uuid_header.i"
+        uuid_pch = work / "uuid.pch"
+        uuid_path.write_text(uuid_header, encoding="utf-8")
+        rc, _, out, err = run(["--cpu", "--emit-pch", str(uuid_pch), str(uuid_path)])
+        if rc != 0 or not uuid_pch.is_file():
+            print("FAIL uuid emit-pch (%d): %s %s" % (rc, out[:200], err[:200]))
+            return 1
+        uuid_in = work / "uuid_tu.i"
+        uuid_base = work / "uuid_base.c"
+        uuid_out = work / "uuid_pch.c"
+        uuid_in.write_text('#line 1 "uuid_tu.cpp"\r\n' + uuid_header +
+                           '#line 7 "uuid_tu.cpp"\r\n' + uuid_body, encoding="utf-8")
+        rc1, _, _, e1 = compile_c(uuid_in, uuid_base, False)
+        rc2, _, _, e2 = run(["--cpu", "--all", "--use-pch", str(uuid_pch), str(uuid_in), str(uuid_out)])
+        if rc1 != 0 or rc2 != 0:
+            print("FAIL leading-prelude uuid PCH compile: base=%d (%s) pch=%d (%s)" % (
+                rc1, e1[:160], rc2, e2[:160]))
+            return 1
+        uuid_expected = b"{ 16909060UL, 1286, 1800, { 9, 10, 11, 12, 13, 14, 15, 16 } }"
+        uuid_base_bytes = uuid_base.read_bytes()
+        uuid_pch_bytes = uuid_out.read_bytes()
+        if uuid_base_bytes != uuid_pch_bytes or uuid_expected not in uuid_base_bytes:
+            print("FAIL leading-prelude uuid PCH output parity (base=%d pch=%d expected=%s)" % (
+                len(uuid_base_bytes), len(uuid_pch_bytes), uuid_expected in uuid_base_bytes))
+            return 1
+        rc1, _, o1, e1 = run(["--cpu", "--tokens", str(uuid_in)])
+        rc2, _, o2, e2 = run(["--cpu", "--use-pch", str(uuid_pch), "--tokens", str(uuid_in)])
+        if rc1 != 0 or rc2 != 0 or o1 != o2:
+            print("FAIL leading-prelude uuid PCH token parity rc=%d/%d: %s / %s" % (
+                rc1, rc2, e1[:160], e2[:160]))
+            return 1
+        print("ok    leading-prelude PCH relocates uuid token and entity offsets")
+
         # Leading declarations or stateful pragmas before the PCH anchor must be
         # rejected instead of silently omitted from the token stream.
         reject_preludes = (
