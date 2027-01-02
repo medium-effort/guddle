@@ -13,6 +13,11 @@ public:
     explicit DriverError(const std::string& message) : std::runtime_error(message) {}
 };
 
+struct BatchTarget {
+    std::string source;
+    std::string obj;
+};
+
 struct Options {
     bool fallback = true;
     bool direct_ir = false;
@@ -24,6 +29,7 @@ struct Options {
     std::optional<std::string> gpu2exe;
     std::optional<std::string> cl;
     std::optional<std::string> state_file;
+    std::optional<std::string> batch_manifest;
     std::optional<std::string> work_dir;
     std::optional<std::string> obj_cache_dir;
     std::optional<double> timeout;
@@ -66,6 +72,7 @@ struct ClInfo {
 
 std::vector<std::string> parse_name_list(const std::string& value);
 std::vector<std::string> expand_response_files(const std::vector<std::string>& args);
+std::vector<BatchTarget> load_batch_manifest(const std::string& path);
 std::pair<Options, std::vector<std::string>> parse_driver_args(
     const std::vector<std::string>& argv);
 ClInfo parse_cl_args(const std::vector<std::string>& args);

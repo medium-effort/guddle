@@ -30,7 +30,7 @@ static void print_help() {
         "\n"
         "Accepts cl.exe-style arguments plus driver options:\n"
         "  --front PATH --front-gpu PATH --gpu2exe PATH --cl PATH\n"
-        "  --state-file PATH --work-dir PATH --jobs N --gpu-batch-size N\n"
+        "  --state-file PATH --batch-manifest PATH --work-dir PATH --jobs N --gpu-batch-size N\n"
         "  --from-ir-batch-max N --from-ir-batch-wait-ms MS\n"
         "  --fallback-msvc --strict --no-fallback --direct-ir --gpu-front\n"
         "  --cpu-o2-list NAMES --no-default-cpu-o2 --max-gpu-c-bytes N\n"
@@ -109,9 +109,18 @@ int wmain(int argc, wchar_t** wargv) {
     std::string exe_dir = exe_directory();
     int delegated = maybe_run_python_driver(argc, wargv, root, exe_dir);
     if (delegated >= 0) return delegated;
+    bool has_batch_manifest = false;
+    for (int i = 1; i < argc; ++i) {
+        if (lower_ascii(utf8_from_wide(wargv[i])) == "--batch-manifest") {
+            has_batch_manifest = true;
+            break;
+        }
+    }
     // Negative means the daemon was not used (or explicitly declined), so the
     // normal in-process path below is safe; a post-send failure returns an error.
-    int daemon_rc = driver_daemon_try_client(argc, wargv);
+    // Batch manifests always use the parallel in-process path instead of the
+    // single-TU resident daemon IPC hop.
+    int daemon_rc = has_batch_manifest ? -1 : driver_daemon_try_client(argc, wargv);
     if (daemon_rc >= 0) return daemon_rc;
     std::vector<std::string> argv;
     for (int i = 1; i < argc; ++i) argv.push_back(utf8_from_wide(wargv[i]));
@@ -141,12 +150,30 @@ int wmain(int argc, wchar_t** wargv) {
     if (opts.summary) {
         return print_summary(state_file, opts.verbose, std::cout);
     }
-    if (cl_args.empty()) {
+    std::vector<BatchTarget> batch_targets;
+    if (opts.batch_manifest.has_value()) {
+        try {
+            batch_targets = load_batch_manifest(*opts.batch_manifest);
+        } catch (const DriverError& exc) {
+            std::fprintf(stderr, "gpu2exe-driver: %s\n", exc.what());
+            return 2;
+        }
+    }
+    if (cl_args.empty() && !opts.batch_manifest.has_value()) {
         std::fprintf(stderr, "gpu2exe-driver: no compiler arguments (use --help)\n");
         return 2;
     }
 
     ClInfo cl_info = parse_cl_args(cl_args);
+    if (opts.batch_manifest.has_value()) {
+        if (!cl_info.sources.empty()) {
+            std::fprintf(stderr,
+                         "gpu2exe-driver: --batch-manifest cannot be combined with source files\n");
+            return 2;
+        }
+        cl_info.is_compile = true;
+        cl_info.out_spec.reset();
+    }
     Tools tools = build_tools(opts, root);
 
     if (!cl_info.is_compile) {
@@ -161,13 +188,16 @@ int wmain(int argc, wchar_t** wargv) {
         forward_cl_output(result);
         return result.rc;
     }
-    if (cl_info.sources.empty()) {
+    if (!opts.batch_manifest.has_value() && cl_info.sources.empty()) {
         std::fprintf(stderr, "gpu2exe-driver: no source files in compiler arguments\n");
         return 2;
     }
     std::vector<std::string> normalized_flags =
         normalize_cl_flags(cl_info.flags, opts.normalize_abi);
     ObjectCacheHook object_cache(opts, tools, normalized_flags, cl_info.show_includes);
+    if (opts.batch_manifest.has_value()) {
+        return compile_many_targets(batch_targets, cl_info, opts, tools, root, &object_cache);
+    }
     if (cl_info.sources.size() > 1 && (opts.jobs > 1 || opts.pch)) {
         return compile_many_parallel(cl_info.sources, cl_info, opts, tools, root, &object_cache);
     }

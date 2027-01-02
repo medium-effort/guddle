@@ -29,8 +29,6 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PY = sys.executable
 PY_DRIVER = ROOT / "scripts" / "compiler_driver.py"
-DRIVER = ROOT / "build" / "gpu2exe_driver.exe"
-SELFTEST = ROOT / "build" / "gpu2exe_driver_selftest.exe"
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from test_hybrid_driver import FAKE_TOOL  # noqa: E402
@@ -80,6 +78,11 @@ FAKE_TOOL = FAKE_TOOL[:_APPEND_START] + _ROBUST_APPEND_LOG + FAKE_TOOL[_MAIN_STA
 sys.path.insert(0, str(ROOT / "scripts"))
 import compiler_driver as cd  # noqa: E402
 import tool_env  # noqa: E402
+import toolchain_paths  # noqa: E402
+
+_LAYOUT = toolchain_paths.layout_from_manifest(ROOT / "build" / "build-manifest.json")
+DRIVER = ROOT / "build" / _LAYOUT["driver"]
+SELFTEST = ROOT / "build" / _LAYOUT["driver_selftest"]
 
 
 def fake_pch_bytes():
@@ -3217,6 +3220,157 @@ if __name__ == "__main__":
               and db_expected is not None
               and int(db_budget[0].get("budget_mb", "-1")) == db_expected,
               (db_proc.returncode, db_proc.stderr, db_budget, db_expected))
+
+        # --- 9. Batch manifest multi-TU batching. ---
+        def write_batch_manifest(case_dir, entries, name="batch.json"):
+            path = case_dir / name
+            path.write_text(json.dumps(entries), encoding="utf-8")
+            return path
+
+        def nested_obj_rel(*parts):
+            return "\\".join(parts)
+
+        bm_files = {
+            "a.cpp": "int bm_a() { return 1; }\n",
+            "b.cpp": "int bm_b() { return 2; }\n",
+            "c.cpp": "int bm_c() { return 3; }\n",
+        }
+        bm_dir = make_parallel_case("batch_manifest_parallel", bm_files)
+        bm_work = bm_dir / "work"
+        bm_state = bm_dir / "state.jsonl"
+        bm_manifest = write_batch_manifest(bm_dir, [
+            {"src": "src/a.cpp",
+             "obj": nested_obj_rel("out", "scons", "nested", "a.obj")},
+            {"src": "src/b.cpp",
+             "obj": nested_obj_rel("out", "scons", "nested", "b.obj")},
+            {"src": "src/c.cpp",
+             "obj": nested_obj_rel("out", "other", "deep", "c.obj")},
+        ])
+        wipe_parallel(bm_dir)
+        bm_proc, bm_calls, bm_recs = h.compile(
+            "native", bm_dir, bm_state,
+            ["/nologo", "/c", "/std:c++20"],
+            driver_opts=["--batch-manifest", str(bm_manifest), "--direct-ir",
+                         "--jobs", "3", "--from-ir-batch-max", "8",
+                         "--from-ir-batch-wait-ms", "2000"],
+            work_dir=bm_work, use_cache=True)
+        bm_objs = [
+            bm_dir / "out" / "scons" / "nested" / "a.obj",
+            bm_dir / "out" / "scons" / "nested" / "b.obj",
+            bm_dir / "out" / "other" / "deep" / "c.obj",
+        ]
+        bm_gpu = [c for c in bm_calls if c.get("tool") == "gpu2exe"]
+        bm_batches = [c for c in bm_gpu if "--from-ir-list" in c["argv"]]
+        check("batch manifest compiles nested obj targets via parallel direct-IR batch",
+              bm_proc.returncode == 0 and len(bm_recs) == 3
+              and all(p.is_file() for p in bm_objs)
+              and not (bm_dir / "out" / "a.obj").exists()
+              and all(r.get("route") == "gpu_direct_ir" for r in bm_recs)
+              and len(bm_batches) == 1
+              and not [c for c in bm_calls
+                       if c.get("tool") == "cl" and "/c" in c["argv"]],
+              (bm_proc.returncode, bm_proc.stderr, bm_gpu, bm_recs))
+
+        bm_daemon_var = tool_env.env_name("DRIVER_DAEMON")
+        subprocess.run(
+            [str(DRIVER), "--internal-daemon-stop"], cwd=str(bm_dir),
+            env=clean_env(), capture_output=True, text=True,
+            errors="replace", timeout=20)
+        bm_warm_state = bm_dir / "warm.jsonl"
+        try:
+            bm_warm_state.unlink()
+        except OSError:
+            pass
+        bm_warm_proc, bm_warm_calls, bm_warm_recs = h.compile(
+            "native", bm_dir, bm_warm_state,
+            ["/nologo", "/c", "/std:c++20"],
+            driver_opts=["--batch-manifest", str(bm_manifest), "--direct-ir",
+                         "--jobs", "3"],
+            work_dir=bm_work, use_cache=True,
+            env_extra={bm_daemon_var: "1"})
+        bm_daemon_status = subprocess.run(
+            [str(DRIVER), "--internal-daemon-status"], cwd=str(bm_dir),
+            env=clean_env(), capture_output=True, text=True,
+            errors="replace", timeout=20)
+        subprocess.run(
+            [str(DRIVER), "--internal-daemon-stop"], cwd=str(bm_dir),
+            env=clean_env(), capture_output=True, text=True,
+            errors="replace", timeout=20)
+        check("batch manifest warm object cache bypasses resident daemon",
+              bm_warm_proc.returncode == 0 and not bm_warm_calls
+              and len(bm_warm_recs) == 3
+              and all(r.get("route") == "cached_obj" and r.get("cache_hit") is True
+                      for r in bm_warm_recs)
+              and bm_daemon_status.returncode != 0,
+              (bm_warm_proc.returncode, bm_warm_proc.stderr, bm_warm_calls,
+               bm_warm_recs, bm_daemon_status.returncode))
+
+        bm_pch_files = {
+            "a.cpp": "int bm_pch_a() { return 1; }\n",
+            "b.cpp": "int bm_pch_b() { return 2; }\n",
+        }
+        bm_pch_dir = make_parallel_case("batch_manifest_pch", bm_pch_files)
+        bm_pch_work = bm_pch_dir / "work"
+        bm_pch_state = bm_pch_dir / "state.jsonl"
+        bm_pch_manifest = write_batch_manifest(bm_pch_dir, [
+            {"src": "src/a.cpp", "obj": nested_obj_rel("out", "pch", "a.obj")},
+            {"src": "src/b.cpp", "obj": nested_obj_rel("out", "pch", "b.obj")},
+        ], name="pch_batch.json")
+        bm_pch_common = ('#line 1 "shared_batch.hpp"\n'
+                         "int batch_shared_decl_0 = 1;\n"
+                         "int batch_shared_decl_1 = 2;\n")
+        bm_pch_cfg = {"cl": {"preprocess_by_source": {
+            "a.cpp": bm_pch_common + '#line 2 "a.cpp"\nint bm_pch_a_body = 1;\n',
+            "b.cpp": bm_pch_common + '#line 2 "b.cpp"\nint bm_pch_b_body = 2;\n',
+        }}}
+        wipe_parallel(bm_pch_dir)
+        bm_pch_proc, bm_pch_calls, bm_pch_recs = h.compile(
+            "native", bm_pch_dir, bm_pch_state,
+            ["/nologo", "/c", "/std:c++20"],
+            config=bm_pch_cfg,
+            driver_opts=["--batch-manifest", str(bm_pch_manifest), "--pch",
+                         "--jobs", "2", "--direct-ir"],
+            work_dir=bm_pch_work)
+        bm_pch_front = [c for c in bm_pch_calls if c.get("tool") == "front"]
+        bm_pch_emit = [c for c in bm_pch_front if "--emit-pch" in c["argv"]]
+        bm_pch_use = [c for c in bm_pch_front if "--use-pch" in c["argv"]]
+        check("batch manifest feeds PCH and direct-IR batch path",
+              bm_pch_proc.returncode == 0 and len(bm_pch_recs) == 2
+              and all(r.get("route") == "gpu_direct_ir"
+                      and r.get("pch_used") is True for r in bm_pch_recs)
+              and len(bm_pch_emit) == 1 and len(bm_pch_use) == 2
+              and all((bm_pch_dir / "out" / "pch" / (n + ".obj")).is_file()
+                      for n in ("a", "b")),
+              (bm_pch_proc.returncode, bm_pch_proc.stderr, bm_pch_front,
+               bm_pch_recs))
+
+        bm_bad_dir = make_parallel_case(
+            "batch_manifest_bad", {"a.cpp": "int bm_bad() { return 1; }\n"})
+        bm_bad_work = bm_bad_dir / "work"
+        bm_missing_proc, bm_missing_calls, _ = h.compile(
+            "native", bm_bad_dir, bm_bad_dir / "missing.jsonl",
+            ["/nologo", "/c"],
+            driver_opts=["--batch-manifest", "missing_manifest.json"],
+            work_dir=bm_bad_work)
+        bm_bad_manifest = bm_bad_dir / "bad.json"
+        bm_bad_manifest.write_text(
+            json.dumps([{"src": "src/a.cpp", "obj": 7}]), encoding="utf-8")
+        bm_bad_proc, bm_bad_calls, _ = h.compile(
+            "native", bm_bad_dir, bm_bad_dir / "bad.jsonl",
+            ["/nologo", "/c"],
+            driver_opts=["--batch-manifest", str(bm_bad_manifest),
+                         "--jobs", "2"],
+            work_dir=bm_bad_work)
+        check("batch manifest validates file and src/obj pairs",
+              bm_missing_proc.returncode == 2
+              and "batch manifest" in bm_missing_proc.stderr
+              and not bm_missing_calls
+              and bm_bad_proc.returncode == 2
+              and "batch manifest" in bm_bad_proc.stderr
+              and not bm_bad_calls,
+              (bm_missing_proc.returncode, bm_missing_proc.stderr,
+               bm_missing_calls, bm_bad_proc.returncode, bm_bad_proc.stderr,
+               bm_bad_calls))
 
     failed = [r for r in results if not r[1]]
     for name, ok, detail in results:

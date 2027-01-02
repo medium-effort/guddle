@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "state.h"
 #include "tool_env.h"
 #include "util.h"
 
@@ -19,7 +20,7 @@ static const char* kDefaultCpuO2Tus[] = {
 
 static const char* kValueOptions[] = {
     "--cpu-o2-list", "--front", "--front-gpu", "--gpu2exe", "--cl",
-    "--state-file", "--timeout", "--preprocess-timeout", "--front-timeout",
+    "--state-file", "--batch-manifest", "--timeout", "--preprocess-timeout", "--front-timeout",
     "--gpu-timeout", "--cl-timeout", "--work-dir", "--obj-cache-dir", "--jobs",
     "--gpu-batch-size", "--from-ir-batch-max", "--from-ir-batch-wait-ms",
     "--max-gpu-c-bytes", "--max-gpu-preprocessed-bytes",
@@ -266,6 +267,8 @@ std::pair<Options, std::vector<std::string>> parse_driver_args(
                 opts.cl = value;
             } else if (arg == "--state-file") {
                 opts.state_file = value;
+            } else if (arg == "--batch-manifest") {
+                opts.batch_manifest = value;
             } else if (arg == "--work-dir") {
                 opts.work_dir = value;
             } else if (arg == "--obj-cache-dir") {
@@ -391,6 +394,47 @@ std::pair<Options, std::vector<std::string>> parse_driver_args(
     }
     opts.cpu_o2 = unique;
     return {opts, cl_args};
+}
+
+std::vector<BatchTarget> load_batch_manifest(const std::string& path) {
+    auto data = read_file_bytes(path);
+    if (!data.has_value()) {
+        throw DriverError("cannot read batch manifest: " + path);
+    }
+    std::string text = *data;
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3);
+    }
+    auto parsed = JsonValue::parse(text);
+    if (!parsed.has_value() || !parsed->is_array()) {
+        throw DriverError("batch manifest must be a JSON array of {src, obj} objects");
+    }
+    if (parsed->arr.empty()) {
+        throw DriverError("batch manifest contains no targets");
+    }
+    std::vector<BatchTarget> targets;
+    targets.reserve(parsed->arr.size());
+    for (size_t i = 0; i < parsed->arr.size(); ++i) {
+        const JsonValue& entry = parsed->arr[i];
+        if (!entry.is_object()) {
+            throw DriverError("batch manifest entry " + std::to_string(i) +
+                              " must be an object");
+        }
+        const JsonValue* src = entry.get("src");
+        const JsonValue* obj = entry.get("obj");
+        if (src == nullptr || !src->is_string() || src->s.empty()) {
+            throw DriverError("batch manifest entry " + std::to_string(i) +
+                              " needs a non-empty src string");
+        }
+        if (obj == nullptr || !obj->is_string() || obj->s.empty()) {
+            throw DriverError("batch manifest entry " + std::to_string(i) +
+                              " needs a non-empty obj string");
+        }
+        targets.push_back(BatchTarget{src->s, obj->s});
+    }
+    return targets;
 }
 
 ClInfo parse_cl_args(const std::vector<std::string>& args) {

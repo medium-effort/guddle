@@ -16,5 +16,8 @@ namespace drv {
 int compile_many_parallel(const std::vector<std::string>& sources, const ClInfo& cl_info,
                           const Options& opts, const Tools& tools, const std::string& root,
                           ObjCacheHook* cache, PchEmitter* pch_emitter = nullptr);
+int compile_many_targets(const std::vector<BatchTarget>& targets, const ClInfo& cl_info,
+                         const Options& opts, const Tools& tools, const std::string& root,
+                         ObjCacheHook* cache, PchEmitter* pch_emitter = nullptr);
 
 }  // namespace drv

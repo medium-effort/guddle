@@ -396,9 +396,9 @@ bool from_ir_batch_paths_safe_local(const std::vector<std::shared_ptr<Item>>& it
 
 class ParallelCompiler {
 public:
-    ParallelCompiler(std::vector<std::string> sources, ClInfo cl_info, Options opts, Tools tools,
+    ParallelCompiler(std::vector<BatchTarget> targets, ClInfo cl_info, Options opts, Tools tools,
                      std::string root, ObjCacheHook* cache, PchEmitter* pch_emitter)
-        : sources_(std::move(sources)),
+        : targets_(std::move(targets)),
           cl_info_(std::move(cl_info)),
           opts_(std::move(opts)),
           tools_(std::move(tools)),
@@ -439,10 +439,11 @@ public:
                     " override_mb=" + std::to_string(mem_override_mb_) +
                     " fraction=0.70 cushion_mb=" + std::to_string(kMemBudgetCushionMb));
 
-        for (size_t idx = 0; idx < sources_.size(); ++idx) {
-            const std::string& source = sources_[idx];
+        for (size_t idx = 0; idx < targets_.size(); ++idx) {
+            const BatchTarget& target = targets_[idx];
+            const std::string& source = target.source;
             std::string kind = source_kind(source, cl_info_);
-            std::string obj = output_path_for(source, cl_info_.out_spec, sources_.size());
+            std::string obj = target.obj;
             std::string obj_abs = absolute_path(obj);
             prepare_obj(obj_abs);
             auto item = std::make_shared<Item>();
@@ -2495,7 +2496,7 @@ private:
         if (!pch_tmp_root_.empty()) remove_tree(pch_tmp_root_);
     }
 
-    std::vector<std::string> sources_;
+    std::vector<BatchTarget> targets_;
     ClInfo cl_info_;
     Options opts_;
     Tools tools_;
@@ -2556,7 +2557,19 @@ private:
 int compile_many_parallel(const std::vector<std::string>& sources, const ClInfo& cl_info,
                           const Options& opts, const Tools& tools, const std::string& root,
                           ObjCacheHook* cache, PchEmitter* pch_emitter) {
-    ParallelCompiler compiler(sources, cl_info, opts, tools, root, cache, pch_emitter);
+    std::vector<BatchTarget> targets;
+    targets.reserve(sources.size());
+    for (const std::string& source : sources) {
+        targets.push_back(BatchTarget{
+            source, output_path_for(source, cl_info.out_spec, sources.size())});
+    }
+    return compile_many_targets(targets, cl_info, opts, tools, root, cache, pch_emitter);
+}
+
+int compile_many_targets(const std::vector<BatchTarget>& targets, const ClInfo& cl_info,
+                         const Options& opts, const Tools& tools, const std::string& root,
+                         ObjCacheHook* cache, PchEmitter* pch_emitter) {
+    ParallelCompiler compiler(targets, cl_info, opts, tools, root, cache, pch_emitter);
     return compiler.run();
 }
 
