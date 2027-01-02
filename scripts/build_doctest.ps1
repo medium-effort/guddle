@@ -23,12 +23,12 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 
 $src = Join-Path $root "driver"
 $inc = @($src, (Join-Path $root "tests\doctest"), (Join-Path $root "tests\third_party"))
-$flags = @("/nologo", "/O2", "/std:c++17", "/EHsc", "/utf-8", "/DUNICODE", "/D_UNICODE", "/W3")
+$flags = @("/nologo", "/Od", "/std:c++17", "/EHsc", "/bigobj", "/MD", "/utf-8", "/DUNICODE", "/D_UNICODE", "/W3")
 foreach ($i in $inc) { $flags += "/I$i" }
 
 $driverObjs = @("util.cpp", "options.cpp")
 $objects = @()
-foreach ($name in ($driverObjs + @("main.cpp", "test_driver_core.cpp"))) {
+foreach ($name in (@("util.cpp", "main.cpp", "test_driver_core.cpp"))) {
     $srcPath = Join-Path $root "tests\doctest\$name"
     if (-not (Test-Path $srcPath)) { $srcPath = Join-Path $src $name }
     $obj = Join-Path $objDir ($name + ".obj")
@@ -38,6 +38,6 @@ foreach ($name in ($driverObjs + @("main.cpp", "test_driver_core.cpp"))) {
 }
 $out = Join-Path $buildDir "doctest.exe"
 if (Test-Path $out) { Remove-Item $out }
-& cl.exe /nologo /Fe$out @objects
+& cl.exe /nologo /Fe$out @objects /link bcrypt.lib
 if ($LASTEXITCODE -ne 0) { throw "link failed" }
 Write-Host "Built $out"
