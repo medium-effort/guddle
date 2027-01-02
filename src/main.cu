@@ -1569,7 +1569,7 @@ static int run_background_process(unsigned long long idle_ms = 0, int microbatch
     atexit([] { _exit(1); }); // CUDA_CHECK calls exit(): do not run destructors while threads are busy
     const unsigned int mb_ms = resolve_server_microbatch_ms(microbatch_ms);
     const int rc = host_server::serve(
-        [&state](const std::vector<std::string>& requests) {
+        [](const std::vector<std::string>& requests) {
             return handle_server_batch(requests, state);
         },
         [](const std::string& request) { return request_is_coalescable(request); },

@@ -165,7 +165,7 @@ void answer_client(HANDLE pipe, const std::string& response) {
     CloseHandle(pipe);
 }
 
-HANDLE create_pipe_instance(const OwnerOnly& access, bool first) {
+HANDLE create_pipe_instance(OwnerOnly& access, bool first) {
     DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if (first) open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     return CreateNamedPipeA(pipe_name().c_str(), open_mode,
@@ -173,7 +173,7 @@ HANDLE create_pipe_instance(const OwnerOnly& access, bool first) {
                             PIPE_UNLIMITED_INSTANCES, 1 << 16, 1 << 16, 0, &access.sa);
 }
 
-bool start_listen(const OwnerOnly& access, bool first) {
+bool start_listen(OwnerOnly& access, bool first) {
     if (g_pipe != INVALID_HANDLE_VALUE) return true;
     g_pipe = create_pipe_instance(access, first);
     if (g_pipe == INVALID_HANDLE_VALUE) return false;
