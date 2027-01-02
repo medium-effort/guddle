@@ -1,0 +1,60 @@
+#pragma once
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "options.h"
+
+namespace drv {
+
+struct RunResult {
+    int rc = 0;
+    std::string out;
+    std::string err;
+    std::string log;
+    bool timed_out = false;
+    double seconds = 0.0;
+    std::vector<std::string> cmd;
+};
+
+struct Tools {
+    std::optional<std::string> gpu2exe;
+    std::optional<std::string> front;
+    std::optional<std::string> front_gpu;
+    std::optional<std::string> cl;
+};
+
+std::string exe_path_utf8();
+std::string exe_directory();
+std::string repo_root_from_exe();
+std::string python_interpreter();
+
+struct LayoutNames {
+    std::string stem;
+    std::string tool;
+    std::string driver;
+    std::string front;
+    std::string front_cpu;
+    std::string rt_lib;
+};
+// Single layout source at runtime: roles from <exe_dir>/build-manifest.json,
+// falling back to names derived from the driver executable's own stem.
+LayoutNames layout_names_from_exe(const std::string& exe_dir);
+std::string toolchain_tool_name();
+std::string toolchain_exe_name();
+std::optional<std::string> resolve_explicit(const std::string& value);
+std::optional<std::string> resolve_tool(const std::optional<std::string>& explicit_value,
+                                        const std::vector<std::string>& env_names,
+                                        const std::vector<std::string>& relative_candidates,
+                                        const std::vector<std::string>& path_names,
+                                        const std::string& root);
+Tools build_tools(const Options& opts, const std::string& root);
+std::vector<std::string> tool_command(const std::string& path);
+RunResult run_tool(const std::vector<std::string>& cmd, double timeout);
+RunResult run_gpu_tool(const std::string& tool_path, const std::vector<std::string>& cmd,
+                       double timeout, bool guard_enabled, const std::string& root);
+void forward_cl_output(const RunResult& result);
+void emit_show_includes(const std::string& log);
+
+}  // namespace drv

@@ -4,10 +4,13 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import toolchain_paths
 
 
 def sha256_file(path):
@@ -48,16 +51,28 @@ def main():
     ap.add_argument("--arch", default="")
     ap.add_argument("--cuda", default="")
     ap.add_argument("--msvc", default="")
+    ap.add_argument("--stem", default="", help="tool stem (single source for all artifact roles)")
     args = ap.parse_args()
 
     build_dir = (ROOT / args.build_dir).resolve()
     build_dir.mkdir(parents=True, exist_ok=True)
-    tool_name = os.environ.get("GPU2EXE_TOOL_NAME", "gpu2exe").strip() or "gpu2exe"
-    exe_name = os.environ.get("GPU2EXE_EXE_NAME", "").strip() or (tool_name + ".exe")
-    rt_lib_name = os.environ.get("GPU2EXE_RT_LIB_NAME", "").strip() or (tool_name + "_rt.lib")
+    layout = toolchain_paths.artifact_names(args.stem or None)
+    roles = {
+        "tool": layout["tool"],
+        "compiler": layout["compiler"],
+        "driver": layout["driver"],
+        "front": layout["front"],
+        "front_cpu": layout["front_cpu"],
+        "rt_lib": layout["rt_lib"],
+    }
 
     files = {}
-    for rel in [exe_name, "front.exe", "front.cpu.exe", rt_lib_name, "compiler_driver.py"]:
+    seen_rel = []
+    for rel in [layout["tool"], layout["driver"], layout["front"], layout["front_cpu"],
+                layout["rt_lib"], "compiler_driver.py", "toolchain_paths.py"]:
+        if rel not in seen_rel:
+            seen_rel.append(rel)
+    for rel in seen_rel:
         p = build_dir / rel
         if p.is_file():
             files[rel] = {"sha256": sha256_file(p), "size": p.stat().st_size}
@@ -83,6 +98,8 @@ def main():
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "built_unix": int(time.time()),
         "git": g,
+        "tool_stem": layout["stem"],
+        "roles": roles,
         "toolchain": {"cuda": args.cuda, "msvc": args.msvc, "arch": args.arch},
         "files": files,
     }

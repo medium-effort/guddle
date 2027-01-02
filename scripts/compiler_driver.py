@@ -1776,25 +1776,38 @@ def output_path_for(source, out_spec, source_count):
     return stem + ".obj"
 
 
+def _tool_layout():
+    script_dir = pathlib.Path(__file__).resolve().parent
+    layout = toolchain_paths.artifact_names()
+    for manifest in (script_dir / "build-manifest.json", ROOT / "build" / "build-manifest.json"):
+        if manifest.is_file():
+            layout = toolchain_paths.layout_from_manifest(manifest)
+            break
+    return layout, script_dir
+
+
 def build_tools(opts):
-    exe_name = toolchain_paths.exe_name()
+    layout, script_dir = _tool_layout()
+    exe_name = layout["tool"]
+    front_cpu = layout["front_cpu"]
+    front_gpu_name = layout["front"]
     gpu2exe = resolve_tool(
         opts.get("gpu2exe"),
         ("GPU2EXE", "GPU2EXE_EXE"),
-        ("build/" + exe_name, exe_name),
+        (str(script_dir / exe_name), "build/" + exe_name, exe_name),
         (exe_name, os.path.splitext(exe_name)[0]),
     )
     front = resolve_tool(
         opts.get("front"),
-        ("GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE"),
-        ("build/front.cpu.exe", "front.cpu.exe"),
-        ("front.cpu.exe", "front.cpu"),
+        ("GPU2EXE_FRONT_CPU", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE"),
+        (str(script_dir / front_cpu), "build/" + front_cpu, front_cpu),
+        (front_cpu, os.path.splitext(front_cpu)[0]),
     )
     front_gpu = resolve_tool(
         opts.get("front_gpu"),
         ("GPU2EXE_FRONT_GPU", "GPU2EXE_GPU_FRONT_EXE", "GPU2EXE_GPU_FRONT"),
-        ("build/front.exe", "front.exe"),
-        ("front.exe", "front"),
+        (str(script_dir / front_gpu_name), "build/" + front_gpu_name, front_gpu_name),
+        (front_gpu_name, os.path.splitext(front_gpu_name)[0]),
     )
     cl = resolve_tool(
         opts.get("cl"),
@@ -3690,8 +3703,40 @@ def print_help(stream=None):
     return 0
 
 
+def _maybe_delegate_to_native(argv):
+    """Run the shipped hybrid compiler driver by default.
+
+    GPU2EXE_DRIVER=python (or py/oracle) keeps this Python implementation active
+    for development, parity testing and bisect; unset/native runs the native
+    driver when it is built next to this script or in build/.
+    """
+    mode = os.environ.get("GPU2EXE_DRIVER", "").strip().lower()
+    if mode in ("python", "py", "oracle"):
+        return None
+    if mode not in ("", "native", "exe"):
+        print("gpu2exe-driver: unknown GPU2EXE_DRIVER value: %s (use native or python)" % mode,
+              file=sys.stderr)
+        return 2
+    layout, script_dir = _tool_layout()
+    driver_name = layout["driver"]
+    candidates = [
+        script_dir / driver_name,
+        ROOT / "build" / driver_name,
+        ROOT / driver_name,
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            sys.stdout.flush()
+            sys.stderr.flush()
+            return subprocess.call([str(candidate), *argv])
+    return None
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    delegated = _maybe_delegate_to_native(argv)
+    if delegated is not None:
+        return delegated
     try:
         opts, cl_args = parse_driver_args(argv)
     except DriverError as exc:

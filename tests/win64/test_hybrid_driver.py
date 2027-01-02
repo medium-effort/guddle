@@ -306,12 +306,15 @@ class Harness:
     def env(self, extra=None):
         env = dict(os.environ)
         for key in ("GPU2EXE", "GPU2EXE_EXE", "GPU2EXE_FRONT", "GPU2EXE_FRONT_EXE",
-                    "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE",
+                    "GPU2EXE_FRONT_CPU", "GPU2EXE_CL", "GPU2EXE_CL_EXE", "GPU2EXE_DRIVER_STATE",
                     "GPU2EXE_STATE_FILE", "CPU_O2_TUS", "GPU2EXE_CPU_O2_TUS",
                     "GPU2EXE_GUARD_HELD", "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME",
                     "GPU2EXE_RT_LIB_NAME", "GPU2EXE_OBJ_CACHE", "GPU2EXE_OBJ_CACHE_LIMIT_MB",
-                    "GPU2EXE_OBJ_CACHE_LIMIT_BYTES"):
+                    "GPU2EXE_OBJ_CACHE_LIMIT_BYTES", "GPU2EXE_DRIVER",
+                    "GPU2EXE_DRIVER_PROFILE", "GPU2EXE_DRIVER_PROFILE_PCH"):
             env.pop(key, None)
+        # These tests exercise the Python reference/oracle driver explicitly.
+        env["GPU2EXE_DRIVER"] = "python"
         env["TEMP"] = str(self.tmp)
         env["TMP"] = str(self.tmp)
         env["FAKE_TOOL_LOG"] = str(self.log)
