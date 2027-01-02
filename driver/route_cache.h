@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -7,6 +8,8 @@
 #include "process.h"
 
 namespace drv {
+
+class BinaryHashCache;
 
 // Native port of NegativeRouteCache from scripts/compiler_driver.py
 // (perf/simd-batch-failure 562a4a9). Content-keyed cache for deterministic
@@ -17,7 +20,7 @@ class NegativeRouteCache {
 public:
     NegativeRouteCache(const Options& opts, const Tools& tools,
                        const std::vector<std::string>& normalized_flags,
-                       bool show_includes);
+                       bool show_includes, BinaryHashCache* binary = nullptr);
 
     bool enabled() const { return enabled_; }
     std::string lookup(const std::string& source, const std::string& kind);
@@ -44,6 +47,8 @@ private:
     bool enabled_ = false;
     std::string root_;
     std::string tool_fingerprint_;
+    std::unique_ptr<BinaryHashCache> owned_binary_;
+    BinaryHashCache* binary_ = nullptr;
 };
 
 }  // namespace drv

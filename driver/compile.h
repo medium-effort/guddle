@@ -9,6 +9,8 @@
 
 namespace drv {
 
+class BinaryHashCache;
+
 struct CompileOutcome {
     bool ok = false;
     std::string message;
@@ -38,6 +40,8 @@ public:
                        const std::string& include_log, const std::string& pch_digest,
                        const std::vector<std::string>& normalized_flags,
                        bool show_includes) = 0;
+    // Shared stat-keyed binary hash sidecar when the hook has one.
+    virtual BinaryHashCache* binary_hash_cache() const { return nullptr; }
 };
 
 CompileOutcome compile_tu(const std::string& source, const std::string& obj,

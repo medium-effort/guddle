@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -11,7 +12,32 @@
 
 namespace drv {
 
-class BinaryHashCache;
+// Sidecar cache for cached_binary_hash(path):
+// {"<normcase abs path>": [size, mtime_ns, sha256]}. When persist is false the
+// cache stays in memory and never creates or updates the sidecar file.
+class BinaryHashCache {
+public:
+    explicit BinaryHashCache(std::string sidecar_path, bool persist = true);
+    std::string hash(const std::string& path);
+
+private:
+    struct SidecarEntry {
+        long long size = 0;
+        long long mtime_ns = 0;
+        std::string sha256;
+    };
+
+    static bool to_int64(const JsonValue& v, long long& out);
+    void ensure_sidecar_loaded_locked();
+    void save_sidecar_locked();
+
+    std::string sidecar_path_;
+    bool persist_ = true;
+    std::mutex mu_;
+    bool loaded_ = false;
+    std::map<std::string, std::string> memory_;
+    std::map<std::string, SidecarEntry> sidecar_;
+};
 
 // Native port of ObjectCache from scripts/compiler_driver.py (main 6e272e9).
 // Adds a stat-keyed sidecar cache for binary/dependency SHA-256 values so a fresh
@@ -33,6 +59,7 @@ public:
                const std::string& pre_path, const std::string& include_log,
                const std::string& pch_digest,
                const std::vector<std::string>& normalized_flags, bool show_includes) override;
+    BinaryHashCache* binary_hash_cache() const override { return binary_.get(); }
 
     // Diagnostics used by tests/measurement.
     const std::string& root() const { return root_; }

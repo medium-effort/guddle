@@ -170,7 +170,6 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
         normalize_cl_flags(base_flags, opts.normalize_abi);
     std::string state_file = resolve_state_file(opts);
     bool cache_enabled = cache != nullptr && cache->enabled();
-    NegativeRouteCache route_cache(opts, tools, normalized_flags, show_includes);
 
     std::string obj_parent = dirname(obj_abs);
     if (!obj_parent.empty()) create_dirs(obj_parent);
@@ -205,6 +204,15 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
             return {true, "", 0};
         }
     }
+
+    std::optional<NegativeRouteCache> route_cache;
+    auto ensure_route_cache = [&]() -> NegativeRouteCache& {
+        if (!route_cache) {
+            route_cache.emplace(opts, tools, normalized_flags, show_includes,
+                                cache != nullptr ? cache->binary_hash_cache() : nullptr);
+        }
+        return *route_cache;
+    };
 
     // CPU_O2_TUS route: straight to cl /O2, skipping the GPU path.
     if (is_cpu_o2(source, opts.cpu_o2)) {
@@ -306,7 +314,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
     double gpu2exe_seconds = 0.0;
     std::string pre_summary;
     if (opts.fallback && cl_path.has_value()) {
-        std::string cached_reason = route_cache.lookup(source, kind);
+        std::string cached_reason = ensure_route_cache().lookup(source, kind);
         if (!cached_reason.empty()) {
             gpu_fail_reason = cached_reason;
             record.set("route_cache_hit", JsonValue::make_bool(true));
@@ -670,7 +678,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                                  {"front", JsonValue::make_number(round3(front_seconds))},
                                  {"gpu2exe", JsonValue::make_number(round3(gpu2exe_seconds))},
                                  {"cl", JsonValue::make_number(cl_seconds)}}));
-        route_cache.record(source, kind, fail_reason);
+        ensure_route_cache().record(source, kind, fail_reason);
         if (cache_enabled) {
             cache->store(source, kind, obj_abs, pre_path, pre_summary, "", normalized_flags,
                          show_includes);

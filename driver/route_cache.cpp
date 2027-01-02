@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 
+#include "obj_cache.h"
 #include "state.h"
 #include "util.h"
 
@@ -64,8 +65,12 @@ bool json_int_equals(const JsonValue* value, long long expected) {
 
 NegativeRouteCache::NegativeRouteCache(const Options& opts, const Tools& tools,
                                        const std::vector<std::string>& normalized_flags,
-                                       bool show_includes)
-    : opts_(opts), tools_(tools), flags_(normalized_flags), show_includes_(show_includes) {
+                                       bool show_includes, BinaryHashCache* binary)
+    : opts_(opts),
+      tools_(tools),
+      flags_(normalized_flags),
+      show_includes_(show_includes),
+      binary_(binary) {
     enabled_ = !route_cache_env_disabled();
     std::string base;
     if (opts_.work_dir.has_value() && !opts_.work_dir->empty()) {
@@ -75,6 +80,10 @@ NegativeRouteCache::NegativeRouteCache(const Options& opts, const Tools& tools,
     }
     root_ = join_path(base, kRouteCacheDirName);
     if (enabled_) {
+        if (!binary_) {
+            owned_binary_ = std::make_unique<BinaryHashCache>(std::string(), false);
+            binary_ = owned_binary_.get();
+        }
         std::string fp;
         auto append_tool = [&](const char* label, const std::optional<std::string>& path) {
             fp += label;
@@ -82,7 +91,7 @@ NegativeRouteCache::NegativeRouteCache(const Options& opts, const Tools& tools,
             bool has_path = path.has_value() && !path->empty();
             if (has_path) fp += normcase_path(absolute_path(*path));
             fp.push_back('|');
-            fp += has_path ? sha256_file_hex(*path) : std::string();
+            fp += has_path ? binary_->hash(*path) : std::string();
             fp.push_back('\0');
         };
         append_tool("gpu2exe", tools_.gpu2exe);

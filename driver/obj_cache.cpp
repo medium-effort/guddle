@@ -159,114 +159,100 @@ static std::vector<std::string> flag_include_dirs(const std::vector<std::string>
     return dirs;
 }
 
-// Sidecar cache for cached_binary_hash(path): {"<normcase abs path>": [size, mtime_ns, sha256]}.
-class BinaryHashCache {
-public:
-    explicit BinaryHashCache(std::string sidecar_path) : sidecar_path_(std::move(sidecar_path)) {}
+BinaryHashCache::BinaryHashCache(std::string sidecar_path, bool persist)
+    : sidecar_path_(std::move(sidecar_path)), persist_(persist) {}
 
-    std::string hash(const std::string& path) {
-        if (path.empty()) return std::string();
-        FileStat st = stat_file(path);
-        if (!st.ok) return std::string();
-        std::string norm = normcase_path(absolute_path(path));
-        std::string mem_key = norm + "|" + std::to_string(st.size) + "|" +
-                              std::to_string(st.mtime_ns);
-        std::lock_guard<std::mutex> lock(mu_);
-        auto mem_it = memory_.find(mem_key);
-        if (mem_it != memory_.end()) return mem_it->second;
-        ensure_sidecar_loaded_locked();
-        auto side_it = sidecar_.find(norm);
-        if (side_it != sidecar_.end() && side_it->second.size == st.size &&
-            side_it->second.mtime_ns == st.mtime_ns) {
-            memory_[mem_key] = side_it->second.sha256;
-            return side_it->second.sha256;
-        }
-        std::string digest = sha256_file_hex(path);
-        if (digest.empty()) {
-            // Python _hash_file returns "" on OSError; cache it in memory only.
-            memory_[mem_key] = "";
-            return std::string();
-        }
-        memory_[mem_key] = digest;
+std::string BinaryHashCache::hash(const std::string& path) {
+    if (path.empty()) return std::string();
+    FileStat st = stat_file(path);
+    if (!st.ok) return std::string();
+    std::string norm = normcase_path(absolute_path(path));
+    std::string mem_key = norm + "|" + std::to_string(st.size) + "|" +
+                          std::to_string(st.mtime_ns);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto mem_it = memory_.find(mem_key);
+    if (mem_it != memory_.end()) return mem_it->second;
+    ensure_sidecar_loaded_locked();
+    auto side_it = sidecar_.find(norm);
+    if (side_it != sidecar_.end() && side_it->second.size == st.size &&
+        side_it->second.mtime_ns == st.mtime_ns) {
+        memory_[mem_key] = side_it->second.sha256;
+        return side_it->second.sha256;
+    }
+    std::string digest = sha256_file_hex(path);
+    if (digest.empty()) {
+        // Python _hash_file returns "" on OSError; cache it in memory only.
+        memory_[mem_key] = "";
+        return std::string();
+    }
+    memory_[mem_key] = digest;
+    SidecarEntry entry;
+    entry.size = st.size;
+    entry.mtime_ns = st.mtime_ns;
+    entry.sha256 = digest;
+    sidecar_[norm] = entry;
+    save_sidecar_locked();
+    return digest;
+}
+
+bool BinaryHashCache::to_int64(const JsonValue& v, long long& out) {
+    if (v.is_int()) {
+        out = v.i;
+        return true;
+    }
+    if (v.type == JsonValue::Type::Double) {
+        out = static_cast<long long>(v.d);
+        return true;
+    }
+    return false;
+}
+
+void BinaryHashCache::ensure_sidecar_loaded_locked() {
+    if (loaded_) return;
+    loaded_ = true;
+    if (sidecar_path_.empty()) return;
+    auto data = read_file_bytes(sidecar_path_);
+    if (!data) return;
+    auto parsed = JsonValue::parse(*data);
+    if (!parsed || !parsed->is_object()) return;
+    for (const auto& kv : parsed->obj) {
+        const JsonValue& arr = kv.second;
+        if (!arr.is_array() || arr.arr.size() != 3) continue;
         SidecarEntry entry;
-        entry.size = st.size;
-        entry.mtime_ns = st.mtime_ns;
-        entry.sha256 = digest;
-        sidecar_[norm] = entry;
-        save_sidecar_locked();
-        return digest;
+        if (!to_int64(arr.arr[0], entry.size)) continue;
+        if (!to_int64(arr.arr[1], entry.mtime_ns)) continue;
+        if (!arr.arr[2].is_string()) continue;
+        entry.sha256 = arr.arr[2].s;
+        sidecar_[kv.first] = entry;
     }
+}
 
-private:
-    struct SidecarEntry {
-        long long size = 0;
-        long long mtime_ns = 0;
-        std::string sha256;
-    };
-
-    static bool to_int64(const JsonValue& v, long long& out) {
-        if (v.is_int()) {
-            out = v.i;
-            return true;
-        }
-        if (v.type == JsonValue::Type::Double) {
-            out = static_cast<long long>(v.d);
-            return true;
-        }
-        return false;
+void BinaryHashCache::save_sidecar_locked() {
+    if (!persist_ || sidecar_path_.empty()) return;
+    JsonValue obj = JsonValue::make_object();
+    for (const auto& kv : sidecar_) {
+        JsonValue arr = JsonValue::make_array();
+        arr.push(JsonValue::make_int(kv.second.size));
+        arr.push(JsonValue::make_int(kv.second.mtime_ns));
+        arr.push(JsonValue::make_string(kv.second.sha256));
+        obj.set(kv.first, std::move(arr));
     }
-
-    void ensure_sidecar_loaded_locked() {
-        if (loaded_) return;
-        loaded_ = true;
-        auto data = read_file_bytes(sidecar_path_);
-        if (!data) return;
-        auto parsed = JsonValue::parse(*data);
-        if (!parsed || !parsed->is_object()) return;
-        for (const auto& kv : parsed->obj) {
-            const JsonValue& arr = kv.second;
-            if (!arr.is_array() || arr.arr.size() != 3) continue;
-            SidecarEntry entry;
-            if (!to_int64(arr.arr[0], entry.size)) continue;
-            if (!to_int64(arr.arr[1], entry.mtime_ns)) continue;
-            if (!arr.arr[2].is_string()) continue;
-            entry.sha256 = arr.arr[2].s;
-            sidecar_[kv.first] = entry;
-        }
+    std::string parent = dirname(sidecar_path_);
+    if (!parent.empty()) create_dirs(parent);
+    unsigned long long seq = g_temp_seq.fetch_add(1);
+    std::string tmp = sidecar_path_ + ".tmp." +
+                      std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) + "." +
+                      std::to_string(seq);
+    if (!write_file_bytes(tmp, obj.dump(true))) {
+        remove_file(tmp);
+        return;
     }
-
-    void save_sidecar_locked() {
-        JsonValue obj = JsonValue::make_object();
-        for (const auto& kv : sidecar_) {
-            JsonValue arr = JsonValue::make_array();
-            arr.push(JsonValue::make_int(kv.second.size));
-            arr.push(JsonValue::make_int(kv.second.mtime_ns));
-            arr.push(JsonValue::make_string(kv.second.sha256));
-            obj.set(kv.first, std::move(arr));
-        }
-        std::string parent = dirname(sidecar_path_);
-        if (!parent.empty()) create_dirs(parent);
-        unsigned long long seq = g_temp_seq.fetch_add(1);
-        std::string tmp = sidecar_path_ + ".tmp." +
-                          std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) + "." +
-                          std::to_string(seq);
-        if (!write_file_bytes(tmp, obj.dump(true))) {
-            remove_file(tmp);
-            return;
-        }
-        std::wstring wtmp = wide_path(tmp);
-        std::wstring wdst = wide_path(sidecar_path_);
-        if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            remove_file(tmp);
-        }
+    std::wstring wtmp = wide_path(tmp);
+    std::wstring wdst = wide_path(sidecar_path_);
+    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        remove_file(tmp);
     }
-
-    std::string sidecar_path_;
-    std::mutex mu_;
-    bool loaded_ = false;
-    std::map<std::string, std::string> memory_;
-    std::map<std::string, SidecarEntry> sidecar_;
-};
+}
 
 std::string ObjectCacheHook::hash_provider_hash(const std::string& path) {
     if (!binary_) return std::string();
@@ -311,7 +297,8 @@ ObjectCacheHook::ObjectCacheHook(const Options& opts, const Tools& tools,
         pp_root_ = join_path(pp_base, kPpCacheDirName);
     }
     pp_enabled_ = enabled_ && !pp_env_disabled_;
-    binary_ = std::make_unique<BinaryHashCache>(join_path(root_, ".tool_hash_cache.json"));
+    binary_ = std::make_unique<BinaryHashCache>(join_path(root_, ".tool_hash_cache.json"),
+                                                enabled_);
     if (enabled_) {
         std::string fp;
         auto append_tool = [&](const char* label, const std::optional<std::string>& path) {

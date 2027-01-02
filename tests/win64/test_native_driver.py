@@ -2394,6 +2394,185 @@ if __name__ == "__main__":
                    nv_proc[0].stderr, py_proc[2], nv_proc[2],
                    route_cache_files(lc_work_py), route_cache_files(lc_work_nv)))
 
+        # 7h. Warm object/preprocess cache hits skip NegativeRouteCache construction.
+        def sidecar_tool_names(case_work):
+            sidecar = case_work / "gpu2exe_obj_cache" / ".tool_hash_cache.json"
+            if not sidecar.is_file():
+                return []
+            data = read_json_file(sidecar)
+            if not isinstance(data, dict):
+                return []
+            return sorted(pathlib.Path(str(key)).name.lower() for key in data)
+
+        obj_tool_names = sorted(pathlib.Path(str(h.tools / name)).name.lower()
+                                for name in ("front.py", "gpu2exe.py", "cl.py"))
+        route_only_tool = pathlib.Path(str(h.tools / "front_gpu.py")).name.lower()
+
+        def make_warm_route_case(name):
+            case = base / ("warm_route_" + name)
+            (case / "src").mkdir(parents=True)
+            (case / "src" / "wa.cpp").write_text("int wa() { return 1; }\n", encoding="utf-8")
+            (case / "src" / "wb.cpp").write_text("int wb() { return 2; }\n", encoding="utf-8")
+            work = case / "work"
+            work.mkdir()
+            return case, work
+
+        # Single-TU object-cache hit created by the Python oracle (no native sidecar yet).
+        wo_case, wo_work = make_warm_route_case("obj_single")
+        wo_args = ["/nologo", "/c", "/Foout\\wa.obj", "/std:c++20", "src/wa.cpp"]
+        wo_opts = ["--direct-ir"]
+        py_cold_wo = h.compile("python", wo_case, wo_case / "py_cold.jsonl", wo_args,
+                               driver_opts=wo_opts, work_dir=wo_work, use_cache=True)
+        unlink_quiet(wo_case / "py_cold.jsonl")
+        shutil.rmtree(wo_case / "out", ignore_errors=True)
+        py_warm_wo = h.compile("python", wo_case, wo_case / "py_warm.jsonl", wo_args,
+                               driver_opts=wo_opts, work_dir=wo_work, use_cache=True)
+        unlink_quiet(wo_case / "py_warm.jsonl")
+        shutil.rmtree(wo_case / "out", ignore_errors=True)
+        nv_warm_wo = h.compile("native", wo_case, wo_case / "nv_warm.jsonl", wo_args,
+                               driver_opts=wo_opts, work_dir=wo_work, use_cache=True)
+        wo_sidecar = sidecar_tool_names(wo_work)
+        check("warm obj cache single hit skips route cache construction",
+              py_cold_wo[0].returncode == 0 and py_warm_wo[0].returncode == 0
+              and nv_warm_wo[0].returncode == 0 and not nv_warm_wo[1]
+              and bool(nv_warm_wo[2])
+              and nv_warm_wo[2][0].get("route") == "cached_obj"
+              and nv_warm_wo[2][0].get("cache_hit") is True
+              and all(name in wo_sidecar for name in obj_tool_names)
+              and route_only_tool not in wo_sidecar
+              and route_cache_files(wo_work) == []
+              and sorted_records(nv_warm_wo[2]) == sorted_records(py_warm_wo[2])
+              and sorted_calls(nv_warm_wo[1]) == sorted_calls(py_warm_wo[1]),
+              (nv_warm_wo[0].returncode, nv_warm_wo[0].stderr, wo_sidecar,
+               obj_tool_names, route_cache_files(wo_work)))
+
+        # Parallel all-warm object-cache hit.
+        wo2_case, wo2_work = make_warm_route_case("obj_parallel")
+        wo2_args = ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/wa.cpp", "src/wb.cpp"]
+        wo2_opts = ["--jobs", "2", "--direct-ir"]
+        py_cold_wo2 = h.compile("python", wo2_case, wo2_case / "py_cold.jsonl", wo2_args,
+                                driver_opts=wo2_opts, work_dir=wo2_work, use_cache=True)
+        unlink_quiet(wo2_case / "py_cold.jsonl")
+        shutil.rmtree(wo2_case / "out", ignore_errors=True)
+        py_warm_wo2 = h.compile("python", wo2_case, wo2_case / "py_warm.jsonl", wo2_args,
+                                driver_opts=wo2_opts, work_dir=wo2_work, use_cache=True)
+        unlink_quiet(wo2_case / "py_warm.jsonl")
+        shutil.rmtree(wo2_case / "out", ignore_errors=True)
+        nv_warm_wo2 = h.compile("native", wo2_case, wo2_case / "nv_warm.jsonl", wo2_args,
+                                driver_opts=wo2_opts, work_dir=wo2_work, use_cache=True)
+        wo2_sidecar = sidecar_tool_names(wo2_work)
+        wo2_recs = nv_warm_wo2[2]
+        check("warm obj cache parallel hit skips route cache construction",
+              py_cold_wo2[0].returncode == 0 and py_warm_wo2[0].returncode == 0
+              and nv_warm_wo2[0].returncode == 0 and not nv_warm_wo2[1]
+              and len(wo2_recs) == 2
+              and all(rec.get("route") == "cached_obj" and rec.get("cache_hit") is True
+                      for rec in wo2_recs)
+              and all(name in wo2_sidecar for name in obj_tool_names)
+              and route_only_tool not in wo2_sidecar
+              and route_cache_files(wo2_work) == []
+              and sorted_records(nv_warm_wo2[2]) == sorted_records(py_warm_wo2[2])
+              and sorted_calls(nv_warm_wo2[1]) == sorted_calls(py_warm_wo2[1]),
+              (nv_warm_wo2[0].returncode, nv_warm_wo2[0].stderr, wo2_sidecar,
+               route_cache_files(wo2_work), sorted_records(nv_warm_wo2[2]),
+               sorted_records(py_warm_wo2[2])))
+
+        # Single-TU preprocess-manifest hit: cold run with route cache disabled keeps
+        # front_gpu out of the shared sidecar; a warm hit must not add it.
+        pp_warm_case, pp_warm_work, _, _, pp_warm_cfg, pp_warm_args, pp_warm_opts = \
+            make_pp_case("warm_route_single")
+        pp_warm_cold = compile_pp(pp_warm_case, pp_warm_work, "route_cold.jsonl",
+                                  pp_warm_args, pp_warm_cfg, pp_warm_opts,
+                                  env_extra={"GPU2EXE_ROUTE_CACHE": "0"})
+        pp_warm_manifests = pp_manifest_files(pp_warm_work)
+        for entry in (pp_warm_work / "gpu2exe_obj_cache").iterdir() \
+                if (pp_warm_work / "gpu2exe_obj_cache").is_dir() else []:
+            if entry.is_dir():
+                try:
+                    (entry / "manifest.json").unlink()
+                except OSError:
+                    pass
+        pp_warm = compile_pp(pp_warm_case, pp_warm_work, "route_warm.jsonl",
+                             pp_warm_args, pp_warm_cfg, pp_warm_opts)
+        pp_warm_sidecar = sidecar_tool_names(pp_warm_work)
+        check("warm pp cache single hit skips route cache construction",
+              pp_warm_cold[0].returncode == 0 and pp_warm[0].returncode == 0
+              and not pp_warm[1] and bool(pp_warm[2])
+              and pp_warm[2][-1].get("route") == "cached_obj"
+              and pp_warm[2][-1].get("cache_hit") is True
+              and len(pp_warm_manifests) == 1
+              and all(name in pp_warm_sidecar for name in obj_tool_names)
+              and route_only_tool not in pp_warm_sidecar
+              and route_cache_files(pp_warm_work) == [],
+              (pp_warm[0].returncode, pp_warm[0].stderr, pp_warm[1], pp_warm[2],
+               pp_warm_manifests, pp_warm_sidecar, route_cache_files(pp_warm_work)))
+
+        # Parallel all-warm preprocess-manifest hit (also exercises early return).
+        pp2_case = base / "pp_warm_route_parallel"
+        (pp2_case / "src").mkdir(parents=True)
+        (pp2_case / "src" / "p1.cpp").write_text("int p1() { return 1; }\n", encoding="utf-8")
+        (pp2_case / "src" / "p2.cpp").write_text("int p2() { return 2; }\n", encoding="utf-8")
+        pp2_hdr = pp2_case / "pp_shared.hpp"
+        pp2_hdr.write_text("int pp_shared = 1;\n", encoding="utf-8")
+        pp2_cfg = {"cl": {"preprocess_text": '#line 1 "%s"\nint pp_shared;\n' % pp2_hdr}}
+        pp2_work = pp2_case / "work"
+        pp2_work.mkdir()
+        pp2_args = ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/p1.cpp", "src/p2.cpp"]
+        pp2_opts = ["--jobs", "2", "--direct-ir"]
+        pp2_cold = h.compile("native", pp2_case, pp2_case / "cold.jsonl", pp2_args,
+                             config=pp2_cfg, driver_opts=pp2_opts, work_dir=pp2_work,
+                             use_cache=True, env_extra={"GPU2EXE_ROUTE_CACHE": "0"})
+        pp2_manifests = pp_manifest_files(pp2_work)
+        for entry in (pp2_work / "gpu2exe_obj_cache").iterdir() \
+                if (pp2_work / "gpu2exe_obj_cache").is_dir() else []:
+            if entry.is_dir():
+                try:
+                    (entry / "manifest.json").unlink()
+                except OSError:
+                    pass
+        pp2_warm = h.compile("native", pp2_case, pp2_case / "warm.jsonl", pp2_args,
+                             config=pp2_cfg, driver_opts=pp2_opts, work_dir=pp2_work,
+                             use_cache=True)
+        pp2_sidecar = sidecar_tool_names(pp2_work)
+        pp2_recs = pp2_warm[2]
+        check("warm pp cache parallel hit skips route cache construction and setup",
+              pp2_cold[0].returncode == 0 and pp2_warm[0].returncode == 0
+              and not pp2_warm[1] and len(pp2_recs) == 2
+              and all(rec.get("route") == "cached_obj" and rec.get("cache_hit") is True
+                      for rec in pp2_recs)
+              and len(pp2_manifests) == 2
+              and all(name in pp2_sidecar for name in obj_tool_names)
+              and route_only_tool not in pp2_sidecar
+              and route_cache_files(pp2_work) == [],
+              (pp2_warm[0].returncode, pp2_warm[0].stderr, pp2_warm[1], pp2_recs,
+               pp2_manifests, pp2_sidecar, route_cache_files(pp2_work)))
+
+        # Route-cache miss with the object cache enabled records front_gpu in the
+        # shared tool hash sidecar (route fingerprint inputs unchanged).
+        rs_share_case = base / "warm_route_sidecar_miss"
+        (rs_share_case / "src").mkdir(parents=True)
+        (rs_share_case / "src" / "bad.c").write_text(
+            "int bad_fn(void) { return 1; }\n", encoding="utf-8")
+        rs_share_work = rs_share_case / "work"
+        rs_share_work.mkdir()
+        rs_share_cfg = {"gpu2exe": {"simd_names": ["bad.c"]}}
+        rs_share_args = ["/nologo", "/c", "/Foout\\bad.obj", "src/bad.c"]
+        rs_share_cold = h.compile("native", rs_share_case, rs_share_case / "cold.jsonl",
+                                  rs_share_args, config=rs_share_cfg,
+                                  work_dir=rs_share_work, use_cache=True)
+        rs_share_sidecar = sidecar_tool_names(rs_share_work)
+        rs_share_files = route_cache_files(rs_share_work)
+        rs_share_entry = read_json_file(rs_share_files[0]) \
+            if len(rs_share_files) == 1 else {}
+        check("route cache miss shares tool hash sidecar",
+              rs_share_cold[0].returncode == 0 and len(rs_share_files) == 1
+              and rs_share_entry.get("reason") == "gpu2exe_unsupported_simd"
+              and len(str(rs_share_entry.get("tool_fingerprint", ""))) == 64
+              and all(name in rs_share_sidecar for name in obj_tool_names)
+              and route_only_tool in rs_share_sidecar,
+              (rs_share_cold[0].returncode, rs_share_cold[0].stderr, rs_share_sidecar,
+               rs_share_files, rs_share_entry))
+
         # --- 8. Memory admission, GPU reservation, OOM backoff and emit cap. ---
         def profile_events(text):
             out = []

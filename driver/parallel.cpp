@@ -418,13 +418,10 @@ public:
         state_file_ = resolve_state_file(opts_);
         tmp_root_ = opts_.work_dir.has_value() ? *opts_.work_dir : temp_dir();
         create_dirs(tmp_root_);
-        batch_root_ = make_temp_dir("gpu2exe_driver_batch_", tmp_root_);
         normalized_flags_ = normalize_cl_flags(cl_info_.flags, opts_.normalize_abi);
         base_flags_ = cl_info_.flags;
         show_includes_ = cl_info_.show_includes;
         cache_enabled_ = cache_ != nullptr && cache_->enabled();
-        route_cache_ = std::make_unique<NegativeRouteCache>(opts_, tools_, normalized_flags_,
-                                                            show_includes_);
         mem_override_mb_ = env_mem_budget_mb();
         avail_start_mb_ = available_memory_mb();
         if (mem_override_mb_ > 0) {
@@ -497,18 +494,51 @@ public:
         }
 
         if (opts_.fallback && tools_.cl.has_value()) {
-            for (auto& item : items_) {
+            bool any_route_lookup = false;
+            for (const auto& item : items_) {
                 if (item->cached_hit || is_cpu_o2(item->source, opts_.cpu_o2)) continue;
-                try {
-                    item->route_cache_reason =
-                        route_cache_->lookup(item->source, item->kind);
-                } catch (...) {
-                    item->route_cache_reason.clear();
+                any_route_lookup = true;
+                break;
+            }
+            if (any_route_lookup) {
+                route_cache_ = std::make_unique<NegativeRouteCache>(
+                    opts_, tools_, normalized_flags_, show_includes_,
+                    cache_ != nullptr ? cache_->binary_hash_cache() : nullptr);
+                for (auto& item : items_) {
+                    if (item->cached_hit || is_cpu_o2(item->source, opts_.cpu_o2)) continue;
+                    try {
+                        item->route_cache_reason =
+                            route_cache_->lookup(item->source, item->kind);
+                    } catch (...) {
+                        item->route_cache_reason.clear();
+                    }
                 }
             }
         }
 
         profile_log("cache_prefetch_done");
+        bool any_pending = false;
+        for (const auto& item : items_) {
+            if (!item->cached_hit) {
+                any_pending = true;
+                break;
+            }
+        }
+        if (!any_pending) {
+            pch_verbose_ = opts_.verbose;
+            setup_pch();
+            profile_log("pch_setup_done");
+            profile_log("workers_idle rc=" + std::to_string(overall_rc_.load()));
+            profile_log("mem_stats acquires=" + std::to_string(mem_acquires_) +
+                        " waits=" + std::to_string(mem_waits_) +
+                        " timeouts=" + std::to_string(mem_timeouts_) +
+                        " backoffs=" + std::to_string(mem_backoffs_) +
+                        " backoff_timeouts=" + std::to_string(mem_backoff_timeouts_) +
+                        " peak_reserved_mb=" + std::to_string(mem_peak_reserved_));
+            cleanup();
+            profile_log("cleanup_done");
+            return overall_rc_.load();
+        }
         pool_ = std::make_unique<ThreadPool>(jobs_);
         pch_verbose_ = opts_.verbose;
         setup_pch();
@@ -843,6 +873,13 @@ private:
         std::string parent = dirname(obj_abs);
         if (!parent.empty()) create_dirs(parent);
         remove_file(obj_abs);
+    }
+
+    std::string ensure_batch_root() {
+        if (batch_root_.empty()) {
+            batch_root_ = make_temp_dir("gpu2exe_driver_batch_", tmp_root_);
+        }
+        return batch_root_;
     }
 
     std::tuple<std::string, std::string, std::string, std::string, std::string> ensure_item_paths(
@@ -1586,7 +1623,7 @@ private:
         seq_ += 1;
         char bdir[32];
         std::snprintf(bdir, sizeof(bdir), "b%04d", seq);
-        out.dir = join_path(batch_root_, bdir);
+        out.dir = join_path(ensure_batch_root(), bdir);
         create_dirs(out.dir);
         batch_dirs_.push_back(out.dir);
         std::map<std::string, int> counts;
@@ -1745,7 +1782,7 @@ private:
         char idir[32];
         std::snprintf(idir, sizeof(idir), "ir%04d", seq_);
         seq_ += 1;
-        std::string dir = join_path(batch_root_, idir);
+        std::string dir = join_path(ensure_batch_root(), idir);
         create_dirs(dir);
         std::string manifest = join_path(dir, "from_ir_list.tsv");
         std::string status_path = join_path(dir, "from_ir_status.tsv");
