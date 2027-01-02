@@ -56,6 +56,11 @@ enum class Var : unsigned {
     DRIVER_PROFILE_MEM,
     FRONT_PROFILE,
     FRONT_PROFILE_FILE,
+    FRONT_SERVER,
+    FRONT_SERVER_WORKERS,
+    FRONT_SERVER_IDLE_MS,
+    FRONT_SERVER_MEM_MB,
+    FRONT_SERVER_MAX_REQUESTS,
     SCCACHE,
     VERSION,
     INLINE,
@@ -232,6 +237,21 @@ inline constexpr const char* kLegacy_FRONT_PROFILE[] = {
 inline constexpr const char* kLegacy_FRONT_PROFILE_FILE[] = {
     "GPU2EXE_FRONT_PROFILE_FILE",
 };
+inline constexpr const char* kLegacy_FRONT_SERVER[] = {
+    "GPU2EXE_FRONT_SERVER",
+};
+inline constexpr const char* kLegacy_FRONT_SERVER_WORKERS[] = {
+    "GPU2EXE_FRONT_SERVER_WORKERS",
+};
+inline constexpr const char* kLegacy_FRONT_SERVER_IDLE_MS[] = {
+    "GPU2EXE_FRONT_SERVER_IDLE_MS",
+};
+inline constexpr const char* kLegacy_FRONT_SERVER_MEM_MB[] = {
+    "GPU2EXE_FRONT_SERVER_MEM_MB",
+};
+inline constexpr const char* kLegacy_FRONT_SERVER_MAX_REQUESTS[] = {
+    "GPU2EXE_FRONT_SERVER_MAX_REQUESTS",
+};
 inline constexpr const char* kLegacy_SCCACHE[] = {
     "GPU2EXE_SCCACHE",
 };
@@ -353,6 +373,11 @@ inline constexpr VarInfo kVarInfos[] = {
     {Var::DRIVER_PROFILE_MEM, "DRIVER_PROFILE_MEM", "bool", "client", true, "false", true, false, kLegacy_DRIVER_PROFILE_MEM, 1, "Enable memory admission profiling output."},
     {Var::FRONT_PROFILE, "FRONT_PROFILE", "bool", "client", true, "false", true, false, kLegacy_FRONT_PROFILE, 1, "Enable Phase 0 front-end and driver process timing output."},
     {Var::FRONT_PROFILE_FILE, "FRONT_PROFILE_FILE", "path", "client", false, nullptr, true, false, kLegacy_FRONT_PROFILE_FILE, 1, "Optional append file for front phase timing lines (stderr when unset)."},
+    {Var::FRONT_SERVER, "FRONT_SERVER", "bool", "client", true, "false", true, false, kLegacy_FRONT_SERVER, 1, "Enable the resident CPU front worker pool with fail-open one-shot fallback."},
+    {Var::FRONT_SERVER_WORKERS, "FRONT_SERVER_WORKERS", "int", "startup", true, "3", false, false, kLegacy_FRONT_SERVER_WORKERS, 1, "Maximum resident CPU front workers per driver process."},
+    {Var::FRONT_SERVER_IDLE_MS, "FRONT_SERVER_IDLE_MS", "int", "startup", true, "30000", false, false, kLegacy_FRONT_SERVER_IDLE_MS, 1, "Resident CPU front worker idle timeout in milliseconds."},
+    {Var::FRONT_SERVER_MEM_MB, "FRONT_SERVER_MEM_MB", "int", "startup", true, "2048", false, false, kLegacy_FRONT_SERVER_MEM_MB, 1, "Resident CPU front worker per-request memory limit in megabytes."},
+    {Var::FRONT_SERVER_MAX_REQUESTS, "FRONT_SERVER_MAX_REQUESTS", "int", "startup", true, "256", false, false, kLegacy_FRONT_SERVER_MAX_REQUESTS, 1, "Resident CPU front worker request count before recycling."},
     {Var::SCCACHE, "SCCACHE", "string", "startup", false, nullptr, false, false, kLegacy_SCCACHE, 1, "Optional sccache wrapper enable flag or executable path."},
     {Var::VERSION, "VERSION", "string", "startup", false, nullptr, false, false, kLegacy_VERSION, 1, "Build version string override."},
     {Var::INLINE, "INLINE", "string", "client", false, nullptr, true, true, kLegacy_INLINE, 1, "Inline-call optimizer limit override."},

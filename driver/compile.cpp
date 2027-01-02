@@ -397,7 +397,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
             cmd.push_back("--export-all");
             cmd.push_back(pre_path);
             cmd.push_back(c_path);
-            RunResult r = run_tool(cmd, *opts.front_timeout, "front");
+            RunResult r = run_front_cpu_tool(*front_path, cmd, *opts.front_timeout, "front");
             front_seconds += r.seconds;
             bool c_ok = file_exists(c_path) && file_size(c_path) > 0;
             if (r.timed_out || r.rc != 0 || !c_ok) {
@@ -447,7 +447,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
             cmd.push_back(pre_path);
             RunResult result =
                 use_gpu_front ? run_gpu_tool(ir_front, cmd, *opts.front_timeout, opts.guard, root)
-                              : run_tool(cmd, *opts.front_timeout, "front");
+                              : run_front_cpu_tool(ir_front, cmd, *opts.front_timeout, "front");
             front_seconds += result.seconds;
             bool bundle_ok = file_exists(bundle_path) && file_size(bundle_path) > 0;
             if (result.timed_out || result.rc != 0 || !bundle_ok) {
@@ -538,7 +538,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
             cmd.push_back("--export-all");
             cmd.push_back(pre_path);
             cmd.push_back(c_path);
-            RunResult result = run_tool(cmd, *opts.front_timeout, "front");
+            RunResult result = run_front_cpu_tool(*front_path, cmd, *opts.front_timeout, "front");
             front_seconds += result.seconds;
             bool c_ok = file_exists(c_path) && file_size(c_path) > 0;
             if (result.timed_out || result.rc != 0 || !c_ok) {

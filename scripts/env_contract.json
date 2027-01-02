@@ -462,6 +462,61 @@
       ],
       "doc": "Optional append file for front phase timing lines (stderr when unset)."
     },
+    "FRONT_SERVER": {
+      "type": "bool",
+      "default": false,
+      "scope": "client",
+      "forward": true,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT_SERVER"
+      ],
+      "doc": "Enable the resident CPU front worker pool with fail-open one-shot fallback."
+    },
+    "FRONT_SERVER_WORKERS": {
+      "type": "int",
+      "default": 3,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT_SERVER_WORKERS"
+      ],
+      "doc": "Maximum resident CPU front workers per driver process."
+    },
+    "FRONT_SERVER_IDLE_MS": {
+      "type": "int",
+      "default": 30000,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT_SERVER_IDLE_MS"
+      ],
+      "doc": "Resident CPU front worker idle timeout in milliseconds."
+    },
+    "FRONT_SERVER_MEM_MB": {
+      "type": "int",
+      "default": 2048,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT_SERVER_MEM_MB"
+      ],
+      "doc": "Resident CPU front worker per-request memory limit in megabytes."
+    },
+    "FRONT_SERVER_MAX_REQUESTS": {
+      "type": "int",
+      "default": 256,
+      "scope": "startup",
+      "forward": false,
+      "cache_key": false,
+      "legacy": [
+        "GPU2EXE_FRONT_SERVER_MAX_REQUESTS"
+      ],
+      "doc": "Resident CPU front worker request count before recycling."
+    },
     "SCCACHE": {
       "type": "string",
       "scope": "startup",
@@ -771,6 +826,11 @@
     "GPU2EXE_FRONT_GPU": "FRONT_GPU",
     "GPU2EXE_FRONT_PROFILE": "FRONT_PROFILE",
     "GPU2EXE_FRONT_PROFILE_FILE": "FRONT_PROFILE_FILE",
+    "GPU2EXE_FRONT_SERVER": "FRONT_SERVER",
+    "GPU2EXE_FRONT_SERVER_IDLE_MS": "FRONT_SERVER_IDLE_MS",
+    "GPU2EXE_FRONT_SERVER_MAX_REQUESTS": "FRONT_SERVER_MAX_REQUESTS",
+    "GPU2EXE_FRONT_SERVER_MEM_MB": "FRONT_SERVER_MEM_MB",
+    "GPU2EXE_FRONT_SERVER_WORKERS": "FRONT_SERVER_WORKERS",
     "GPU2EXE_GPU_FRONT": "GPU_FRONT",
     "GPU2EXE_GPU_FRONT_EXE": "GPU_FRONT_EXE",
     "GPU2EXE_GUARD_HELD": "GUARD_HELD",

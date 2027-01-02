@@ -60,6 +60,11 @@ std::vector<std::string> tool_command(const std::string& path);
 std::optional<std::string> quote_arg_windows(const std::string& arg);
 RunResult run_tool(const std::vector<std::string>& cmd, double timeout,
                    const char* profile_label = nullptr);
+// Resident CPU front pool (FRONT_SERVER). Falls back to run_tool on any
+// transport/startup/limit failure; disabled by default.
+bool front_server_enabled();
+RunResult run_front_cpu_tool(const std::string& front_path, const std::vector<std::string>& cmd,
+                             double timeout, const char* profile_label = "front");
 RunResult run_gpu_tool(const std::string& tool_path, const std::vector<std::string>& cmd,
                        double timeout, bool guard_enabled, const std::string& root);
 void forward_cl_output(const RunResult& result);

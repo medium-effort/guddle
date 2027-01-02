@@ -6,10 +6,15 @@ static constexpr u32 STACK = 32768; // bytes for each GPU thread
 static constexpr u32 ROOMS = 4096, ROOM = 65536; // how many threads read expressions and functions at the same time, and what each may use besides its stack
 #include <algorithm>
 #include <chrono>
+#include <new>
 #include <string>
 #include <typeinfo>
 #include <unordered_map>
 #include <vector>
+#ifndef __CUDA_ARCH__
+#include "arena.cuh"
+struct ResidentPchCache;
+#endif
 #ifdef __CUDACC__
 #include <thrust/copy.h>
 #include <thrust/device_ptr.h>
@@ -23,10 +28,21 @@ template <class F> __global__ void k_run(F f, u32 from, u32 n) { const u32 i = f
 
 struct Machine { // memory and parallel loops on either processor
     bool cpu; int order = 0; // order in which the CPU runs the pieces: 1 is backwards, 2 is mixed. No order may change the result, since the GPU has none.
+#ifndef __CUDA_ARCH__
+    FrontArena* arena = nullptr; // resident worker: per-request blocks freed after each request
+#endif
     template <class T> T* alloc(size_t n, int fill = 0) const {
         void* p = nullptr; const size_t b = n * sizeof(T) + 16;
 #ifdef __CUDACC__
         if (!cpu) { CK(cudaMalloc(&p, b)); CK(cudaMemset(p, fill, b)); return (T*)p; }
+#endif
+#ifndef __CUDA_ARCH__
+        if (cpu && arena) {
+            p = arena->alloc(b, fill == 0);
+            if (!p) { fprintf(stderr, "out of memory\n"); fflush(stderr); throw std::bad_alloc(); }
+            if (fill) memset(p, fill, b);
+            return (T*)p;
+        }
 #endif
         p = fill ? malloc(b) : calloc(1, b); if (!p) { fprintf(stderr, "out of memory\n"); exit(9); } if (fill) memset(p, fill, b); return (T*)p;
     }
@@ -180,6 +196,9 @@ struct Front {
     bool record_decl_waves = false; std::vector<DeclSeg> decl_segs;
     Machine m; Db h{}; Db* d = nullptr; std::string text, file; u32 items = 0;
     u32 pch_prefix_len = 0, pch_stop_bits = 0; LexState lex_end{};
+#if !defined(__CUDA_ARCH__) && !defined(__CUDACC__)
+    ResidentPchCache* resident_pch = nullptr;
+#endif
     static u32 stop_markers(const std::string& s) {
         u32 bits = 0;
         if (s.find("_Xlength_error(") != std::string::npos) bits |= 1u;

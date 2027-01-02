@@ -72,6 +72,16 @@ def main():
           and "GPU2EXE_FRONT_PROFILE_FILE" in forwarded
           and tool_env.get_bool("FRONT_PROFILE", {"GPU2EXE_FRONT_PROFILE": "1"})
           and not tool_env.get_bool("FRONT_PROFILE", {}))
+    check("front server env is registered and gated",
+          contract["vars"]["FRONT_SERVER"]["type"] == "bool"
+          and contract["vars"]["FRONT_SERVER"]["default"] is False
+          and "GPU2EXE_FRONT_SERVER" in forwarded
+          and tool_env.get_bool("FRONT_SERVER", {"GPU2EXE_FRONT_SERVER": "1"})
+          and not tool_env.get_bool("FRONT_SERVER", {})
+          and tool_env.get_int("FRONT_SERVER_WORKERS") == 3
+          and tool_env.get_int("FRONT_SERVER_IDLE_MS") == 30000
+          and tool_env.get_int("FRONT_SERVER_MEM_MB") == 2048
+          and tool_env.get_int("FRONT_SERVER_MAX_REQUESTS") == 256)
     check("tool env names include legacy names but no fixed OS vars",
           "GPUCC_TRACE" in tool_env.tool_env_names()
           and "GPU2EXE_ROOT" in tool_env.tool_env_names()

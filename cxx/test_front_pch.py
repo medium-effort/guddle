@@ -63,6 +63,46 @@ def run(args, timeout=120, env=None):
     return p.returncode, time.perf_counter() - t0, p.stdout, p.stderr
 
 
+def start_front_worker(args, cwd):
+    return subprocess.Popen([str(FRONT), "--front-worker"] + args, cwd=str(cwd),
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def worker_read_exact(stream, n):
+    chunks = []
+    left = n
+    while left > 0:
+        part = stream.read(left)
+        if not part:
+            raise EOFError("front worker closed stdout early")
+        chunks.append(part)
+        left -= len(part)
+    return b"".join(chunks)
+
+
+def front_worker_call(proc, cwd, args):
+    cwd_bytes = str(cwd).encode("utf-8")
+    frame = bytearray(b"FWK1")
+    frame += len(cwd_bytes).to_bytes(4, "little") + cwd_bytes
+    frame += len(args).to_bytes(4, "little")
+    for arg in args:
+        raw = str(arg).encode("utf-8")
+        frame += len(raw).to_bytes(4, "little") + raw
+    proc.stdin.write(bytes(frame))
+    proc.stdin.flush()
+    head = worker_read_exact(proc.stdout, 20)
+    if head[:4] != b"FWR1":
+        raise ValueError("bad front worker response magic: %r" % head[:4])
+    rc = int.from_bytes(head[4:8], "little", signed=True)
+    status = int.from_bytes(head[8:12], "little")
+    out_len = int.from_bytes(head[12:16], "little")
+    err_len = int.from_bytes(head[16:20], "little")
+    out = worker_read_exact(proc.stdout, out_len)
+    err = worker_read_exact(proc.stdout, err_len)
+    return rc, status, out.replace(b"\r\n", b"\n").decode("utf-8", errors="replace"), \
+        err.replace(b"\r\n", b"\n").decode("utf-8", errors="replace")
+
+
 MASK64 = (1 << 64) - 1
 
 
@@ -510,6 +550,114 @@ def main():
             print("FAIL front profile CLI flag (rc=%d): %s" % (rc, err_flag[:300]))
             return 1
         print("ok    front profile env file and --front-profile flag")
+
+        # Resident worker loop: reuse one worker across several TUs, compare
+        # each request against one-shot output/exit/stdout/stderr, and ensure
+        # the request-count limit exits cleanly.
+        worker = start_front_worker(["--idle-ms", "500", "--mem-mb", "2048", "--max-requests", "4"], work)
+        try:
+            requests = (
+                ("pch_a", ["--cpu", "--all", "--export-all", "--use-pch", str(pch), str(full_a), str(work / "wk1.c")]),
+                ("suffix_b", ["--cpu", "--all", "--export-all", "--use-pch", str(pch), str(suffix_b), str(work / "wk2.c")]),
+                ("missing", ["--cpu", str(work / "wk_missing.i"), str(work / "wk_missing.c")]),
+                ("pch_a_again", ["--cpu", "--all", "--export-all", "--use-pch", str(pch), str(full_a), str(work / "wk3.c")]),
+            )
+            for label, wargs in requests:
+                ref_args = list(wargs)
+                if ref_args[-1].endswith(".c") and "wk_missing" not in ref_args[-1]:
+                    ref_args[-1] = str(work / ("ref_" + label + ".c"))
+                ry, oy, ey = run(ref_args)
+                rw, status, ow, ew = front_worker_call(worker, work, wargs)
+                if rw != ry or status != 0 or ow != oy or ew != ey:
+                    print("FAIL resident worker %s: one-shot rc=%d pch rc=%d status=%d out=%r/%r err=%r/%r" % (
+                        label, ry, rw, status, oy[:120], ow[:120], ey[:160], ew[:160]))
+                    return 1
+                if "wk_missing" not in wargs[-1]:
+                    out_path = pathlib.Path(wargs[-1])
+                    ref_path = pathlib.Path(ref_args[-1])
+                    if not out_path.is_file() or out_path.read_bytes() != ref_path.read_bytes():
+                        print("FAIL resident worker %s output file parity" % label)
+                        return 1
+            proc_rc = worker.wait(timeout=15)
+            if proc_rc != 0:
+                print("FAIL resident worker request-limit exit rc=%d" % proc_rc)
+                return 1
+            print("ok    resident worker parity, state reset and request limit")
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
+
+        # Cached snapshot invalidation: valid, truncated/corrupt, then restored
+        # at the same path must reload or return the one-shot PCH diagnostic.
+        cache_path = work / "worker_cache.pch"
+        cache_path.write_bytes(lead_pch.read_bytes())
+        cache_tu = work / "worker_cache_tu.i"
+        cache_tu.write_text('#line 1 "cache_tu.cpp"\r\n' + lead_header +
+                            '#line 2 "cache_tu.cpp"\r\n' + lead_body_a, encoding="utf-8")
+        cache_worker = start_front_worker(["--idle-ms", "500", "--mem-mb", "2048", "--max-requests", "3"], work)
+        try:
+            original_pch = cache_path.read_bytes()
+            for step, pch_bytes in (("valid", original_pch), ("corrupt", b"GXPCH001" + b"\0" * 32),
+                                    ("restored", original_pch)):
+                cache_path.write_bytes(pch_bytes)
+                out_a = work / ("worker_cache_%s.c" % step)
+                out_b = work / ("ref_cache_%s.c" % step)
+                wargs = ["--cpu", "--all", "--use-pch", str(cache_path), str(cache_tu), str(out_a)]
+                rargs = ["--cpu", "--all", "--use-pch", str(cache_path), str(cache_tu), str(out_b)]
+                ry, _, oy, ey = run(rargs)
+                rw, status, ow, ew = front_worker_call(cache_worker, work, wargs)
+                if rw != ry or status != 0 or ow != oy or ew != ey:
+                    print("FAIL resident cache %s: one-shot rc=%d pch rc=%d status=%d out=%r/%r err=%r/%r" % (
+                        step, ry, rw, status, oy[:120], ow[:120], ey[:160], ew[:160]))
+                    return 1
+                if ry == 0 and (not out_a.is_file() or out_a.read_bytes() != out_b.read_bytes()):
+                    print("FAIL resident cache %s output parity" % step)
+                    return 1
+            proc_rc = cache_worker.wait(timeout=15)
+            if proc_rc != 0:
+                print("FAIL resident cache worker exit rc=%d" % proc_rc)
+                return 1
+            print("ok    resident PCH cache invalidation and reload")
+        finally:
+            if cache_worker.poll() is None:
+                cache_worker.kill()
+                cache_worker.wait(timeout=5)
+
+        # Bounded idle timeout exits cleanly without requests.
+        idle_worker = start_front_worker(["--idle-ms", "600", "--mem-mb", "2048"], work)
+        try:
+            time.sleep(0.1)
+            if idle_worker.poll() is not None:
+                print("FAIL resident worker exited before idle timeout (rc=%d)" % idle_worker.returncode)
+                return 1
+            idle_rc = idle_worker.wait(timeout=10)
+            if idle_rc != 0:
+                print("FAIL resident worker idle exit rc=%d" % idle_rc)
+                return 1
+            print("ok    resident worker bounded idle timeout")
+        finally:
+            if idle_worker.poll() is None:
+                idle_worker.kill()
+                idle_worker.wait(timeout=5)
+
+        # Per-request memory cap rejects oversized allocation with rc=9/status 2.
+        mem_worker = start_front_worker(["--idle-ms", "500", "--mem-mb", "64", "--max-requests", "1"], work)
+        try:
+            mw_rc, mw_status, mw_out, mw_err = front_worker_call(
+                mem_worker, work, ["--cpu", "--all", str(probe_in), str(work / "mem_limit.c")])
+            if mw_rc != 9 or mw_status != 2 or "out of memory" not in mw_err:
+                print("FAIL resident memory limit rc=%d status=%d err=%r" % (mw_rc, mw_status, mw_err[:200]))
+                return 1
+            proc_rc = mem_worker.wait(timeout=10)
+            if proc_rc != 0:
+                print("FAIL resident memory-limit worker exit rc=%d" % proc_rc)
+                return 1
+            print("ok    resident worker memory cap")
+        finally:
+            if mem_worker.poll() is None:
+                mem_worker.kill()
+                mem_worker.wait(timeout=5)
 
         # Timing: normal full-prefix compile vs PCH-assisted compile, median of 5 warm runs.
         base_t, pch_t = [], []

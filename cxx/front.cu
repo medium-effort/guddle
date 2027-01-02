@@ -2,6 +2,12 @@
 #include "front/main.cuh"
 #include "front/to_ir.cuh"
 #include "front/pch.cuh"
+#if !defined(__CUDACC__)
+#include "front/resident.cuh"
+#if defined(_WIN32)
+#include "front/serve.cuh"
+#endif
+#endif
 #ifndef __CUDA_ARCH__
 static int run_front_main(Front& f, int ac, char** av, double entry_ms) {
     std::vector<const char*> a; bool tokens = false, ir = false, ir_bundle = false, cli_profile = false; const char* bundle_path = nullptr; const char* emit_pch_path = nullptr; const char* use_pch_path = nullptr;
@@ -26,7 +32,13 @@ static int run_front_main(Front& f, int ac, char** av, double entry_ms) {
     double t0 = now(), t1 = t0, t2 = t0;
     if (use_pch_path) {
         const double pt = f.prof.begin();
+#if !defined(__CUDACC__)
+        const bool pch_ok = f.resident_pch
+                                ? pch_use_resident(f, *f.resident_pch, use_pch_path, a[0])
+                                : pch_use(f, use_pch_path, a[0]);
+#else
         const bool pch_ok = pch_use(f, use_pch_path, a[0]);
+#endif
         f.prof.end(pt, f.prof.pch_use_ms);
         if (!pch_ok) return 1;
         f.prof.source_bytes = f.text.size();
@@ -124,6 +136,11 @@ static int run_front_main(Front& f, int ac, char** av, double entry_ms) {
 }
 int main(int ac, char** av) {
     const double entry_ms = front_profile_clock_ms();
+#if defined(_WIN32) && !defined(__CUDACC__)
+    if (ac > 1 && !strcmp(av[1], "--front-worker")) {
+        return run_front_worker_main(ac, av, entry_ms);
+    }
+#endif
     Front f{};
     const int rc = run_front_main(f, ac, av, entry_ms);
     f.prof.emit(rc);

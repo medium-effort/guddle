@@ -10,9 +10,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -355,6 +360,21 @@ static void forward_front_profile_lines(std::string& err) {
     std::fflush(stderr);
 }
 
+static std::string normalize_newlines(const std::string& bytes) {
+    // Python subprocess text=True reads through TextIOWrapper with universal newlines.
+    std::string out;
+    out.reserve(bytes.size());
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        if (bytes[i] == '\r') {
+            if (i + 1 < bytes.size() && bytes[i + 1] == '\n') ++i;
+            out.push_back('\n');
+        } else {
+            out.push_back(bytes[i]);
+        }
+    }
+    return out;
+}
+
 RunResult run_tool(const std::vector<std::string>& cmd, double timeout,
                    const char* profile_label) {
     RunResult result;
@@ -561,20 +581,6 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout,
 
     result.timed_out = timed_out;
     result.rc = timed_out ? -1 : static_cast<int>(static_cast<unsigned int>(exit_code));
-    // Python subprocess text=True reads through TextIOWrapper with universal newlines.
-    auto normalize_newlines = [](std::string s) {
-        std::string out;
-        out.reserve(s.size());
-        for (size_t i = 0; i < s.size(); ++i) {
-            if (s[i] == '\r') {
-                if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
-                out.push_back('\n');
-            } else {
-                out.push_back(s[i]);
-            }
-        }
-        return out;
-    };
     result.out = normalize_newlines(out_bytes);
     result.err = normalize_newlines(err_bytes);
     result.seconds = perf_counter() - start;
@@ -650,6 +656,430 @@ RunResult run_gpu_tool(const std::string& tool_path, const std::vector<std::stri
                        double timeout, bool guard_enabled, const std::string& root) {
     GpuGuard guard(tool_path, guard_enabled, root);
     return run_tool(cmd, timeout);
+}
+
+namespace {
+
+const char kFrontReqMagic[4] = { 'F', 'W', 'K', '1' };
+const char kFrontRespMagic[4] = { 'F', 'W', 'R', '1' };
+const size_t kFrontMaxRequestBytes = 16u * 1024u * 1024u;
+const size_t kFrontMaxResponseBytes = 64u * 1024u * 1024u;
+
+struct FrontServerConfig {
+    size_t workers = 3;
+    unsigned long long idle_ms = 30000;
+    size_t mem_mb = 2048;
+    unsigned long long max_requests = 256;
+    std::string key() const {
+        return std::to_string(workers) + "|" + std::to_string(idle_ms) + "|" +
+               std::to_string(mem_mb) + "|" + std::to_string(max_requests);
+    }
+};
+
+FrontServerConfig front_server_config() {
+    FrontServerConfig cfg;
+    long long workers = tool_env::get_int(tool_env::EnvVar::FRONT_SERVER_WORKERS);
+    if (workers < 1) workers = 1;
+    if (workers > 64) workers = 64;
+    cfg.workers = static_cast<size_t>(workers);
+    long long idle = tool_env::get_int(tool_env::EnvVar::FRONT_SERVER_IDLE_MS);
+    if (idle < 100) idle = 100;
+    if (idle > 86400000LL) idle = 86400000LL;
+    cfg.idle_ms = static_cast<unsigned long long>(idle);
+    long long mem = tool_env::get_int(tool_env::EnvVar::FRONT_SERVER_MEM_MB);
+    if (mem < 1) mem = 64;
+    if (mem > 65536) mem = 65536;
+    cfg.mem_mb = static_cast<size_t>(mem);
+    long long max_req = tool_env::get_int(tool_env::EnvVar::FRONT_SERVER_MAX_REQUESTS);
+    if (max_req < 1) max_req = 1;
+    if (max_req > 1000000) max_req = 1000000;
+    cfg.max_requests = static_cast<unsigned long long>(max_req);
+    return cfg;
+}
+
+void append_u32_le(std::string& out, uint32_t v) {
+    char b[4];
+    b[0] = static_cast<char>(v & 0xFFu);
+    b[1] = static_cast<char>((v >> 8) & 0xFFu);
+    b[2] = static_cast<char>((v >> 16) & 0xFFu);
+    b[3] = static_cast<char>((v >> 24) & 0xFFu);
+    out.append(b, 4);
+}
+
+uint32_t load_u32_le(const unsigned char* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+struct FrontWorkerProcess {
+    HANDLE process = nullptr;
+    HANDLE in_write = nullptr;
+    HANDLE out_read = nullptr;
+    bool busy = false;
+};
+
+void destroy_front_worker(FrontWorkerProcess& w) {
+    if (w.process) {
+        TerminateProcess(w.process, 1);
+        WaitForSingleObject(w.process, 5000);
+        CloseHandle(w.process);
+        w.process = nullptr;
+    }
+    if (w.in_write) {
+        CloseHandle(w.in_write);
+        w.in_write = nullptr;
+    }
+    if (w.out_read) {
+        CloseHandle(w.out_read);
+        w.out_read = nullptr;
+    }
+}
+
+bool front_write_all(HANDLE h, const void* data, size_t n) {
+    const unsigned char* p = static_cast<const unsigned char*>(data);
+    size_t done = 0;
+    while (done < n) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(n - done, 1024u * 1024u));
+        DWORD wrote = 0;
+        if (!WriteFile(h, p + done, chunk, &wrote, nullptr) || wrote == 0) return false;
+        done += wrote;
+    }
+    return true;
+}
+
+bool front_read_exact_until(HANDLE h, void* data, size_t n,
+                            std::chrono::steady_clock::time_point deadline) {
+    unsigned char* p = static_cast<unsigned char*>(data);
+    size_t have = 0;
+    while (have < n) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) return false;
+        if (avail == 0) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            Sleep(1);
+            continue;
+        }
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(static_cast<size_t>(avail), n - have));
+        DWORD got = 0;
+        if (!ReadFile(h, p + have, want, &got, nullptr) || got == 0) return false;
+        have += got;
+    }
+    return true;
+}
+
+bool front_read_u32_until(HANDLE h, uint32_t& v,
+                          std::chrono::steady_clock::time_point deadline) {
+    unsigned char b[4] = {};
+    if (!front_read_exact_until(h, b, 4, deadline)) return false;
+    v = load_u32_le(b);
+    return true;
+}
+
+struct FrontWorkerResponse {
+    int rc = 0;
+    uint32_t status = 0;
+    std::string out;
+    std::string err;
+};
+
+bool build_front_request(const std::vector<std::string>& cmd, std::string& out) {
+    if (cmd.size() < 2 || cmd.size() - 1 > 1024) return false;
+    const std::string cwd = current_dir();
+    size_t total = 4 + 4 + cwd.size() + 4;
+    if (total > kFrontMaxRequestBytes) return false;
+    for (size_t i = 1; i < cmd.size(); ++i) {
+        if (cmd[i].find('\0') != std::string::npos) return false;
+        if (cmd[i].size() > kFrontMaxRequestBytes ||
+            total > kFrontMaxRequestBytes - 4 - cmd[i].size()) {
+            return false;
+        }
+        total += 4 + cmd[i].size();
+    }
+    out.clear();
+    out.reserve(total);
+    out.append(kFrontReqMagic, 4);
+    append_u32_le(out, static_cast<uint32_t>(cwd.size()));
+    out.append(cwd);
+    append_u32_le(out, static_cast<uint32_t>(cmd.size() - 1));
+    for (size_t i = 1; i < cmd.size(); ++i) {
+        append_u32_le(out, static_cast<uint32_t>(cmd[i].size()));
+        out.append(cmd[i]);
+    }
+    return true;
+}
+
+bool read_front_response(HANDLE h, std::chrono::steady_clock::time_point deadline,
+                         FrontWorkerResponse& resp) {
+    unsigned char head[20] = {};
+    if (!front_read_exact_until(h, head, sizeof(head), deadline)) return false;
+    if (memcmp(head, kFrontRespMagic, 4) != 0) return false;
+    resp.rc = static_cast<int>(load_u32_le(head + 4));
+    resp.status = load_u32_le(head + 8);
+    const uint32_t out_len = load_u32_le(head + 12);
+    const uint32_t err_len = load_u32_le(head + 16);
+    if (out_len > kFrontMaxResponseBytes || err_len > kFrontMaxResponseBytes ||
+        static_cast<size_t>(out_len) + static_cast<size_t>(err_len) > 2 * kFrontMaxResponseBytes) {
+        return false;
+    }
+    resp.out.assign(out_len, '\0');
+    if (out_len && !front_read_exact_until(h, resp.out.data(), out_len, deadline)) return false;
+    resp.err.assign(err_len, '\0');
+    if (err_len && !front_read_exact_until(h, resp.err.data(), err_len, deadline)) return false;
+    return true;
+}
+
+class FrontWorkerPool {
+public:
+    FrontWorkerPool(std::string front_path_in, FrontServerConfig cfg_in)
+        : front_path(std::move(front_path_in)), cfg(cfg_in) {
+        job = CreateJobObjectW(nullptr, nullptr);
+        if (job) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+            ZeroMemory(&info, sizeof(info));
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info,
+                                         sizeof(info))) {
+                CloseHandle(job);
+                job = nullptr;
+            }
+        }
+    }
+
+    ~FrontWorkerPool() {
+        std::vector<std::unique_ptr<FrontWorkerProcess>> dead;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            dead.swap(workers);
+        }
+        for (auto& w : dead) destroy_front_worker(*w);
+        if (job) CloseHandle(job);
+    }
+
+    bool try_run(const std::vector<std::string>& cmd, double timeout, const char* profile_label,
+                 RunResult& result) {
+        const double start = perf_counter();
+        const double effective = timeout >= 0.0 ? timeout : 60.0;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                  std::chrono::duration<double>(effective));
+        FrontWorkerProcess* w = acquire(deadline);
+        if (!w) return false;
+        std::string request;
+        FrontWorkerResponse resp;
+        bool ok = build_front_request(cmd, request) &&
+                  front_write_all(w->in_write, request.data(), request.size()) &&
+                  read_front_response(w->out_read, deadline, resp);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (ok && resp.status == 0) {
+                w->busy = false;
+                cv.notify_one();
+            } else {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            drop_worker(w);
+            return false;
+        }
+        const double elapsed = perf_counter() - start;
+        result.cmd = cmd;
+        result.rc = resp.rc;
+        result.timed_out = false;
+        result.out = normalize_newlines(resp.out);
+        result.err = normalize_newlines(resp.err);
+        result.seconds = elapsed;
+        const bool prof = profile_label && profile_label[0] &&
+                          tool_env::get_bool(tool_env::EnvVar::FRONT_PROFILE);
+        if (prof) {
+            forward_front_profile_lines(result.err);
+            static std::mutex profile_mu;
+            std::lock_guard<std::mutex> lock(profile_mu);
+            std::fprintf(stderr,
+                         "gpu2exe-front-profile: role=%s rc=%d timed_out=0 launch_ms=0.000 "
+                         "first_output_ms=-1.000 wait_ms=%.3f drain_ms=0.000 total_ms=%.3f\n",
+                         profile_label, result.rc, elapsed * 1000.0, elapsed * 1000.0);
+            std::fflush(stderr);
+        }
+        result.log = result.out + result.err;
+        return true;
+    }
+
+private:
+    std::unique_ptr<FrontWorkerProcess> spawn_locked() {
+        std::vector<std::string> wcmd = {
+            front_path,
+            "--front-worker",
+            "--idle-ms",
+            std::to_string(cfg.idle_ms),
+            "--mem-mb",
+            std::to_string(cfg.mem_mb),
+            "--max-requests",
+            std::to_string(cfg.max_requests),
+        };
+        std::string command_line;
+        if (!build_command_line(wcmd, command_line)) return nullptr;
+        SECURITY_ATTRIBUTES sa;
+        ZeroMemory(&sa, sizeof(sa));
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE in_read = nullptr, in_write = nullptr, out_read = nullptr, out_write = nullptr;
+        if (!CreatePipe(&in_read, &in_write, &sa, 0)) return nullptr;
+        if (!CreatePipe(&out_read, &out_write, &sa, 0)) {
+            CloseHandle(in_read);
+            CloseHandle(in_write);
+            return nullptr;
+        }
+        SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+        HANDLE err_nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (err_nul == INVALID_HANDLE_VALUE) {
+            CloseHandle(in_read);
+            CloseHandle(in_write);
+            CloseHandle(out_read);
+            CloseHandle(out_write);
+            return nullptr;
+        }
+        std::wstring command_w = wide_from_utf8(command_line);
+        std::vector<wchar_t> command_buf(command_w.begin(), command_w.end());
+        command_buf.push_back(L'\0');
+        std::wstring application_w;
+        LPCWSTR application_name = nullptr;
+        if (is_abs_path(front_path) && file_exists(front_path)) {
+            application_w = wide_from_utf8(front_path);
+            application_name = application_w.c_str();
+        }
+        STARTUPINFOW si;
+        ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = in_read;
+        si.hStdOutput = out_write;
+        si.hStdError = err_nul;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&pi, sizeof(pi));
+        const BOOL created = CreateProcessW(application_name, command_buf.data(), nullptr, nullptr,
+                                            TRUE, 0, nullptr, nullptr, &si, &pi);
+        CloseHandle(in_read);
+        CloseHandle(out_write);
+        CloseHandle(err_nul);
+        if (!created) {
+            CloseHandle(in_write);
+            CloseHandle(out_read);
+            return nullptr;
+        }
+        CloseHandle(pi.hThread);
+        if (job) AssignProcessToJobObject(job, pi.hProcess);
+        auto w = std::make_unique<FrontWorkerProcess>();
+        w->process = pi.hProcess;
+        w->in_write = in_write;
+        w->out_read = out_read;
+        return w;
+    }
+
+    void reap_dead_locked() {
+        for (auto it = workers.begin(); it != workers.end();) {
+            if (!(*it)->busy && WaitForSingleObject((*it)->process, 0) == WAIT_OBJECT_0) {
+                auto dead = std::move(*it);
+                it = workers.erase(it);
+                destroy_front_worker(*dead);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    FrontWorkerProcess* acquire(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lock(mu);
+        for (;;) {
+            reap_dead_locked();
+            for (auto& up : workers) {
+                if (!up->busy) {
+                    up->busy = true;
+                    return up.get();
+                }
+            }
+            if (workers.size() < cfg.workers) {
+                auto nw = spawn_locked();
+                if (!nw) return nullptr;
+                workers.push_back(std::move(nw));
+                workers.back()->busy = true;
+                return workers.back().get();
+            }
+            if (std::chrono::steady_clock::now() >= deadline) return nullptr;
+            cv.wait_until(lock, deadline);
+        }
+    }
+
+    void drop_worker(FrontWorkerProcess* target) {
+        std::unique_ptr<FrontWorkerProcess> dead;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (auto it = workers.begin(); it != workers.end(); ++it) {
+                if (it->get() == target) {
+                    dead = std::move(*it);
+                    workers.erase(it);
+                    break;
+                }
+            }
+            cv.notify_all();
+        }
+        if (dead) destroy_front_worker(*dead);
+    }
+
+    std::string front_path;
+    FrontServerConfig cfg;
+    HANDLE job = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::unique_ptr<FrontWorkerProcess>> workers;
+};
+
+std::mutex g_front_pool_mu;
+std::shared_ptr<FrontWorkerPool> g_front_pool;
+std::string g_front_pool_key;
+
+bool front_worker_eligible(const std::string& front_path, const std::vector<std::string>& cmd) {
+    if (!tool_env::get_bool(tool_env::EnvVar::FRONT_SERVER)) return false;
+    if (front_path.empty() || cmd.empty()) return false;
+    if (ends_with(lower_ascii(front_path), ".py")) return false;
+    if (!file_exists(front_path)) return false;
+    if (lower_ascii(cmd[0]) != lower_ascii(front_path)) return false;
+    bool has_cpu = false;
+    for (size_t i = 1; i < cmd.size(); ++i) {
+        if (cmd[i] == "--cpu") has_cpu = true;
+        if (cmd[i] == "--emit-pch" || cmd[i] == "emit-pch") return false;
+    }
+    return has_cpu;
+}
+
+}  // namespace
+
+bool front_server_enabled() {
+    return tool_env::get_bool(tool_env::EnvVar::FRONT_SERVER);
+}
+
+RunResult run_front_cpu_tool(const std::string& front_path, const std::vector<std::string>& cmd,
+                             double timeout, const char* profile_label) {
+    if (front_worker_eligible(front_path, cmd)) {
+        const FrontServerConfig cfg = front_server_config();
+        const std::string key = lower_ascii(front_path) + "|" + cfg.key();
+        std::shared_ptr<FrontWorkerPool> pool;
+        {
+            std::lock_guard<std::mutex> lock(g_front_pool_mu);
+            if (!g_front_pool || g_front_pool_key != key) {
+                g_front_pool = std::make_shared<FrontWorkerPool>(front_path, cfg);
+                g_front_pool_key = key;
+            }
+            pool = g_front_pool;
+        }
+        if (pool) {
+            RunResult result;
+            if (pool->try_run(cmd, timeout, profile_label, result)) return result;
+        }
+    }
+    return run_tool(cmd, timeout, profile_label);
 }
 
 void forward_cl_output(const RunResult& result) {

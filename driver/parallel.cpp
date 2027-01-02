@@ -956,7 +956,7 @@ private:
     RunResult run_front_tool(const std::string& front_path, bool is_gpu,
                              const std::vector<std::string>& cmd, double timeout) {
         if (is_gpu) return run_gpu_tool(front_path, cmd, timeout, opts_.guard, root_);
-        return run_tool(cmd, timeout, "front");
+        return run_front_cpu_tool(front_path, cmd, timeout, "front");
     }
 
     void run_fallback_and_finalize(std::shared_ptr<Item> item, std::string reason,
@@ -1218,7 +1218,7 @@ private:
         RunResult result;
         {
             MemorySlot slot(*this, reserve);
-            result = run_tool(cmd, *opts_.front_timeout, "front");
+            result = run_front_cpu_tool(*tools_.front, cmd, *opts_.front_timeout, "front");
         }
         item->front_seconds += result.seconds;
         bool c_ok = file_exists(c_path) && file_size(c_path) > 0;
@@ -1523,7 +1523,7 @@ private:
                 RunResult result;
                 {
                     MemorySlot slot(*this, reserve);
-                    result = run_tool(cmd, *opts_.front_timeout, "front");
+                    result = run_front_cpu_tool(*tools_.front, cmd, *opts_.front_timeout, "front");
                 }
                 item->front_seconds += result.seconds;
                 bool c_ok = file_exists(item->c) && file_size(item->c) > 0;
@@ -1539,7 +1539,7 @@ private:
                     cmd = front_c_command(*tools_.front, false, item->pre, item->c, "");
                     {
                         MemorySlot slot(*this, reserve);
-                        result = run_tool(cmd, *opts_.front_timeout, "front");
+                        result = run_front_cpu_tool(*tools_.front, cmd, *opts_.front_timeout, "front");
                     }
                     item->front_seconds += result.seconds;
                     c_ok = file_exists(item->c) && file_size(item->c) > 0;
