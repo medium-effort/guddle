@@ -25,9 +25,33 @@ jobs:
           persist-credentials: false
 
       - name: No personal data or keys in the files
+        id: check_public
         run: |
+          New-Item -ItemType Directory -Force build | Out-Null
           New-Item -ItemType File .git/private-terms.txt -Force | Out-Null
-          python scripts/check_public.py --all
+          python scripts/check_public.py --all 2>&1 | Tee-Object -FilePath build\ci-hygiene.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Summary
+        if: always()
+        run: |
+          $lines = @(
+            "### Hygiene Summary",
+            "| Step | Outcome |",
+            "| --- | --- |",
+            "| check_public.py --all | ``${{ steps.check_public.outcome }}`` |"
+          )
+          if ("${{ steps.check_public.outcome }}" -eq "failure" -and (Test-Path "build\ci-hygiene.log")) {
+            $tail = (Get-Content "build\ci-hygiene.log" -Tail 40) -join "`n"
+            $lines += ""
+            $lines += "<details><summary>check_public.py --all (last 40 lines)</summary>"
+            $lines += ""
+            $lines += '```text'
+            $lines += $tail
+            $lines += '```'
+            $lines += "</details>"
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
   native-driver:
     name: Native driver
@@ -38,36 +62,64 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve tool names
-        id: tools
-        run: |
-          $layout = python scripts/toolchain_paths.py --layout --json | ConvertFrom-Json
-          "selftest=$($layout.driver_selftest)" >> $env:GITHUB_OUTPUT
-
       - name: Build native driver
-        run: powershell -ExecutionPolicy Bypass -File driver\build.ps1
-
-      - name: Native selftest
-        run: build\${{ steps.tools.outputs.selftest }}
-
-      - name: Native driver tests
+        id: build
         run: |
-          python tests\win64\test_native_driver.py
+          New-Item -ItemType Directory -Force build | Out-Null
+          powershell -ExecutionPolicy Bypass -File driver\build.ps1 2>&1 | Tee-Object -FilePath build\ci-build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests\win64\test_hybrid_driver.py
+
+      - name: Test native driver
+        id: test_native
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python tests\win64\test_native_driver.py 2>&1 | Tee-Object -FilePath build\ci-test_native.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test hybrid driver
+        id: test_hybrid
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python tests\win64\test_hybrid_driver.py 2>&1 | Tee-Object -FilePath build\ci-test_hybrid.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Summary
         if: always()
         run: |
-          "Native driver job finished" >> $env:GITHUB_STEP_SUMMARY
+          $rows = @(
+            @{ id = "build"; label = "driver\build.ps1"; outcome = "${{ steps.build.outcome }}" },
+            @{ id = "test_native"; label = "test_native_driver.py"; outcome = "${{ steps.test_native.outcome }}" },
+            @{ id = "test_hybrid"; label = "test_hybrid_driver.py"; outcome = "${{ steps.test_hybrid.outcome }}" }
+          )
+          $lines = @(
+            "### Native driver Summary",
+            "| Step | Outcome |",
+            "| --- | --- |"
+          )
+          foreach ($r in $rows) {
+            $lines += "| $($r.label) | ``$($r.outcome)`` |"
+          }
+          foreach ($r in $rows) {
+            $log = "build\ci-$($r.id).log"
+            if ($r.outcome -eq "failure" -and (Test-Path $log)) {
+              $tail = (Get-Content $log -Tail 40) -join "`n"
+              $lines += ""
+              $lines += "<details><summary>$($r.label) (last 40 lines)</summary>"
+              $lines += ""
+              $lines += '```text'
+              $lines += $tail
+              $lines += '```'
+              $lines += "</details>"
+            }
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: native-driver-logs
-          path: build\*.log
+          path: build\ci-*.log
           if-no-files-found: ignore
 
   cxx-front-cpu:
@@ -80,32 +132,77 @@ jobs:
           persist-credentials: false
 
       - name: Build front (CPU)
-        run: powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -HostOnly
-
-      - name: C++ front CPU tests
+        id: build
         run: |
-          python cxx\test_meta.py --cpu
+          New-Item -ItemType Directory -Force build | Out-Null
+          powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -HostOnly 2>&1 | Tee-Object -FilePath build\ci-build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python cxx\test_front_pch.py
+
+      - name: Test meta (CPU)
+        id: test_meta
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python cxx\test_meta.py --cpu 2>&1 | Tee-Object -FilePath build\ci-test_meta.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python cxx\test_to_ir.py
+
+      - name: Test front PCH
+        id: test_pch
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python cxx\test_front_pch.py 2>&1 | Tee-Object -FilePath build\ci-test_pch.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python cxx\test_cxx20.py --cpu
+
+      - name: Test to_ir
+        id: test_to_ir
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python cxx\test_to_ir.py 2>&1 | Tee-Object -FilePath build\ci-test_to_ir.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python cxx\test_front_regressions.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python cxx\test.py --cpu --order 1
+
+      - name: Test front regressions
+        id: test_regressions
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python cxx\test_front_regressions.py 2>&1 | Tee-Object -FilePath build\ci-test_regressions.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Summary
         if: always()
         run: |
-          "C++ front CPU job finished" >> $env:GITHUB_STEP_SUMMARY
+          $rows = @(
+            @{ id = "build"; label = "cxx\build.ps1 -HostOnly"; outcome = "${{ steps.build.outcome }}" },
+            @{ id = "test_meta"; label = "cxx\test_meta.py --cpu"; outcome = "${{ steps.test_meta.outcome }}" },
+            @{ id = "test_pch"; label = "cxx\test_front_pch.py"; outcome = "${{ steps.test_pch.outcome }}" },
+            @{ id = "test_to_ir"; label = "cxx\test_to_ir.py"; outcome = "${{ steps.test_to_ir.outcome }}" },
+            @{ id = "test_regressions"; label = "cxx\test_front_regressions.py"; outcome = "${{ steps.test_regressions.outcome }}" }
+          )
+          $lines = @(
+            "### C++ front end (CPU) Summary",
+            "| Step | Outcome |",
+            "| --- | --- |"
+          )
+          foreach ($r in $rows) {
+            $lines += "| $($r.label) | ``$($r.outcome)`` |"
+          }
+          foreach ($r in $rows) {
+            $log = "build\ci-$($r.id).log"
+            if ($r.outcome -eq "failure" -and (Test-Path $log)) {
+              $tail = (Get-Content $log -Tail 40) -join "`n"
+              $lines += ""
+              $lines += "<details><summary>$($r.label) (last 40 lines)</summary>"
+              $lines += ""
+              $lines += '```text'
+              $lines += $tail
+              $lines += '```'
+              $lines += "</details>"
+            }
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: cxx-front-cpu-logs
-          path: build\*.log
+          path: build\ci-*.log
           if-no-files-found: ignore

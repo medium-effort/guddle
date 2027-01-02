@@ -92,8 +92,12 @@ jobs:
           "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
 
       - name: Build compiler
+        id: build_compiler
         if: matrix.part == 'compiler'
-        run: powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Arch ${{ matrix.arch }} -Jobs 4 -NoCard
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Arch ${{ matrix.arch }} -Jobs 4 -NoCard 2>&1 | Tee-Object -FilePath build\ci-build_compiler.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Resolve tool name
         id: tools
@@ -103,26 +107,65 @@ jobs:
           "exe=$($layout.tool)" >> $env:GITHUB_OUTPUT
 
       - name: It starts
+        id: smoke
         if: matrix.part == 'compiler'
-        run: build\${{ steps.tools.outputs.exe }} --help
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          & "build\${{ steps.tools.outputs.exe }}" --help 2>&1 | Tee-Object -FilePath build\ci-smoke.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Look for mistakes of NVIDIA's compiler
+        id: check_kernels
         if: matrix.part == 'compiler'
-        run: python tests\win64\check_kernels.py
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python tests\win64\check_kernels.py 2>&1 | Tee-Object -FilePath build\ci-check_kernels.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build the C++ front end
+        id: build_front
         if: matrix.part == 'cxx-front'
-        run: powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Arch ${{ matrix.arch }}
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          powershell -ExecutionPolicy Bypass -File cxx\build.ps1 -Arch ${{ matrix.arch }} 2>&1 | Tee-Object -FilePath build\ci-build_front.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Summary
         if: always()
         run: |
-          "Build job finished" >> $env:GITHUB_STEP_SUMMARY
+          $rows = @(
+            @{ id = "build_compiler"; label = "scripts\build_windows.ps1"; outcome = "${{ steps.build_compiler.outcome }}" },
+            @{ id = "smoke"; label = "smoke (--help)"; outcome = "${{ steps.smoke.outcome }}" },
+            @{ id = "check_kernels"; label = "tests\win64\check_kernels.py"; outcome = "${{ steps.check_kernels.outcome }}" },
+            @{ id = "build_front"; label = "cxx\build.ps1"; outcome = "${{ steps.build_front.outcome }}" }
+          )
+          $lines = @(
+            "### Build Summary (${{ matrix.part }} / ${{ matrix.arch }})",
+            "| Step | Outcome |",
+            "| --- | --- |"
+          )
+          foreach ($r in $rows) {
+            $lines += "| $($r.label) | ``$($r.outcome)`` |"
+          }
+          foreach ($r in $rows) {
+            $log = "build\ci-$($r.id).log"
+            if ($r.outcome -eq "failure" -and (Test-Path $log)) {
+              $tail = (Get-Content $log -Tail 40) -join "`n"
+              $lines += ""
+              $lines += "<details><summary>$($r.label) (last 40 lines)</summary>"
+              $lines += ""
+              $lines += '```text'
+              $lines += $tail
+              $lines += '```'
+              $lines += "</details>"
+            }
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: build-logs-${{ matrix.arch }}-${{ matrix.part }}
-          path: build\*.log
+          path: build\ci-*.log
           if-no-files-found: ignore
