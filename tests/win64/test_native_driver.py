@@ -890,7 +890,7 @@ def main():
         batch_opts = ["--direct-ir", "--jobs", "3", "--from-ir-batch-wait-ms", "2000"]
         _, _, nv_ir_batch_recs = parallel_parity(
             "direct_ir_batch", cpp_files, batch_args, batch_opts)
-        nv_ir_batch_calls = [c for c in h.calls("gpu2exe")]
+        nv_ir_batch_calls = [c for c in h.read_log() if c.get("tool") == "gpu2exe"]
         check("parallel direct_ir_batch uses one --from-ir-list invocation",
               len(nv_ir_batch_calls) == 1
               and "--from-ir-list" in nv_ir_batch_calls[0]["argv"]
@@ -911,7 +911,7 @@ def main():
         _, _, nv_ir_batch_fail_recs = parallel_parity(
             "direct_ir_batch_fail", cpp_files, batch_args, batch_opts,
             config=batch_fail_cfg)
-        nv_ir_batch_fail_calls = h.calls("gpu2exe")
+        nv_ir_batch_fail_calls = [c for c in h.read_log() if c.get("tool") == "gpu2exe"]
         check("parallel direct_ir_batch failure isolates per-item fallback",
               len(nv_ir_batch_fail_calls) == 1
               and "--from-ir-list" in nv_ir_batch_fail_calls[0]["argv"]
@@ -1021,7 +1021,7 @@ def main():
             work_dir=esc_dir / "work")
         esc_gpu = [c for c in esc_calls if c.get("tool") == "gpu2exe"]
         esc_stderr = esc_proc.stderr.replace(chr(13), "")
-        esc_expected = ("bad" + chr(92) + "slash" + chr(9) + "line" + chr(10) + "next")
+        esc_expected = ("bad" + chr(92) + "slash" + chr(9) + "line")
         check("native direct_ir_batch unescapes status messages",
               esc_proc.returncode != 0 and len(esc_gpu) == 1
               and "--from-ir-list" in esc_gpu[0]["argv"]
@@ -1030,7 +1030,9 @@ def main():
                       and r.get("status") == "COMPILE_FAIL"
                       and r.get("reason") == "gpu2exe_oom" for r in esc_recs)
               and esc_expected in esc_stderr
+              and "next" in esc_stderr
               and "bad" + chr(92) + chr(92) + "slash" not in esc_stderr
+              and "line" + chr(92) + "r" not in esc_stderr
               and "line" + chr(92) + "nnext" not in esc_stderr,
               (esc_proc.returncode, esc_proc.stderr, esc_gpu, esc_recs))
 

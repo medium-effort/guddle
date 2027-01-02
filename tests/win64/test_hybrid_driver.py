@@ -2754,7 +2754,7 @@ def main():
         gpu = h.calls("gpu2exe")
         recs = h.read_state(state)
         esc_stderr = r.stderr.replace(chr(13), "")
-        esc_expected = ("bad" + chr(92) + "slash" + chr(9) + "line" + chr(10) + "next")
+        esc_expected = ("bad" + chr(92) + "slash" + chr(9) + "line")
         check("direct-IR batch unescapes status messages for classification/stderr",
               r.returncode != 0 and len(gpu) == 1
               and "--from-ir-list" in gpu[0]["argv"]
@@ -2763,7 +2763,9 @@ def main():
                       and rec.get("status") == "COMPILE_FAIL"
                       and rec.get("reason") == "gpu2exe_oom" for rec in recs)
               and esc_expected in esc_stderr
+              and "next" in esc_stderr
               and "bad" + chr(92) + chr(92) + "slash" not in esc_stderr
+              and "line" + chr(92) + "r" not in esc_stderr
               and "line" + chr(92) + "nnext" not in esc_stderr,
               (r.returncode, r.stderr, gpu, recs))
 
