@@ -362,7 +362,7 @@ struct Front {
         const char* fl[6][2] = { { "gx_inf", "0x7FF0000000000000" }, { "gx_nan", "0x7FF8000000000000" }, { "gx_nans", "0x7FF0000000000001" }, { "gx_inff", "0x7F800000" }, { "gx_nanf", "0x7FC00000" }, { "gx_nansf", "0x7F800001" } };
         for (int i = 0; i < 6; i++) add(i < 3 ? "double" : "float", fl[i][0], std::string("(void) { union { ") + (i < 3 ? "unsigned long long u; double" : "unsigned int u; float") + " f; } x; x.u = " + fl[i][1] + (i < 3 ? "ULL" : "U") + "; return x.f; }");
     }
-    bool compile(std::string& out) {
+    bool compile(std::string& out, bool materialize_c = true) {
         const std::vector<Ent> e = m.read(h.ent, count(C_ENT)); std::vector<Inst> seed(1); u32 mn = 0;
         struct FileMark { size_t pos; std::string name; };
         std::vector<FileMark> marks;
@@ -418,9 +418,24 @@ struct Front {
             if (in_main_file(x.body)) host_main_ent[i] = 1;
             else { const std::string* fn = tok_file(x.body); if (fn && same_dir(*fn)) host_main_ent[i] = 1; }
         }
-        for (u32 i = 0; i < e.size(); i++) { // where to start: main, and whatever else must be right
-            const Ent& x = e[i]; if (x.parent >= 0 || (x.flags & (F_TEMPLATE | F_INLINE | F_CONSTEXPR | F_FULLSPEC))) continue; Inst n{};
-            if (x.flags & F_LAMBDA) continue; if (x.body >= h.ntok || x.name >= h.ntok) continue; if (x.kind == E_FUNC && x.body && !(x.flags & F_STATIC)) { if (!in_main_file(x.body)) continue; n.ent = (i32)i; } else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) { if (!in_main_file(x.name)) continue; n.ent = (i32)i | EMIT; } else continue; if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size(); seed.push_back(n);
+        auto entry_name = [](u64 hh) {
+            return hh == h_main || hh == H("wmain") || hh == H("WinMain") ||
+                   hh == H("wWinMain") || hh == H("DllMain");
+        };
+        for (u32 i = 0; i < e.size(); i++) { // where to start: main, entry points, and whatever else must be right
+            const Ent& x = e[i];
+            const bool entry = x.parent < 0 && x.kind == E_FUNC && x.body && x.scope == GLOBAL &&
+                               !(x.flags & (F_TEMPLATE | F_FULLSPEC | F_LAMBDA)) &&
+                               x.body < h.ntok && x.name < h.ntok && in_main_file(x.body) &&
+                               entry_name(x.h);
+            if (!entry && (x.parent >= 0 || (x.flags & (F_TEMPLATE | F_INLINE | F_CONSTEXPR | F_FULLSPEC)))) continue;
+            Inst n{};
+            if (x.flags & F_LAMBDA) continue; if (x.body >= h.ntok || x.name >= h.ntok) continue;
+            if (x.kind == E_FUNC && x.body && (entry || !(x.flags & F_STATIC))) { if (!in_main_file(x.body)) continue; n.ent = (i32)i; }
+            else if (x.kind == E_VAR && !((x.flags & F_EXTERN) && !x.init)) { if (!in_main_file(x.name)) continue; n.ent = (i32)i | EMIT; }
+            else continue;
+            if (x.h == h_main && x.scope == GLOBAL && x.kind == E_FUNC) mn = (u32)seed.size();
+            seed.push_back(n);
         }
         const bool lib = !mn; // library/TU mode: emit all externally visible definitions without main
         if (lib && export_all) { // also emit out-of-line member definitions and static member variables defined in this TU
@@ -528,6 +543,11 @@ struct Front {
         std::vector<u32> fn, vars; for (u32 i = 1; i < ni; i++) if (used[i]) { fn.push_back(i); if ((in[i].ent & EMIT) && in[i].args < Sema::SPECIAL) vars.push_back(i); } add(P_PROTO, fn); const u32 bodies = (u32)w.size(); add(P_BODY, fn); const u32 starts = (u32)w.size();
         std::stable_sort(vars.begin(), vars.end(), [&](u32 a, u32 b) { return e[in[a].ent & ~EMIT].name < e[in[b].ent & ~EMIT].name; }); add(P_START, vars); const u32 np = (u32)w.size();
         u32 *dk = m.alloc<u32>(np), *dw = m.alloc<u32>(np), *da = m.alloc<u32>(np + 1); Note* err = m.alloc<Note>(np); m.put(dk, k.data(), np); m.put(dw, w.data(), np); m.each(np, PrintJob{ d, O, dk, dw, da, err }, h.rooms); if (!ok("internal error") || !notes(err, np)) return false;
+        if (!materialize_c) {
+            out.clear();
+            pieces = np; functions = (u32)fn.size();
+            return true;
+        }
         const u32 total = m.sum(da, np); O.text = m.alloc<char>(total); m.each(np, PrintJob{ d, O, dk, dw, da, err }, h.rooms); if (!ok("internal error")) return false; const std::vector<char> t = m.read(O.text, total); const std::vector<u32> a = m.read(da, np + 1);
         bool has_start = false; for (u32 id : vars) if (in[id].params == 3 && (in[id].root || in[id].fini)) has_start = true;
         out = "extern void* malloc(unsigned long long); extern void free(void*); extern void* memcpy(void*, const void*, unsigned long long); extern void* memset(void*, int, unsigned long long); extern unsigned long long strlen(const char*); extern int memcmp(const void*, const void*, unsigned long long); extern void* memchr(const void*, int, unsigned long long); extern int atexit(void (*)(void));\n";

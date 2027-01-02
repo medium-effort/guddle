@@ -30,7 +30,7 @@ int main(int ac, char** av) {
     }
     const char* where = f.m.cpu ? "CPU" : "GPU";
     if (ir_bundle) {
-        std::string c; if (!f.compile(c)) return 1;
+        std::string c; if (!f.compile(c, false)) return 1;
         HostDbCopy hc; Db* hd = f.host_copy(hc);
         toir::ToIr lower; toir::JsonReport rep = lower.lower_all(hd);
         if (rep.functions_with_gap || rep.validation_errors) {
@@ -45,7 +45,7 @@ int main(int ac, char** av) {
         return 0;
     }
     if (ir) {
-        std::string c; if (!f.compile(c)) return 1;
+        std::string c; if (!f.compile(c, false)) return 1;
         HostDbCopy hc; Db* hd = f.host_copy(hc);
         toir::ToIr lower; std::string report = toir::ToIr::to_json(lower.lower_all(hd));
         fwrite(report.data(), 1, report.size(), stdout); fputc('\n', stdout);
