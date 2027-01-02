@@ -1,7 +1,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "util.h"
-#include "options.h"
 #include <string>
 
 TEST_CASE("lower_ascii") {

@@ -1,6 +1,5 @@
 #include "doctest.h"
 #include "util.h"
-#include "options.h"
 #include <string>
 
 TEST_CASE("replace_all") {
@@ -8,7 +7,7 @@ TEST_CASE("replace_all") {
     CHECK(replace_all("aXbXc", "X", "Y") == "aYbYc");
 }
 
-TEST_CASE("python_repr_string") {
-    using drv::python_repr_string;
-    CHECK(python_repr_string("abc") == "'abc'");
+TEST_CASE("lower_ascii") {
+    using drv::lower_ascii;
+    CHECK(lower_ascii("ABC") == "abc");
 }
