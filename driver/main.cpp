@@ -109,6 +109,8 @@ int wmain(int argc, wchar_t** wargv) {
     std::string exe_dir = exe_directory();
     int delegated = maybe_run_python_driver(argc, wargv, root, exe_dir);
     if (delegated >= 0) return delegated;
+    // Negative means the daemon was not used (or explicitly declined), so the
+    // normal in-process path below is safe; a post-send failure returns an error.
     int daemon_rc = driver_daemon_try_client(argc, wargv);
     if (daemon_rc >= 0) return daemon_rc;
     std::vector<std::string> argv;

@@ -12,6 +12,7 @@ Run:
     python tests\\win64\\test_native_driver.py
 """
 import contextlib
+import ctypes
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -127,6 +129,153 @@ def clean_env(extra=None):
     if extra:
         env.update(extra)
     return env
+
+
+def _daemon_pipe_name_for_test(driver_path):
+    """Mirror driver/daemon.cpp daemon_instance_name() for the fake pipe server."""
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.GetCurrentProcessId.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    k32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetFileAttributesExW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, ctypes.c_void_p]
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+
+    class TokenUser(ctypes.Structure):
+        class User(ctypes.Structure):
+            _fields_ = [("Sid", ctypes.c_void_p)]
+        _fields_ = [("User", User)]
+
+    token = wintypes.HANDLE()
+    if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    buf = ctypes.create_string_buffer(512)
+    needed = wintypes.DWORD()
+    try:
+        if not adv.GetTokenInformation(token, 1, buf, len(buf), ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(TokenUser)).contents.User.Sid
+        sid_text = wintypes.LPWSTR()
+        if not adv.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_text)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            sid = sid_text.value
+        finally:
+            k32.LocalFree(ctypes.cast(sid_text, ctypes.c_void_p))
+    finally:
+        k32.CloseHandle(token)
+
+    session = wintypes.DWORD()
+    if not k32.ProcessIdToSessionId(k32.GetCurrentProcessId(), ctypes.byref(session)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    class FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class FileAttr(ctypes.Structure):
+        _fields_ = [("dwFileAttributes", wintypes.DWORD), ("ftCreationTime", FileTime),
+                    ("ftLastAccessTime", FileTime), ("ftLastWriteTime", FileTime),
+                    ("nFileSizeHigh", wintypes.DWORD), ("nFileSizeLow", wintypes.DWORD)]
+
+    exe = os.path.abspath(str(driver_path))
+    attr = FileAttr()
+    if not k32.GetFileAttributesExW(exe, 0, ctypes.byref(attr)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    size = (int(attr.nFileSizeHigh) << 32) | int(attr.nFileSizeLow)
+    stamp = (int(attr.ftLastWriteTime.dwHighDateTime) << 32) | int(attr.ftLastWriteTime.dwLowDateTime)
+    exe_sha = hashlib.sha256(pathlib.Path(exe).read_bytes()).hexdigest()
+    tool = ""
+    if (ROOT / "scripts" / "tool_env.py").is_file():
+        try:
+            scripts = str(ROOT / "scripts")
+            if scripts not in sys.path:
+                sys.path.insert(0, scripts)
+            import tool_env
+            tool = tool_env.tool_name({})
+        except Exception:
+            tool = ""
+    parts = [sid, str(session.value)]
+    if tool:
+        parts.append(tool)
+    parts.extend([exe, str(size), str(stamp), exe_sha, "1"])
+    h = 14695981039346656037
+    for byte in "|".join(parts).encode("utf-8"):
+        h ^= byte
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return "\\\\.\\pipe\\driver-warm-%016x" % h
+
+
+def _fake_daemon_once(pipe_name, state_file, got_request, result):
+    """Accept one request, simulate a commit, then close without replying."""
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateNamedPipeW.restype = wintypes.HANDLE
+    k32.CreateNamedPipeW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    k32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    k32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                             ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    k32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    invalid = ctypes.c_void_p(-1).value
+    h = k32.CreateNamedPipeW(
+        pipe_name,
+        0x00000003 | 0x00080000,  # PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        0x00000000 | 0x00000000 | 0x00000008,  # byte pipe, wait, reject remote
+        1, 1 << 16, 1 << 16, 0, None)
+    if h == invalid:
+        result["error"] = ctypes.get_last_error()
+        return
+    result["handle"] = h
+    result["created"] = True
+    if not k32.ConnectNamedPipe(h, None):
+        err = ctypes.get_last_error()
+        if err != 535:  # ERROR_PIPE_CONNECTED
+            result["error"] = err
+            result["handle"] = None
+            k32.CloseHandle(h)
+            return
+    result["connected"] = True
+
+    def read_exact(n):
+        out = bytearray()
+        while len(out) < n:
+            chunk_len = min(65536, n - len(out))
+            buf = ctypes.create_string_buffer(chunk_len)
+            got = wintypes.DWORD()
+            if not k32.ReadFile(h, buf, chunk_len, ctypes.byref(got), None) or got.value == 0:
+                return None
+            out.extend(buf.raw[:got.value])
+        return bytes(out)
+
+    try:
+        header = read_exact(4)
+        if header is None:
+            return
+        size = struct.unpack("<I", header)[0]
+        if size > (16 << 20):
+            return
+        payload = read_exact(size)
+        if payload is None:
+            return
+        result["requests"] = result.get("requests", 0) + 1
+        result["payload_len"] = size
+        state_file.write_text(json.dumps({"fake_commit": True}) + "\n", encoding="utf-8")
+        result["committed"] = True
+        got_request.set()
+    finally:
+        current = result.get("handle")
+        if current:
+            k32.DisconnectNamedPipe(current)
+            k32.CloseHandle(current)
+            result["handle"] = None
 
 
 class Harness:
@@ -1187,6 +1336,46 @@ def main():
                   (stop_g.returncode, stop_g.stderr, status_after.returncode,
                    restart_g[0].stderr, restart_g[1], restart_g[2],
                    status_restart.returncode, status_restart.stderr))
+
+            # F3: a post-send daemon failure must not fall back in-process and duplicate commits.
+            daemon_control("--internal-daemon-stop")
+            for _ in range(100):
+                if daemon_control("--internal-daemon-status").returncode != 0:
+                    break
+                time.sleep(0.02)
+            fake_pipe = _daemon_pipe_name_for_test(DRIVER)
+            fake_state = case_g / "postsend.jsonl"
+            try:
+                fake_state.unlink()
+            except OSError:
+                pass
+            got_request = threading.Event()
+            fake_result = {}
+            fake_thread = threading.Thread(
+                target=_fake_daemon_once,
+                args=(fake_pipe, fake_state, got_request, fake_result),
+                daemon=True)
+            fake_thread.start()
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not fake_result.get("created") and "error" not in fake_result:
+                time.sleep(0.01)
+            ps_proc = subprocess.CompletedProcess(
+                [], -99, "", "fake pipe did not start: %r" % (fake_result,))
+            ps_calls, ps_records = [], []
+            if fake_result.get("created"):
+                ps_proc, ps_calls, ps_records = compile_pp(
+                    case_g, work_g, "postsend.jsonl", args_g, cfg_g, opts_g,
+                    env_extra={"GPU2EXE_DRIVER_DAEMON": "1"})
+                got_request.wait(timeout=5.0)
+            fake_thread.join(timeout=2.0)
+            check("daemon post-send response loss reports error without in-process fallback",
+                  fake_result.get("created") is True and fake_result.get("connected") is True
+                  and fake_result.get("committed") is True and fake_result.get("requests") == 1
+                  and ps_proc.returncode == 1
+                  and "after being sent" in ps_proc.stderr
+                  and not ps_calls
+                  and len(ps_records) == 1 and ps_records[0].get("fake_commit") is True,
+                  (fake_result, ps_proc.returncode, ps_proc.stderr, ps_calls, ps_records))
         finally:
             daemon_control("--internal-daemon-stop")
 

@@ -269,26 +269,41 @@ HANDLE connect_pipe(bool wait_for_start, DWORD wait_ms) {
     }
 }
 
-bool call_daemon(const JsonValue& request, JsonValue& response, bool allow_start) {
+enum class DaemonCallStatus { PreSendFailure, PostSendFailure, Response };
+
+DaemonCallStatus call_daemon(const JsonValue& request, JsonValue& response, bool allow_start,
+                             std::string* detail = nullptr) {
+    auto post_fail = [&](const char* why) {
+        if (detail) *detail = why;
+        return DaemonCallStatus::PostSendFailure;
+    };
     HANDLE h = connect_pipe(false, 0);
     if (h == INVALID_HANDLE_VALUE) {
-        if (!allow_start || !spawn_daemon()) return false;
+        if (!allow_start || !spawn_daemon()) return DaemonCallStatus::PreSendFailure;
         h = connect_pipe(true, kDaemonStartWaitMs);
-        if (h == INVALID_HANDLE_VALUE) return false;
+        if (h == INVALID_HANDLE_VALUE) return DaemonCallStatus::PreSendFailure;
     }
-    bool ok = write_frame(h, request.dump(true), kDaemonTransferTimeoutMs);
+    const std::string payload = request.dump(true);
+    if (payload.size() > kDaemonMaxMessage) {
+        CloseHandle(h);
+        return DaemonCallStatus::PreSendFailure;
+    }
+    if (!write_frame(h, payload, kDaemonTransferTimeoutMs)) {
+        CloseHandle(h);
+        return post_fail("write timeout or error");
+    }
     std::string text;
-    if (ok) ok = read_frame(h, text, kDaemonTransferTimeoutMs);
-    if (ok) {
-        char ack = 1;
-        transfer(h, &ack, 1, true, 2000);
+    if (!read_frame(h, text, kDaemonTransferTimeoutMs)) {
+        CloseHandle(h);
+        return post_fail("response timeout or pipe error");
     }
+    char ack = 1;
+    transfer(h, &ack, 1, true, 2000); // best effort: the daemon has already committed its work
     CloseHandle(h);
-    if (!ok) return false;
     auto parsed = JsonValue::parse(text);
-    if (!parsed || !parsed->is_object()) return false;
+    if (!parsed || !parsed->is_object()) return post_fail("malformed response");
     response = std::move(*parsed);
-    return true;
+    return DaemonCallStatus::Response;
 }
 
 bool json_int(const JsonValue& obj, const char* key, int& out) {
@@ -715,9 +730,31 @@ int driver_daemon_try_client(int argc, wchar_t** wargv) {
     }
     request.set("env", std::move(env_json));
     JsonValue response;
-    if (!call_daemon(request, response, true)) return -1;
+    std::string call_detail;
+    const DaemonCallStatus call = call_daemon(request, response, true, &call_detail);
+    if (call == DaemonCallStatus::PreSendFailure) return -1; // safe fallback to the in-process driver
+    if (call == DaemonCallStatus::PostSendFailure) {
+        std::fprintf(stderr,
+                     "gpu2exe-driver: resident daemon request failed after being sent (%s); "
+                     "not retrying in-process to avoid duplicate output/state commits. "
+                     "Check --internal-daemon-status or set the configured DRIVER_DAEMON "
+                     "variable to 0 and retry.\n",
+                     call_detail.empty() ? "unknown error" : call_detail.c_str());
+        return 1;
+    }
     const JsonValue* status = response.get("status");
-    if (!status || !status->is_string() || status->s != "hit") return -1;
+    if (!status || !status->is_string()) {
+        std::fprintf(stderr,
+                     "gpu2exe-driver: invalid resident daemon response after request was sent; "
+                     "not retrying in-process\n");
+        return 1;
+    }
+    if (status->s == "miss" || status->s == "error") return -1; // explicit refusal: safe in-process fallback
+    if (status->s != "hit") {
+        std::fprintf(stderr, "gpu2exe-driver: unexpected resident daemon status '%s'; "
+                             "not retrying in-process\n", status->s.c_str());
+        return 1;
+    }
     int rc = 0;
     json_int(response, "rc", rc);
     const JsonValue* out = response.get("stdout");
@@ -738,7 +775,7 @@ int driver_daemon_stop() {
     request.set("v", JsonValue::make_int(kDaemonProtocolVersion));
     request.set("op", JsonValue::make_string("stop"));
     JsonValue response;
-    if (!call_daemon(request, response, false)) return 0;
+    if (call_daemon(request, response, false) != DaemonCallStatus::Response) return 0;
     const JsonValue* status = response.get("status");
     return status && status->is_string() && status->s == "stopped" ? 0 : 1;
 }
@@ -748,7 +785,7 @@ int driver_daemon_status() {
     request.set("v", JsonValue::make_int(kDaemonProtocolVersion));
     request.set("op", JsonValue::make_string("status"));
     JsonValue response;
-    if (!call_daemon(request, response, false)) return 1;
+    if (call_daemon(request, response, false) != DaemonCallStatus::Response) return 1;
     const JsonValue* status = response.get("status");
     return status && status->is_string() && status->s == "ok" ? 0 : 1;
 }
