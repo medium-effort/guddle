@@ -1369,20 +1369,22 @@ def main():
                                if ln.strip()]
                 return proc, h.read_log(), records
 
-            env_cold_state = case_g / "env_cold_state.jsonl"
-            env_warm1_state = case_g / "env_warm1_state.jsonl"
-            env_warm2_state = case_g / "env_warm2_state.jsonl"
+            env_case, env_work, _, _, env_cfg, env_args, env_opts = \
+                make_pp_case("daemon_env_state")
+            env_cold_state = env_case / "env_cold_state.jsonl"
+            env_warm1_state = env_case / "env_warm1_state.jsonl"
+            env_warm2_state = env_case / "env_warm2_state.jsonl"
             for state_p in (env_cold_state, env_warm1_state, env_warm2_state):
                 if state_p.exists():
                     state_p.unlink()
             env_cold_run = compile_pp_env_state(
-                case_g, work_g, env_cold_state, args_g, cfg_g, opts_g,
+                env_case, env_work, env_cold_state, env_args, env_cfg, env_opts,
                 {daemon_var: "1", state_var: str(env_cold_state)})
             env_warm1_run = compile_pp_env_state(
-                case_g, work_g, env_warm1_state, args_g, cfg_g, opts_g,
+                env_case, env_work, env_warm1_state, env_args, env_cfg, env_opts,
                 {daemon_var: "1", state_var: str(env_warm1_state)})
             env_warm2_run = compile_pp_env_state(
-                case_g, work_g, env_warm2_state, args_g, cfg_g, opts_g,
+                env_case, env_work, env_warm2_state, env_args, env_cfg, env_opts,
                 {daemon_var: "1", state_var: str(env_warm2_state)})
             env_cold_after = [json.loads(ln) for ln in
                               env_cold_state.read_text(encoding="utf-8").splitlines()
@@ -1410,7 +1412,7 @@ def main():
                    len(env_cold_after), len(env_warm1_after)))
 
             env_baseline_run = compile_pp_env_state(
-                case_g, work_g, env_cold_state, args_g, cfg_g, opts_g,
+                env_case, env_work, env_cold_state, env_args, env_cfg, env_opts,
                 {daemon_var: "1", state_var: str(env_cold_state)})
             env_warm2_after = [json.loads(ln) for ln in
                                env_warm2_state.read_text(encoding="utf-8").splitlines()
