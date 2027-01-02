@@ -69,6 +69,20 @@ jobs:
           powershell -ExecutionPolicy Bypass -File driver\build.ps1 2>&1 | Tee-Object -FilePath build\ci-build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Build doctest selftest
+        id: build_doctest
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          powershell -ExecutionPolicy Bypass -File scripts\build_doctest.ps1 2>&1 | Tee-Object -FilePath build\ci-build_doctest.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run doctest selftest
+        id: run_doctest
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          build\doctest.exe 2>&1 | Tee-Object -FilePath build\ci-run_doctest.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Test native driver
         id: test_native
         run: |
@@ -88,6 +102,8 @@ jobs:
         run: |
           $rows = @(
             @{ id = "build"; label = "driver\build.ps1"; outcome = "${{ steps.build.outcome }}" },
+            @{ id = "build_doctest"; label = "scripts\build_doctest.ps1"; outcome = "${{ steps.build_doctest.outcome }}" },
+            @{ id = "run_doctest"; label = "build\doctest.exe"; outcome = "${{ steps.run_doctest.outcome }}" },
             @{ id = "test_native"; label = "test_native_driver.py"; outcome = "${{ steps.test_native.outcome }}" },
             @{ id = "test_hybrid"; label = "test_hybrid_driver.py"; outcome = "${{ steps.test_hybrid.outcome }}" }
           )
@@ -159,6 +175,13 @@ jobs:
           python cxx\test_to_ir.py 2>&1 | Tee-Object -FilePath build\ci-test_to_ir.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test front IR prune
+        id: test_front_ir_prune
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python cxx\test_front_ir_prune.py 2>&1 | Tee-Object -FilePath build\ci-test_front_ir_prune.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Test front regressions
         id: test_regressions
         run: |
@@ -174,6 +197,7 @@ jobs:
             @{ id = "test_meta"; label = "cxx\test_meta.py --cpu"; outcome = "${{ steps.test_meta.outcome }}" },
             @{ id = "test_pch"; label = "cxx\test_front_pch.py"; outcome = "${{ steps.test_pch.outcome }}" },
             @{ id = "test_to_ir"; label = "cxx\test_to_ir.py"; outcome = "${{ steps.test_to_ir.outcome }}" },
+            @{ id = "test_front_ir_prune"; label = "cxx\test_front_ir_prune.py"; outcome = "${{ steps.test_front_ir_prune.outcome }}" },
             @{ id = "test_regressions"; label = "cxx\test_front_regressions.py"; outcome = "${{ steps.test_regressions.outcome }}" }
           )
           $lines = @(
