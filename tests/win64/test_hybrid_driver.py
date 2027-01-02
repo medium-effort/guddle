@@ -146,6 +146,101 @@ def main():
         if gcfg.get("fail_from_ir") and "--from-ir" in argv:
             sys.stderr.write("gpu2exe: fake from-ir failure\n")
             return 1
+        if "--from-ir-list" in argv:
+            if gcfg.get("no_batch") or gcfg.get("unsupported_batch"):
+                sys.stderr.write("gpu2exe: error: unknown option --from-ir-list" + chr(10))
+                return 2
+            if gcfg.get("crash_before_status"):
+                sys.stderr.write("gpu2exe: error: fake startup failure" + chr(10))
+                return 3
+            list_idx = argv.index("--from-ir-list")
+            manifest = argv[list_idx + 1] if list_idx + 1 < len(argv) else ""
+            status_path = ""
+            if "--from-ir-status" in argv:
+                status_idx = argv.index("--from-ir-status")
+                if status_idx + 1 < len(argv):
+                    status_path = argv[status_idx + 1]
+            if not manifest or not status_path or not os.path.isfile(manifest):
+                sys.stderr.write("gpu2exe fake: missing from-ir manifest/status" + chr(10))
+                return 2
+            entries = []
+            for raw_line in pathlib.Path(manifest).read_text(
+                    encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip(chr(13))
+                if not line or line == "GXIRLIST1":
+                    continue
+                parts = line.split(chr(9), 2)
+                if len(parts) == 3 and parts[0].isdigit():
+                    entries.append((int(parts[0]), parts[1], parts[2]))
+            fail_all = bool(gcfg.get("fail_from_ir"))
+            fail_bundles = [str(x).replace(chr(92), "/").lower()
+                            for x in gcfg.get("fail_from_ir_bundles", [])]
+            fail_contains = [str(x).lower() for x in gcfg.get("fail_from_ir_contains", [])]
+            fail_indices = set(int(x) for x in gcfg.get("fail_from_ir_indices", []))
+            fail_message = str(gcfg.get("fail_from_ir_message",
+                                        "gpu2exe: fake from-ir failure"))
+            crash_after = gcfg.get("crash_after")
+            timeout_after = gcfg.get("timeout_after")
+            timeout_sleep_ms = float(gcfg.get("timeout_sleep_ms", 2000) or 2000)
+            entry_delay_ms = float(gcfg.get("entry_delay_ms", 0) or 0)
+            elapsed_override = gcfg.get("from_ir_elapsed_ms")
+            bs = chr(92)
+
+            def fake_escape_field(text):
+                return (text.replace(bs, bs + bs)
+                            .replace(chr(9), bs + "t")
+                            .replace(chr(13), bs + "r")
+                            .replace(chr(10), bs + "n"))
+
+            any_fail = False
+            processed = 0
+            with open(status_path, "w", encoding="utf-8",
+                      newline=chr(10)) as status_handle:
+                for idx, obj, bundle in entries:
+                    if crash_after is not None and processed >= int(crash_after):
+                        sys.stderr.write("gpu2exe: fake batch crash" + chr(10))
+                        return 3
+                    if timeout_after is not None and processed >= int(timeout_after):
+                        time.sleep(max(0.05, timeout_sleep_ms / 1000.0))
+                        sys.stderr.write("gpu2exe: fake batch timeout" + chr(10))
+                        return 4
+                    if entry_delay_ms > 0:
+                        time.sleep(entry_delay_ms / 1000.0)
+                    bundle_text = ""
+                    try:
+                        bundle_text = pathlib.Path(bundle).read_text(
+                            encoding="utf-8", errors="replace").lower()
+                    except OSError:
+                        pass
+                    bundle_norm = bundle.replace(chr(92), "/").lower()
+                    obj_norm = obj.replace(chr(92), "/").lower()
+                    should_fail = (
+                        fail_all
+                        or idx in fail_indices
+                        or any(needle in bundle_norm or needle in obj_norm
+                               for needle in fail_bundles)
+                        or any(needle in bundle_text for needle in fail_contains)
+                    )
+                    started = time.perf_counter()
+                    if should_fail:
+                        any_fail = True
+                    else:
+                        write_coff(obj)
+                    if elapsed_override is not None:
+                        elapsed_ms = max(0, int(elapsed_override))
+                    else:
+                        elapsed_ms = max(1, int(round(
+                            (time.perf_counter() - started) * 1000)))
+                    if should_fail:
+                        status_handle.write("%d%sfail%s%d%s%s%s" % (
+                            idx, chr(9), chr(9), elapsed_ms, chr(9),
+                            fake_escape_field(fail_message), chr(10)))
+                    else:
+                        status_handle.write("%d%sok%s%d%s%s%s" % (
+                            idx, chr(9), chr(9), elapsed_ms, chr(9), obj, chr(10)))
+                    status_handle.flush()
+                    processed += 1
+            return 1 if any_fail else 0
         fail_names = [str(x).lower() for x in gcfg.get("fail_names", [])]
         if fail_names:
             bad = None
@@ -245,7 +340,13 @@ def main():
             return 1
         if "--ir-bundle" in argv:
             bundle = argv[argv.index("--ir-bundle") + 1]
-            pathlib.Path(bundle).write_bytes(b"GXIRBND1" + b"x" * 32)
+            marker = b""
+            if argv:
+                try:
+                    marker = pathlib.Path(argv[-1]).read_bytes()
+                except OSError:
+                    marker = b""
+            pathlib.Path(bundle).write_bytes(b"GXIRBND1" + b"x" * 32 + b"\n" + marker)
             return 0
         if "--all" in argv:
             out = argv[-1]
@@ -931,7 +1032,8 @@ def main():
         r = h.compile(work, state,
                       ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
                        "gf1.cpp", "gf2.cpp"],
-                      {}, driver_opts=["--jobs", "2", "--gpu-front", "--direct-ir"])
+                      {}, driver_opts=["--jobs", "2", "--gpu-front", "--direct-ir",
+                                       "--from-ir-batch-max", "1"])
         fg = h.calls("front_gpu")
         fc = h.calls("front")
         gpu = h.calls("gpu2exe")
@@ -2262,7 +2364,7 @@ def main():
               r.returncode == 0 and r2.returncode == 0
               and all((outdir / (n + ".obj")).is_file() for n in ("c1", "c2"))
               and all((outdir2 / (n + ".obj")).is_file() for n in ("i1", "i2"))
-              and len(batch_512) >= 1 and len(ir_512) >= 2,
+              and len(batch_512) >= 1 and len(ir_512) >= 1,
               (r.returncode, r2.returncode, r.stderr, r2.stderr, batch_512, ir_512))
 
         # 48c. PCH OOM/crash retry pauses on headroom and still compiles.
@@ -2418,6 +2520,281 @@ def main():
               and expected_budget is not None
               and int(budget_evs[0].get("budget_mb", "-1")) == expected_budget,
               (r.returncode, r.stderr, budget_evs, expected_budget))
+
+        # 49. Direct-IR manifest batching: grouping, chunking, fallback, timeout, retry,
+        # path edge cases, and status message escaping.
+        work = make_work(base, "ir_batch_success")
+        ir_names = ["a.cpp", "b.cpp", "c.cpp"]
+        for name in ir_names:
+            (work / name).write_text("int %s() { return 49; }\n" % name[:-4],
+                                     encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "ir_batch_success.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20", *ir_names],
+                      {"gpu2exe": {"from_ir_elapsed_ms": 250}},
+                      driver_opts=["--jobs", "3", "--direct-ir",
+                                   "--from-ir-batch-wait-ms", "2000"])
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        check("direct-IR batch defaults to one --from-ir-list invocation",
+              r.returncode == 0 and len(gpu) == 1
+              and "-c" in gpu[0]["argv"] and "--from-ir-list" in gpu[0]["argv"]
+              and "--from-ir-status" in gpu[0]["argv"] and "--from-ir" not in gpu[0]["argv"]
+              and "-o" not in gpu[0]["argv"], (r.returncode, r.stderr, gpu))
+        check("direct-IR batch records GPU_PASS with per-item status timing",
+              len(recs) == 3 and all(rec["route"] == "gpu_direct_ir"
+                                     and rec["status"] == "GPU_PASS"
+                                     and rec["reason"] == "pass"
+                                     and rec.get("seconds", {}).get("gpu2exe") == 0.25
+                                     for rec in recs)
+              and all((outdir / (n + ".obj")).is_file() for n in ("a", "b", "c")),
+              recs)
+
+        work = make_work(base, "ir_batch_chunks")
+        chunk_names = ["c%d.cpp" % i for i in range(5)]
+        for name in chunk_names:
+            (work / name).write_text("int %s() { return 50; }\n" % name[:-4],
+                                     encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "ir_batch_chunks.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       *chunk_names], {},
+                      driver_opts=["--jobs", "5", "--direct-ir",
+                                   "--from-ir-batch-max", "2",
+                                   "--from-ir-batch-wait-ms", "2000"])
+        gpu = h.calls("gpu2exe")
+        batch_calls = [c for c in gpu if "--from-ir-list" in c["argv"]]
+        single_calls = [c for c in gpu if "--from-ir" in c["argv"]]
+        recs = h.read_state(state)
+        check("--from-ir-batch-max chunks 5 TUs into 2 manifest batches and 1 legacy call",
+              r.returncode == 0 and len(gpu) == 3 and len(batch_calls) == 2
+              and len(single_calls) == 1
+              and all(rec["route"] == "gpu_direct_ir" and rec["status"] == "GPU_PASS"
+                      for rec in recs) and len(recs) == 5
+              and all((outdir / (n + ".obj")).is_file()
+                      for n in [pathlib.Path(x).stem for x in chunk_names]),
+              (r.returncode, r.stderr, gpu, recs))
+
+        work = make_work(base, "ir_batch_one_fail")
+        fail_names = ["good_a.cpp", "bad_b.cpp", "good_c.cpp"]
+        pre_by_src = {}
+        for name in fail_names:
+            (work / name).write_text("int %s() { return 51; }\n" % name[:-4],
+                                     encoding="utf-8")
+            tag = "bad_marker" if name == "bad_b.cpp" else ("marker_" + name[:-4])
+            pre_by_src[name] = '#line 1 "%s"%sint %s;\n' % (
+                name, chr(10), tag)
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "ir_batch_one_fail.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       *fail_names],
+                      {"cl": {"preprocess_by_source": pre_by_src},
+                       "gpu2exe": {"fail_from_ir_contains": ["bad_marker"]}},
+                      driver_opts=["--jobs", "3", "--direct-ir",
+                                   "--from-ir-batch-wait-ms", "2000"])
+        gpu = h.calls("gpu2exe")
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        by_tu = {rec["tu"]: rec for rec in recs}
+        check("direct-IR batch isolates one failed bundle and falls back",
+              r.returncode == 0 and len(gpu) == 1
+              and "--from-ir-list" in gpu[0]["argv"]
+              and len(cl) == 4
+              and by_tu.get("good_a.cpp", {}).get("route") == "gpu_direct_ir"
+              and by_tu.get("good_c.cpp", {}).get("route") == "gpu_direct_ir"
+              and by_tu.get("bad_b.cpp", {}).get("route") == "msvc_fallback"
+              and by_tu.get("bad_b.cpp", {}).get("reason") == "gpu2exe_failed"
+              and all((outdir / n).is_file() for n in ("good_a.obj", "bad_b.obj",
+                                                       "good_c.obj")),
+              (r.returncode, r.stderr, gpu, cl, recs))
+
+        work = make_work(base, "ir_batch_gpu_front_fb")
+        gf_names = ["gf_a.cpp", "gf_bad.cpp", "gf_c.cpp"]
+        pre_by_src = {}
+        for name in gf_names:
+            (work / name).write_text("int %s() { return 52; }\n" % name[:-4],
+                                     encoding="utf-8")
+            tag = "bad_marker" if name == "gf_bad.cpp" else ("marker_" + name[:-4])
+            pre_by_src[name] = '#line 1 "%s"%sint %s;\n' % (name, chr(10), tag)
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "ir_batch_gpu_front_fb.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       *gf_names],
+                      {"cl": {"preprocess_by_source": pre_by_src},
+                       "gpu2exe": {"fail_from_ir_contains": ["bad_marker"]}},
+                      driver_opts=["--jobs", "3", "--gpu-front", "--direct-ir",
+                                   "--from-ir-batch-wait-ms", "2000"])
+        gpu = h.calls("gpu2exe")
+        fg = h.calls("front_gpu")
+        fc = h.calls("front")
+        cl = h.calls("cl")
+        recs = h.read_state(state)
+        by_tu = {rec["tu"]: rec for rec in recs}
+        check("direct-IR batch GPU-front failure uses CPU C front fallback per item",
+              r.returncode == 0 and len(fg) == 3 and len(fc) == 1
+              and len(cl) == 3 and all("/P" in c["argv"] for c in cl)
+              and len([c for c in gpu if "--from-ir-list" in c["argv"]]) == 1
+              and any("--outdir" in c["argv"] for c in gpu)
+              and by_tu.get("gf_a.cpp", {}).get("route") == "gpu_direct_ir"
+              and by_tu.get("gf_c.cpp", {}).get("route") == "gpu_direct_ir"
+              and by_tu.get("gf_bad.cpp", {}).get("route") == "gpu_cpp"
+              and by_tu.get("gf_bad.cpp", {}).get("front_fallback") == "gpu2exe_failed"
+              and all((outdir / n).is_file() for n in ("gf_a.obj", "gf_bad.obj",
+                                                       "gf_c.obj")),
+              (r.returncode, r.stderr, gpu, fg, fc, cl, recs))
+
+        work = make_work(base, "ir_batch_timeout")
+        to_names = ["to_a.cpp", "to_b.cpp", "to_c.cpp"]
+        for name in to_names:
+            (work / name).write_text("int %s() { return 53; }\n" % name[:-4],
+                                     encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "ir_batch_timeout.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       *to_names],
+                      {"gpu2exe": {"timeout_after": 1, "timeout_sleep_ms": 2000}},
+                      driver_opts=["--jobs", "3", "--direct-ir",
+                                   "--from-ir-batch-wait-ms", "2000",
+                                   "--gpu-timeout", "0.4"])
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        passed = [rec for rec in recs if rec.get("route") == "gpu_direct_ir"]
+        timed_out = [rec for rec in recs if rec.get("reason") == "gpu2exe_timeout"]
+        check("direct-IR batch timeout salvages completed status lines",
+              r.returncode == 0 and len(gpu) == 1
+              and "--from-ir-list" in gpu[0]["argv"]
+              and len(recs) == 3 and len(passed) == 1 and len(timed_out) == 2
+              and all(rec.get("route") == "msvc_fallback" for rec in timed_out)
+              and all((outdir / n).is_file() for n in
+                      ("to_a.obj", "to_b.obj", "to_c.obj")),
+              (r.returncode, r.stderr, gpu, recs))
+
+        work = make_work(base, "ir_batch_old_tool")
+        old_names = ["old_a.cpp", "old_b.cpp", "old_c.cpp"]
+        for name in old_names:
+            (work / name).write_text("int %s() { return 54; }\n" % name[:-4],
+                                     encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "ir_batch_old_tool.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       *old_names],
+                      {"gpu2exe": {"no_batch": True}},
+                      driver_opts=["--jobs", "3", "--direct-ir",
+                                   "--from-ir-batch-wait-ms", "2000"])
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        check("direct-IR batch retries legacy --from-ir when tool rejects --from-ir-list",
+              r.returncode == 0 and len(gpu) == 4
+              and len([c for c in gpu if "--from-ir-list" in c["argv"]]) == 1
+              and len([c for c in gpu if "--from-ir" in c["argv"]]) == 3
+              and len(recs) == 3
+              and all(rec["route"] == "gpu_direct_ir" and rec["status"] == "GPU_PASS"
+                      for rec in recs)
+              and all((outdir / n).is_file()
+                      for n in ("old_a.obj", "old_b.obj", "old_c.obj")),
+              (r.returncode, r.stderr, gpu, recs))
+
+        work = base / "space work" / "ir batch paths"
+        work.mkdir(parents=True)
+        space_names = ["space one.cpp", "space two.cpp"]
+        for name in space_names:
+            (work / name).write_text("int space_ir() { return 55; }\n", encoding="utf-8")
+        outdir = work / "out dir"
+        outdir.mkdir()
+        state = base / "ir_batch_paths.jsonl"
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       *space_names], {},
+                      driver_opts=["--jobs", "2", "--direct-ir",
+                                   "--from-ir-batch-wait-ms", "2000",
+                                   "--work-dir", "rel work"])
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        leftovers = (list((work / "rel work").glob("gpu2exe_driver_*"))
+                     if (work / "rel work").is_dir() else [])
+        check("direct-IR batch handles spaces/relative work-dir and cleans temp files",
+              r.returncode == 0 and len(gpu) == 1
+              and "--from-ir-list" in gpu[0]["argv"] and len(recs) == 2
+              and all(rec["route"] == "gpu_direct_ir" for rec in recs)
+              and (outdir / "space one.obj").is_file()
+              and (outdir / "space two.obj").is_file()
+              and not leftovers
+              and not list(work.rglob("from_ir_list.tsv"))
+              and not list(work.rglob("from_ir_status.tsv")),
+              (r.returncode, r.stderr, gpu, recs, leftovers))
+
+        work = make_work(base, "ir_batch_escape")
+        esc_names = ["esc_a.cpp", "esc_b.cpp"]
+        for name in esc_names:
+            (work / name).write_text("int esc() { return 56; }\n", encoding="utf-8")
+        outdir = work / "objs"
+        outdir.mkdir()
+        state = base / "ir_batch_escape.jsonl"
+        esc_msg = ("gpu2exe: out of memory bad" + chr(92) + "slash" + chr(9) +
+                   "line" + chr(13) + chr(10) + "next")
+        r = h.compile(work, state,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "/std:c++20",
+                       *esc_names],
+                      {"gpu2exe": {"fail_from_ir": True,
+                                   "fail_from_ir_message": esc_msg}},
+                      driver_opts=["--jobs", "2", "--direct-ir", "--strict",
+                                   "--from-ir-batch-wait-ms", "2000"])
+        gpu = h.calls("gpu2exe")
+        recs = h.read_state(state)
+        esc_stderr = r.stderr.replace(chr(13), "")
+        esc_expected = ("bad" + chr(92) + "slash" + chr(9) + "line" + chr(10) + "next")
+        check("direct-IR batch unescapes status messages for classification/stderr",
+              r.returncode != 0 and len(gpu) == 1
+              and "--from-ir-list" in gpu[0]["argv"]
+              and len(recs) == 2
+              and all(rec.get("route") == "failed"
+                      and rec.get("status") == "COMPILE_FAIL"
+                      and rec.get("reason") == "gpu2exe_oom" for rec in recs)
+              and esc_expected in esc_stderr
+              and "bad" + chr(92) + chr(92) + "slash" not in esc_stderr
+              and "line" + chr(92) + "nnext" not in esc_stderr,
+              (r.returncode, r.stderr, gpu, recs))
+
+        import importlib.util
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            spec = importlib.util.spec_from_file_location("_driver_irbatch_parse",
+                                                          str(DRIVER))
+            ir_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ir_mod)
+        finally:
+            sys.path.remove(str(ROOT / "scripts"))
+        ir_defaults, _ = ir_mod.parse_driver_args(["/c", "x.cpp"])
+        ir_custom, _ = ir_mod.parse_driver_args(
+            ["--from-ir-batch-max", "4", "--from-ir-batch-wait-ms", "25", "/c", "x.cpp"])
+        ir_clamped, _ = ir_mod.parse_driver_args(
+            ["--from-ir-batch-max", "-2", "--from-ir-batch-wait-ms", "-1", "/c", "x.cpp"])
+        bad_ir_batch = False
+        try:
+            ir_mod.parse_driver_args(["--from-ir-batch-max", "nope", "/c", "x.cpp"])
+        except ir_mod.DriverError:
+            bad_ir_batch = True
+        check("direct-IR batch options parse with defaults and clamps",
+              ir_defaults["from_ir_batch_max"] == 8
+              and ir_defaults["from_ir_batch_wait_ms"] == 0
+              and ir_custom["from_ir_batch_max"] == 4
+              and ir_custom["from_ir_batch_wait_ms"] == 25
+              and ir_clamped["from_ir_batch_max"] == 0
+              and ir_clamped["from_ir_batch_wait_ms"] == 0
+              and bad_ir_batch,
+              (ir_defaults, ir_custom, ir_clamped, bad_ir_batch))
 
     failed = 0
     for name, ok, detail in results:

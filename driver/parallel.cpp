@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -251,6 +252,147 @@ std::vector<std::string> front_ir_command(const std::string& front_path, bool is
     return cmd;
 }
 
+bool ascii_digits_local(const std::string& text) {
+    if (text.empty()) return false;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+bool parse_u64_local(const std::string& text, unsigned long long& out) {
+    if (!ascii_digits_local(text)) return false;
+    unsigned long long value = 0;
+    const unsigned long long limit = std::numeric_limits<unsigned long long>::max();
+    for (char c : text) {
+        unsigned long long digit = static_cast<unsigned long long>(c - '0');
+        if (value > (limit - digit) / 10ULL) return false;
+        value = value * 10ULL + digit;
+    }
+    out = value;
+    return true;
+}
+
+struct FromIrStatusEntry {
+    std::string kind;
+    bool has_elapsed = false;
+    unsigned long long elapsed_ms = 0;
+    std::string payload;
+};
+
+std::string unescape_from_ir_status_local(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        char c = text[i];
+        if (c == '\\' && i + 1 < text.size()) {
+            char nxt = text[i + 1];
+            if (nxt == '\\') {
+                out.push_back('\\');
+                i += 2;
+                continue;
+            }
+            if (nxt == 't') {
+                out.push_back('\t');
+                i += 2;
+                continue;
+            }
+            if (nxt == 'r') {
+                out.push_back('\r');
+                i += 2;
+                continue;
+            }
+            if (nxt == 'n') {
+                out.push_back('\n');
+                i += 2;
+                continue;
+            }
+            out.push_back('\\');
+            out.push_back(nxt);
+            i += 2;
+            continue;
+        }
+        out.push_back(c);
+        i += 1;
+    }
+    return out;
+}
+
+std::map<size_t, FromIrStatusEntry> parse_from_ir_status_file(const std::string& path,
+                                                              size_t count) {
+    std::map<size_t, FromIrStatusEntry> statuses;
+    auto raw = read_file_bytes(path);
+    if (!raw) return statuses;
+    const std::string& data = *raw;
+    size_t start = 0;
+    while (start <= data.size()) {
+        size_t end = data.find('\n', start);
+        std::string line;
+        if (end == std::string::npos) {
+            if (start == data.size()) break;
+            line = data.substr(start);
+        } else {
+            line = data.substr(start, end - start);
+        }
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) {
+            std::vector<std::string> parts;
+            size_t pos = 0;
+            bool split_ok = true;
+            for (int k = 0; k < 3; ++k) {
+                size_t tab = line.find('\t', pos);
+                if (tab == std::string::npos) {
+                    split_ok = false;
+                    break;
+                }
+                parts.push_back(line.substr(pos, tab - pos));
+                pos = tab + 1;
+            }
+            if (split_ok) {
+                parts.push_back(line.substr(pos));
+                unsigned long long idx_val = 0;
+                if (parts.size() == 4 && parse_u64_local(parts[0], idx_val) &&
+                    idx_val < static_cast<unsigned long long>(count) &&
+                    statuses.find(static_cast<size_t>(idx_val)) == statuses.end() &&
+                    (parts[1] == "ok" || parts[1] == "fail")) {
+                    unsigned long long ms_val = 0;
+                    bool ms_ok = true;
+                    bool has_ms = !parts[2].empty();
+                    if (has_ms && !parse_u64_local(parts[2], ms_val)) ms_ok = false;
+                    if (ms_ok) {
+                        FromIrStatusEntry entry;
+                        entry.kind = parts[1];
+                        entry.has_elapsed = has_ms;
+                        entry.elapsed_ms = ms_val;
+                        entry.payload = parts[3];
+                        statuses[static_cast<size_t>(idx_val)] = entry;
+                    }
+                }
+            }
+        }
+        if (end == std::string::npos) break;
+        start = end + 1;
+        if (start > data.size()) break;
+    }
+    return statuses;
+}
+
+bool from_ir_batch_paths_safe_local(const std::vector<std::shared_ptr<Item>>& items) {
+    for (const auto& it : items) {
+        const std::string* paths[2] = {&it->bundle, &it->gpu_obj};
+        for (const std::string* path : paths) {
+            if (path->empty()) return false;
+            if (path->find('\t') != std::string::npos ||
+                path->find('\r') != std::string::npos ||
+                path->find('\n') != std::string::npos) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 class ParallelCompiler {
 public:
     ParallelCompiler(std::vector<std::string> sources, ClInfo cl_info, Options opts, Tools tools,
@@ -271,6 +413,8 @@ public:
         profile_log("run_start");
         jobs_ = std::max(1, opts_.jobs);
         batch_limit_ = std::max(1, opts_.gpu_batch_size);
+        from_ir_batch_max_ = std::max(0, opts_.from_ir_batch_max);
+        from_ir_batch_wait_ms_ = std::max(0, opts_.from_ir_batch_wait_ms);
         state_file_ = resolve_state_file(opts_);
         tmp_root_ = opts_.work_dir.has_value() ? *opts_.work_dir : temp_dir();
         create_dirs(tmp_root_);
@@ -1570,6 +1714,128 @@ private:
         }
     }
 
+    void fail_from_ir_batch_item(std::shared_ptr<Item> item, const std::string& reason_in,
+                                 const std::string& log, double gpu_s) {
+        std::string reason = reason_in.empty() ? "gpu2exe_failed" : reason_in;
+        if (item->used_gpu_front && !item->cpu_c_tried) {
+            item->cpu_c_tried = true;
+            item->record.set("front_fallback", JsonValue::make_string(reason));
+            item->gpu2exe_seconds += gpu_s;
+            submit_cpu([this, item, reason, log]() {
+                run_cpu_c_front_worker(item, reason, log);
+            });
+            finish_gpu_only(item);
+        } else {
+            fail_gpu_item_submit(item, reason, log, gpu_s);
+        }
+    }
+
+    void process_from_ir_batch(std::vector<std::shared_ptr<Item>> items) {
+        if (items.empty()) return;
+        if (items.size() < 2 || from_ir_batch_max_ <= 1 ||
+            !from_ir_batch_paths_safe_local(items)) {
+            for (const auto& it : items) {
+                if (!it->gpu_done) process_from_ir_item(it);
+            }
+            return;
+        }
+        char idir[32];
+        std::snprintf(idir, sizeof(idir), "ir%04d", seq_);
+        seq_ += 1;
+        std::string dir = join_path(batch_root_, idir);
+        create_dirs(dir);
+        std::string manifest = join_path(dir, "from_ir_list.tsv");
+        std::string status_path = join_path(dir, "from_ir_status.tsv");
+        std::string manifest_text = "GXIRLIST1\n";
+        for (size_t i = 0; i < items.size(); ++i) {
+            manifest_text += std::to_string(i);
+            manifest_text.push_back('\t');
+            manifest_text += items[i]->gpu_obj;
+            manifest_text.push_back('\t');
+            manifest_text += items[i]->bundle;
+            manifest_text.push_back('\n');
+        }
+        if (!write_file_bytes(manifest, manifest_text)) {
+            remove_tree(dir);
+            for (const auto& it : items) {
+                if (!it->gpu_done) process_from_ir_item(it);
+            }
+            return;
+        }
+        std::vector<std::string> cmd = tool_command(*tools_.gpu2exe);
+        cmd.push_back("-c");
+        cmd.push_back("--from-ir-list");
+        cmd.push_back(manifest);
+        cmd.push_back("--from-ir-status");
+        cmd.push_back(status_path);
+        RunResult result;
+        {
+            MemorySlot slot(*this, kGpuWorkReserveMb);
+            result = run_gpu_tool(*tools_.gpu2exe, cmd, *opts_.gpu_timeout, opts_.guard,
+                                  root_);
+        }
+        double whole_s = round3(result.seconds);
+        std::map<size_t, FromIrStatusEntry> statuses =
+            parse_from_ir_status_file(status_path, items.size());
+        if (statuses.empty() && !result.timed_out && result.rc != 0) {
+            remove_tree(dir);
+            for (const auto& it : items) {
+                if (!it->gpu_done) process_from_ir_item(it);
+            }
+            return;
+        }
+        try {
+            for (size_t i = 0; i < items.size(); ++i) {
+                auto& it = items[i];
+                if (it->gpu_done) continue;
+                auto found = statuses.find(i);
+                if (found != statuses.end()) {
+                    const FromIrStatusEntry& st = found->second;
+                    double gpu_s = st.has_elapsed
+                                       ? round3(static_cast<double>(st.elapsed_ms) / 1000.0)
+                                       : whole_s;
+                    if (st.kind == "ok") {
+                        CoffCheck cc = coff_check(it->gpu_obj);
+                        if (cc.ok) {
+                            success_gpu_item(it, it->gpu_obj, gpu_s);
+                        } else {
+                            fail_from_ir_batch_item(
+                                it, cc.reason.empty() ? "gpu2exe_failed" : cc.reason,
+                                result.log, gpu_s);
+                        }
+                    } else {
+                        std::string message = unescape_from_ir_status_local(st.payload);
+                        RunResult fake;
+                        fake.rc = 1;
+                        fake.log = message;
+                        auto verdict = classify_gpu_failure(fake, it->gpu_obj);
+                        std::string reason =
+                            verdict.first.empty() ? "gpu2exe_failed" : verdict.first;
+                        std::string log =
+                            verdict.second.empty() ? message : verdict.second;
+                        fail_from_ir_batch_item(it, reason, log, gpu_s);
+                    }
+                } else {
+                    if (result.timed_out) {
+                        fail_from_ir_batch_item(it, "gpu2exe_timeout", result.log,
+                                                whole_s);
+                    } else if (result.rc != 0) {
+                        auto verdict = classify_gpu_failure(result, it->gpu_obj);
+                        std::string reason =
+                            verdict.first.empty() ? "gpu2exe_failed" : verdict.first;
+                        fail_from_ir_batch_item(it, reason, verdict.second, whole_s);
+                    } else {
+                        fail_from_ir_batch_item(it, "gpu2exe_failed", result.log, whole_s);
+                    }
+                }
+            }
+        } catch (...) {
+            remove_tree(dir);
+            throw;
+        }
+        remove_tree(dir);
+    }
+
     void process_from_ir_item(std::shared_ptr<Item> item) {
         std::vector<std::string> cmd = tool_command(*tools_.gpu2exe);
         cmd.push_back("-c");
@@ -1626,15 +1892,39 @@ private:
                 }
             }
         }
-        for (const auto& it : from_ir_items) {
+        std::vector<std::vector<std::shared_ptr<Item>>> from_ir_chunks;
+        if (!from_ir_items.empty()) {
+            if (from_ir_items.size() >= 2 && from_ir_batch_max_ > 1) {
+                size_t max_batch = static_cast<size_t>(from_ir_batch_max_);
+                for (size_t start = 0; start < from_ir_items.size(); start += max_batch) {
+                    size_t end = std::min(from_ir_items.size(), start + max_batch);
+                    from_ir_chunks.emplace_back(
+                        from_ir_items.begin() + static_cast<std::ptrdiff_t>(start),
+                        from_ir_items.begin() + static_cast<std::ptrdiff_t>(end));
+                }
+            } else {
+                for (const auto& it : from_ir_items) {
+                    from_ir_chunks.push_back({it});
+                }
+            }
+        }
+        for (auto& chunk : from_ir_chunks) {
             try {
-                process_from_ir_item(it);
+                if (chunk.size() >= 2) {
+                    process_from_ir_batch(chunk);
+                } else {
+                    process_from_ir_item(chunk[0]);
+                }
             } catch (const std::exception& exc) {
                 lock_print(std::string("gpu2exe-driver: internal error: ") + exc.what());
-                if (!it->gpu_done) fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0);
+                for (const auto& it : chunk) {
+                    if (!it->gpu_done) fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0);
+                }
             } catch (...) {
                 lock_print("gpu2exe-driver: internal error: unknown exception");
-                if (!it->gpu_done) fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0);
+                for (const auto& it : chunk) {
+                    if (!it->gpu_done) fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0);
+                }
             }
         }
         for (auto& group : batch_groups) {
@@ -1654,6 +1944,23 @@ private:
         }
     }
 
+    void wait_for_from_ir_batch_locked(std::unique_lock<std::mutex>& lock) {
+        if (from_ir_batch_wait_ms_ <= 0 || from_ir_batch_max_ <= 1) return;
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(from_ir_batch_wait_ms_);
+        while (!stop_) {
+            size_t ir_count = 0;
+            for (const auto& it : gpu_queue_) {
+                if (it->mode == "from_ir") ++ir_count;
+            }
+            if (ir_count == 0 || ir_count >= static_cast<size_t>(from_ir_batch_max_)) return;
+            if (cpu_ <= 0) return;
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return;
+            cond_cv_.wait_for(lock, deadline - now);
+        }
+    }
+
     void gpu_worker_loop() {
         while (true) {
             std::vector<std::shared_ptr<Item>> items;
@@ -1661,6 +1968,7 @@ private:
                 std::unique_lock<std::mutex> lock(cond_mu_);
                 while (gpu_queue_.empty() && !stop_) cond_cv_.wait(lock);
                 if (gpu_queue_.empty() && stop_) return;
+                wait_for_from_ir_batch_locked(lock);
                 items.assign(gpu_queue_.begin(), gpu_queue_.end());
                 gpu_queue_.clear();
             }
@@ -1679,7 +1987,16 @@ private:
         }
         if (eligible.empty()) eligible.assign(gpu_queue_.begin(), gpu_queue_.end());
         const auto& seed = eligible[0];
-        if (seed->mode == "from_ir" || !seed->batchable) {
+        if (seed->mode == "from_ir") {
+            chunk.push_back(seed);
+            if (from_ir_batch_max_ > 1) {
+                for (const auto& it : eligible) {
+                    if (it.get() == seed.get() || it->mode != "from_ir") continue;
+                    chunk.push_back(it);
+                    if (static_cast<int>(chunk.size()) >= from_ir_batch_max_) break;
+                }
+            }
+        } else if (!seed->batchable) {
             chunk.push_back(seed);
         } else {
             const std::vector<std::string>& flags = seed->extra_flags;
@@ -1733,6 +2050,7 @@ private:
                     if (stop_) return;
                     continue;
                 }
+                wait_for_from_ir_batch_locked(lock);
                 chunk = claim_gpu_chunk(true);
             }
             if (chunk.empty()) continue;
@@ -2148,6 +2466,8 @@ private:
 
     int jobs_ = 1;
     int batch_limit_ = 64;
+    int from_ir_batch_max_ = 8;
+    int from_ir_batch_wait_ms_ = 0;
     std::string state_file_;
     std::string tmp_root_;
     std::string batch_root_;

@@ -60,6 +60,8 @@ static JsonValue options_json(const Options& opts) {
     o.set("guard", JsonValue::make_bool(opts.guard));
     o.set("jobs", JsonValue::make_int(opts.jobs));
     o.set("gpu_batch_size", JsonValue::make_int(opts.gpu_batch_size));
+    o.set("from_ir_batch_max", JsonValue::make_int(opts.from_ir_batch_max));
+    o.set("from_ir_batch_wait_ms", JsonValue::make_int(opts.from_ir_batch_wait_ms));
     o.set("max_gpu_c_bytes", JsonValue::make_int(opts.max_gpu_c_bytes));
     o.set("max_gpu_preprocessed_bytes", JsonValue::make_int(opts.max_gpu_preprocessed_bytes));
     o.set("work_steal", JsonValue::make_bool(opts.work_steal));

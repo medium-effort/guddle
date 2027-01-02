@@ -104,8 +104,10 @@ Value options:
 - `--cpu-o2-list` (name list, repeatable; comma/semicolon/whitespace separated, or a
   `.txt`/`.list`/`.names`/`.rsp` file path, or `@file`)
 - `--front`, `--front-gpu`, `--gpu2exe`, `--cl`, `--state-file`, `--work-dir`
-- `--jobs`, `--gpu-batch-size`, `--max-gpu-c-bytes`, `--max-gpu-preprocessed-bytes`,
-  `--steal-min-bytes` (integers, clamped as in Python)
+- `--jobs`, `--gpu-batch-size`, `--from-ir-batch-max`, `--from-ir-batch-wait-ms`,
+  `--max-gpu-c-bytes`, `--max-gpu-preprocessed-bytes`,
+  `--steal-min-bytes` (integers, clamped as in Python; direct-IR batch max defaults to 8,
+  0/1 disables manifest batching, wait ms defaults to 0)
 - `--timeout`, `--preprocess-timeout`, `--front-timeout`, `--gpu-timeout`, `--cl-timeout`
   (floats; `--timeout` fills any unset stage timeout; defaults 60/60/120/120)
 - Object cache (main 6e272e9..8d560a4): `--obj-cache-limit-mb`,

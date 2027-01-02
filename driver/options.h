@@ -40,6 +40,8 @@ struct Options {
     bool guard = true;
     int jobs = 1;
     int gpu_batch_size = 64;
+    int from_ir_batch_max = 8;
+    int from_ir_batch_wait_ms = 0;
     long long max_gpu_c_bytes = 0;
     long long max_gpu_preprocessed_bytes = 0;
     bool work_steal = false;

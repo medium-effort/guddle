@@ -105,6 +105,7 @@ Install copies the manifest role artifacts (`tool`, `<stem>_driver.exe`, front/f
 `build\gpu2exe_driver.exe` (role name from `build-manifest.json`) is the default `cl.exe` drop-in. `scripts/compiler_driver.py` is the Python reference/oracle implementation, selected only with `GPU2EXE_DRIVER=python`. Options include:
 
 - `--jobs N`, `--gpu-batch-size N`
+- `--from-ir-batch-max N`, `--from-ir-batch-wait-ms N` (direct-IR manifest batching; max default 8, 0/1 disables)
 - `--strict`, `--no-fallback`
 - `--direct-ir`
 - `--pch`

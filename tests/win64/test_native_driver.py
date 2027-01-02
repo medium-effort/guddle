@@ -222,6 +222,7 @@ def normalize_paths_token(value):
     value = PCH_RE.sub("gpu2exe_pch_X", value)
     value = TMPPID_RE.sub(".tmp.PID", value)
     value = re.sub(r"(gpu2exe_driver_X[\\/])b\d{4}", r"\1bXXXX", value)
+    value = re.sub(r"(gpu2exe_driver_X[\\/])ir\d{4}", r"\1irXXXX", value)
     value = re.sub(r"pch_[^\\/\s\"']+(?=[\\/])", "pch_X", value)
     return value
 
@@ -304,6 +305,8 @@ def main():
             ["--no-abi-normalize", "--jobs", "3", "--gpu-batch-size", "5",
              "--max-gpu-c-bytes", "123", "--max-gpu-preprocessed-bytes", "456",
              "--steal-min-bytes", "7", "--work-steal", "/c", "src/foo.cpp"],
+            ["--from-ir-batch-max", "4", "--from-ir-batch-wait-ms", "25",
+             "/c", "src/foo.cpp"],
             ["--", "--weird-flag", "src/foo.cpp"],
             ["@flags.rsp", "/c", "src/foo.cpp"],
             ["/c", "/Fooutdir\\", "src/foo.cpp", "src/bar.c"],
@@ -360,7 +363,8 @@ def main():
               (native.get("opts", {}).get("cpu_o2"), py_opts["cpu_o2"]))
 
         # Error message parity.
-        error_cases = [["--bogus"], ["--jobs"], ["--jobs", "x"], ["--timeout", "abc"]]
+        error_cases = [["--bogus"], ["--jobs"], ["--jobs", "x"], ["--timeout", "abc"],
+                       ["--from-ir-batch-max", "x"], ["--from-ir-batch-wait-ms", "x"]]
         for idx, case in enumerate(error_cases):
             py_error = ""
             try:
@@ -860,7 +864,7 @@ def main():
             cpp_files,
             ["/nologo", "/c", "/Foout\\", "/std:c++20",
              "src/a.cpp", "src/b.cpp", "src/c.cpp"],
-            ["--direct-ir", "--jobs", "2"])
+            ["--direct-ir", "--jobs", "2", "--from-ir-batch-max", "1"])
         parallel_parity(
             "c_batch",
             {"a.c": "int a(void) { return 1; }\n",
@@ -879,8 +883,157 @@ def main():
             "direct_ir_fail_from_ir",
             {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"},
             ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/a.cpp", "src/b.cpp"],
-            ["--direct-ir", "--jobs", "2"],
+            ["--direct-ir", "--jobs", "2", "--from-ir-batch-max", "1"],
             config={"gpu2exe": {"fail_from_ir": True}})
+        batch_args = ["/nologo", "/c", "/Foout\\", "/std:c++20",
+                      "src/a.cpp", "src/b.cpp", "src/c.cpp"]
+        batch_opts = ["--direct-ir", "--jobs", "3", "--from-ir-batch-wait-ms", "2000"]
+        _, _, nv_ir_batch_recs = parallel_parity(
+            "direct_ir_batch", cpp_files, batch_args, batch_opts)
+        nv_ir_batch_calls = [c for c in h.calls("gpu2exe")]
+        check("parallel direct_ir_batch uses one --from-ir-list invocation",
+              len(nv_ir_batch_calls) == 1
+              and "--from-ir-list" in nv_ir_batch_calls[0]["argv"]
+              and "--from-ir-status" in nv_ir_batch_calls[0]["argv"]
+              and all(rec.get("route") == "gpu_direct_ir"
+                      and rec.get("status") == "GPU_PASS" for rec in nv_ir_batch_recs),
+              (nv_ir_batch_calls, nv_ir_batch_recs))
+
+        batch_fail_pre = {
+            "a.cpp": '#line 1 "a.cpp"\nint marker_batch_a;\n',
+            "b.cpp": '#line 1 "b.cpp"\nint marker_batch_bad_b;\n',
+            "c.cpp": '#line 1 "c.cpp"\nint marker_batch_c;\n',
+        }
+        batch_fail_cfg = {
+            "cl": {"preprocess_by_source": batch_fail_pre},
+            "gpu2exe": {"fail_from_ir_contains": ["marker_batch_bad_b"]},
+        }
+        _, _, nv_ir_batch_fail_recs = parallel_parity(
+            "direct_ir_batch_fail", cpp_files, batch_args, batch_opts,
+            config=batch_fail_cfg)
+        nv_ir_batch_fail_calls = h.calls("gpu2exe")
+        check("parallel direct_ir_batch failure isolates per-item fallback",
+              len(nv_ir_batch_fail_calls) == 1
+              and "--from-ir-list" in nv_ir_batch_fail_calls[0]["argv"]
+              and len([r for r in nv_ir_batch_fail_recs
+                       if r.get("route") == "gpu_direct_ir"]) == 2
+              and len([r for r in nv_ir_batch_fail_recs
+                       if r.get("route") == "msvc_fallback"
+                       and r.get("reason") == "gpu2exe_failed"]) == 1,
+              (nv_ir_batch_fail_calls, nv_ir_batch_fail_recs))
+
+        gf_files = {
+            "gf_a.cpp": "int gf_a() { return 1; }\n",
+            "gf_bad.cpp": "int gf_bad() { return 2; }\n",
+            "gf_c.cpp": "int gf_c() { return 3; }\n",
+        }
+        gf_pre = {
+            "gf_a.cpp": '#line 1 "gf_a.cpp"\nint marker_gf_a;\n',
+            "gf_bad.cpp": '#line 1 "gf_bad.cpp"\nint marker_gf_bad;\n',
+            "gf_c.cpp": '#line 1 "gf_c.cpp"\nint marker_gf_c;\n',
+        }
+        gf_cfg = {
+            "cl": {"preprocess_by_source": gf_pre},
+            "gpu2exe": {"fail_from_ir_contains": ["marker_gf_bad"]},
+        }
+        _, _, nv_gf_batch_recs = parallel_parity(
+            "direct_ir_batch_gpu_front", gf_files,
+            ["/nologo", "/c", "/Foout\\", "/std:c++20",
+             "src/gf_a.cpp", "src/gf_bad.cpp", "src/gf_c.cpp"],
+            ["--direct-ir", "--gpu-front", "--jobs", "3",
+             "--from-ir-batch-wait-ms", "2000"], config=gf_cfg)
+        check("parallel direct_ir_batch GPU-front fallback parity",
+              len([r for r in nv_gf_batch_recs
+                   if r.get("route") == "gpu_direct_ir"]) == 2
+              and len([r for r in nv_gf_batch_recs
+                       if r.get("route") == "gpu_cpp"
+                       and r.get("front_fallback") == "gpu2exe_failed"]) == 1,
+              nv_gf_batch_recs)
+
+        parallel_parity(
+            "direct_ir_batch_old_tool", cpp_files, batch_args, batch_opts,
+            config={"gpu2exe": {"no_batch": True}})
+
+        chunk_files = {"c%d.cpp" % i: "int c%d() { return %d; }\n" % (i, i)
+                       for i in range(5)}
+        chunk_dir = make_parallel_case("direct_ir_batch_chunks", chunk_files)
+        chunk_args = (["/nologo", "/c", "/Foout\\", "/std:c++20"] +
+                      ["src/c%d.cpp" % i for i in range(5)])
+        wipe_parallel(chunk_dir)
+        chunk_proc, chunk_calls, chunk_recs = h.compile(
+            "native", chunk_dir, chunk_dir / "state.jsonl", chunk_args,
+            driver_opts=["--direct-ir", "--jobs", "5", "--from-ir-batch-max", "2",
+                         "--from-ir-batch-wait-ms", "2000"],
+            work_dir=chunk_dir / "work")
+        chunk_gpu = [c for c in chunk_calls if c.get("tool") == "gpu2exe"]
+        chunk_batches = [c for c in chunk_gpu if "--from-ir-list" in c["argv"]]
+        chunk_singles = [c for c in chunk_gpu if "--from-ir" in c["argv"]]
+        check("native direct_ir_batch chunks by --from-ir-batch-max",
+              chunk_proc.returncode == 0 and len(chunk_gpu) == 3
+              and len(chunk_batches) == 2 and len(chunk_singles) == 1
+              and len(chunk_recs) == 5
+              and all(rec.get("route") == "gpu_direct_ir"
+                      and rec.get("status") == "GPU_PASS" for rec in chunk_recs)
+              and all((chunk_dir / "out" / ("c%d.obj" % i)).is_file()
+                      for i in range(5)),
+              (chunk_proc.returncode, chunk_proc.stderr, chunk_gpu, chunk_recs))
+
+        to_files = {"a.cpp": "int a() { return 1; }\n",
+                    "b.cpp": "int b() { return 2; }\n",
+                    "c.cpp": "int c() { return 3; }\n"}
+        to_dir = make_parallel_case("direct_ir_batch_timeout", to_files)
+        wipe_parallel(to_dir)
+        to_proc, to_calls, to_recs = h.compile(
+            "native", to_dir, to_dir / "state.jsonl",
+            ["/nologo", "/c", "/Foout\\", "/std:c++20",
+             "src/a.cpp", "src/b.cpp", "src/c.cpp"],
+            config={"gpu2exe": {"timeout_after": 1, "timeout_sleep_ms": 2000}},
+            driver_opts=["--direct-ir", "--jobs", "3",
+                         "--from-ir-batch-wait-ms", "2000",
+                         "--gpu-timeout", "0.4"],
+            work_dir=to_dir / "work")
+        to_gpu = [c for c in to_calls if c.get("tool") == "gpu2exe"]
+        to_passed = [r for r in to_recs if r.get("route") == "gpu_direct_ir"]
+        to_timed = [r for r in to_recs if r.get("reason") == "gpu2exe_timeout"]
+        check("native direct_ir_batch timeout salvages completed status lines",
+              to_proc.returncode == 0 and len(to_gpu) == 1
+              and "--from-ir-list" in to_gpu[0]["argv"]
+              and len(to_recs) == 3 and len(to_passed) == 1 and len(to_timed) == 2
+              and all(r.get("route") == "msvc_fallback" for r in to_timed)
+              and all((to_dir / "out" / n).is_file()
+                      for n in ("a.obj", "b.obj", "c.obj")),
+              (to_proc.returncode, to_proc.stderr, to_gpu, to_recs))
+
+        esc_files = {"esc_a.cpp": "int esc_a() { return 1; }\n",
+                     "esc_b.cpp": "int esc_b() { return 2; }\n"}
+        esc_dir = make_parallel_case("direct_ir_batch_escape", esc_files)
+        esc_msg = ("gpu2exe: out of memory bad" + chr(92) + "slash" + chr(9) +
+                   "line" + chr(13) + chr(10) + "next")
+        wipe_parallel(esc_dir)
+        esc_proc, esc_calls, esc_recs = h.compile(
+            "native", esc_dir, esc_dir / "state.jsonl",
+            ["/nologo", "/c", "/Foout\\", "/std:c++20",
+             "src/esc_a.cpp", "src/esc_b.cpp"],
+            config={"gpu2exe": {"fail_from_ir": True,
+                                "fail_from_ir_message": esc_msg}},
+            driver_opts=["--direct-ir", "--jobs", "2", "--strict",
+                         "--from-ir-batch-wait-ms", "2000"],
+            work_dir=esc_dir / "work")
+        esc_gpu = [c for c in esc_calls if c.get("tool") == "gpu2exe"]
+        esc_stderr = esc_proc.stderr.replace(chr(13), "")
+        esc_expected = ("bad" + chr(92) + "slash" + chr(9) + "line" + chr(10) + "next")
+        check("native direct_ir_batch unescapes status messages",
+              esc_proc.returncode != 0 and len(esc_gpu) == 1
+              and "--from-ir-list" in esc_gpu[0]["argv"]
+              and len(esc_recs) == 2
+              and all(r.get("route") == "failed"
+                      and r.get("status") == "COMPILE_FAIL"
+                      and r.get("reason") == "gpu2exe_oom" for r in esc_recs)
+              and esc_expected in esc_stderr
+              and "bad" + chr(92) + chr(92) + "slash" not in esc_stderr
+              and "line" + chr(92) + "nnext" not in esc_stderr,
+              (esc_proc.returncode, esc_proc.stderr, esc_gpu, esc_recs))
+
         parallel_parity(
             "pch_cold",
             {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"},
@@ -920,12 +1073,14 @@ def main():
         labels4 = ["alpha", "bravo", "charl", "delta"]
         files4, cl_args4, cfg4 = pch_cluster_assets(labels4, delay_ms=40)
         parallel_parity("pch_multi_cluster", files4, cl_args4,
-                        ["--pch", "--jobs", "4", "--direct-ir"], config=cfg4)
+                        ["--pch", "--jobs", "4", "--direct-ir", "--from-ir-batch-max", "1"],
+                        config=cfg4)
 
         files2, cl_args2, cfg2 = pch_cluster_assets(
             ["alpha", "bravo"], delay_ms=0, fail_contains="cluster_BRAVO")
         _, _, nv_sel_recs = parallel_parity(
-            "pch_selective_fail", files2, cl_args2, ["--pch", "--jobs", "2", "--direct-ir"],
+            "pch_selective_fail", files2, cl_args2,
+            ["--pch", "--jobs", "2", "--direct-ir", "--from-ir-batch-max", "1"],
             config=cfg2)
         alpha_recs = [r for r in nv_sel_recs if "c_alpha_" in r.get("tu", "")]
         bravo_recs = [r for r in nv_sel_recs if "c_bravo_" in r.get("tu", "")]
@@ -976,7 +1131,7 @@ def main():
             "cache_cold_parallel",
             {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"},
             ["/nologo", "/c", "/Foout\\", "/std:c++20", "src/a.cpp", "src/b.cpp"],
-            ["--direct-ir", "--jobs", "2"], use_cache=True)
+            ["--direct-ir", "--jobs", "2", "--from-ir-batch-max", "1"], use_cache=True)
 
         # PCH warm cache cross-compat: Python cold emits snapshot, both warm hits reuse it.
         pch_dir = make_parallel_case(
@@ -1930,7 +2085,7 @@ if __name__ == "__main__":
               gb_proc.returncode == 0 and gi_proc.returncode == 0
               and all((gb_case / "out" / n).is_file() for n in ("c1.obj", "c2.obj"))
               and all((gi_case / "out" / n).is_file() for n in ("i1.obj", "i2.obj"))
-              and len(gb_512) >= 1 and len(gi_512) >= 2,
+              and len(gb_512) >= 1 and len(gi_512) >= 1,
               (gb_proc.returncode, gi_proc.returncode, gb_proc.stderr, gi_proc.stderr,
                gb_512, gi_512))
 

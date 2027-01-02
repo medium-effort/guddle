@@ -62,6 +62,18 @@ normalized flags, mode and toolchain fingerprints. A later matching TU is
 routed straight to the normal cl.exe fallback, skipping repeated GPU attempts
 while still compiling the original source with MSVC.
 
+Direct-IR manifest batching (multi-source parallel --direct-ir path; enabled by
+default): two or more pending --from-ir bundles are passed to one
+`gpu2exe -c --from-ir-list <manifest> --from-ir-status <status>` call using
+the GXIRLIST1 TSV protocol. Status lines map back to each item for per-item
+success, fallback, timeout/failure, and timing attribution; chunks are capped
+by `--from-ir-batch-max N` (default 8, 0/1 disables batching and keeps legacy
+per-item `--from-ir` calls). `--from-ir-batch-wait-ms N` (default 0) optionally
+lets the GPU worker wait briefly for in-flight frontend work to enqueue more
+direct-IR items before dispatching a chunk. If the batch invocation fails with
+no status lines (old gpu2exe or unsupported option), the driver retries those
+items once with legacy `--from-ir`.
+
 Memory admission (multi-source parallel path): tool processes reserve memory
 from a pool derived from available commit memory at 70 percent minus a 512 MB
 cushion; the limit is re-clamped at each acquisition against current free
@@ -139,6 +151,8 @@ VALUE_OPTIONS = {
     "--work-dir",
     "--jobs",
     "--gpu-batch-size",
+    "--from-ir-batch-max",
+    "--from-ir-batch-wait-ms",
     "--max-gpu-c-bytes",
     "--max-gpu-preprocessed-bytes",
     "--steal-min-bytes",
@@ -270,6 +284,8 @@ def parse_driver_args(argv):
         "guard": True,
         "jobs": 1,
         "gpu_batch_size": 64,
+        "from_ir_batch_max": 8,
+        "from_ir_batch_wait_ms": 0,
         "max_gpu_c_bytes": 0,
         "max_gpu_preprocessed_bytes": 0,
         "work_steal": False,
@@ -319,6 +335,12 @@ def parse_driver_args(argv):
                     opts["gpu_batch_size"] = max(1, int(value))
                 except ValueError:
                     raise DriverError("option %s needs an integer, got %r" % (arg, value))
+            elif arg in ("--from-ir-batch-max", "--from-ir-batch-wait-ms"):
+                try:
+                    number = max(0, int(value))
+                except ValueError:
+                    raise DriverError("option %s needs an integer, got %r" % (arg, value))
+                opts[arg[2:].replace("-", "_")] = number
             elif arg == "--max-gpu-c-bytes":
                 try:
                     opts["max_gpu_c_bytes"] = max(0, int(value))
@@ -2567,6 +2589,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
 
     jobs = max(1, int(opts.get("jobs", 1)))
     batch_limit = max(1, int(opts.get("gpu_batch_size", 64)))
+    from_ir_batch_max = max(0, int(opts.get("from_ir_batch_max", 8)))
+    from_ir_batch_wait_ms = max(0, int(opts.get("from_ir_batch_wait_ms", 0)))
     state_file = resolve_state_file(opts)
     tmp_root = opts.get("work_dir") or tempfile.gettempdir()
     os.makedirs(tmp_root, exist_ok=True)
@@ -3488,6 +3512,148 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             process_batch_group(remaining[mid:])
             return
 
+    def from_ir_batch_paths_safe(items):
+        for it in items:
+            for key in ("bundle", "gpu_obj"):
+                path = it.get(key) or ""
+                if not path or any(ch in path for ch in ("\t", "\r", "\n")):
+                    return False
+        return True
+
+    def unescape_from_ir_status_field(text):
+        out = []
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if ch == "\\" and i + 1 < len(text):
+                nxt = text[i + 1]
+                if nxt == "\\":
+                    out.append("\\")
+                    i += 2
+                    continue
+                if nxt == "t":
+                    out.append("\t")
+                    i += 2
+                    continue
+                if nxt == "r":
+                    out.append("\r")
+                    i += 2
+                    continue
+                if nxt == "n":
+                    out.append("\n")
+                    i += 2
+                    continue
+                out.append("\\")
+                out.append(nxt)
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def write_from_ir_manifest(manifest, items):
+        lines = ["GXIRLIST1"]
+        for idx, it in enumerate(items):
+            lines.append("%d\t%s\t%s" % (idx, it["gpu_obj"], it["bundle"]))
+        pathlib.Path(manifest).write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+    def parse_from_ir_status(status_path, count):
+        statuses = {}
+        try:
+            text = pathlib.Path(status_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return statuses
+        for raw_line in text.split("\n"):
+            line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+            if not line:
+                continue
+            parts = line.split("\t", 3)
+            if len(parts) != 4:
+                continue
+            idx_text, kind, ms_text, payload = parts
+            if not idx_text or not all("0" <= c <= "9" for c in idx_text):
+                continue
+            if ms_text and not all("0" <= c <= "9" for c in ms_text):
+                continue
+            idx = int(idx_text)
+            if idx >= count or idx in statuses:
+                continue
+            if kind not in ("ok", "fail"):
+                continue
+            elapsed_ms = int(ms_text) if ms_text else None
+            statuses[idx] = (kind, elapsed_ms, payload)
+        return statuses
+
+    def fail_from_ir_batch_item(item, reason, log, gpu_s):
+        reason = reason or "gpu2exe_failed"
+        if item.get("used_gpu_front") and not item.get("cpu_c_tried"):
+            item["cpu_c_tried"] = True
+            item["record"]["front_fallback"] = reason
+            item["gpu2exe_seconds"] = item.get("gpu2exe_seconds", 0.0) + gpu_s
+            submit_cpu(run_cpu_c_front_worker, item, reason, log)
+            finish_gpu_only(item)
+        else:
+            fail_gpu_item_submit(item, reason, log, gpu_s)
+
+    def process_from_ir_batch(items):
+        if not items:
+            return
+        if len(items) < 2 or from_ir_batch_max <= 1 or not from_ir_batch_paths_safe(items):
+            for it in items:
+                if not it.get("_gpu_done"):
+                    process_from_ir_item(it)
+            return
+        d = os.path.join(batch_root, "ir%04d" % seq[0])
+        seq[0] += 1
+        os.makedirs(d, exist_ok=True)
+        manifest = os.path.join(d, "from_ir_list.tsv")
+        status_path = os.path.join(d, "from_ir_status.tsv")
+        try:
+            write_from_ir_manifest(manifest, items)
+            cmd = tool_command(gpu_path) + [
+                "-c", "--from-ir-list", manifest, "--from-ir-status", status_path,
+            ]
+            with memory_slot(GPU_WORK_RESERVE_MB):
+                result = run_gpu_tool(gpu_path, cmd, opts["gpu_timeout"], opts, env)
+            whole_s = round(result["seconds"], 3)
+            statuses = parse_from_ir_status(status_path, len(items))
+            if not statuses and not result["timed_out"] and result["rc"] != 0:
+                for it in items:
+                    if not it.get("_gpu_done"):
+                        process_from_ir_item(it)
+                return
+            for i, it in enumerate(items):
+                if it.get("_gpu_done"):
+                    continue
+                if i in statuses:
+                    kind, elapsed_ms, payload = statuses[i]
+                    item_s = (round(elapsed_ms / 1000.0, 3)
+                              if elapsed_ms is not None else whole_s)
+                    if kind == "ok":
+                        ok, reason_empty, _ = coff_check(it["gpu_obj"])
+                        if ok:
+                            success_gpu_item(it, it["gpu_obj"], item_s)
+                        else:
+                            fail_from_ir_batch_item(it, reason_empty or "gpu2exe_failed",
+                                                    result["log"], item_s)
+                    else:
+                        message = unescape_from_ir_status_field(payload)
+                        fake = {"rc": 1, "log": message, "timed_out": False}
+                        reason, log = classify_gpu_failure(fake, it["gpu_obj"])
+                        fail_from_ir_batch_item(it, reason or "gpu2exe_failed",
+                                                log or message, item_s)
+                else:
+                    if result["timed_out"]:
+                        fail_from_ir_batch_item(it, "gpu2exe_timeout", result["log"], whole_s)
+                    elif result["rc"] != 0:
+                        reason, log = classify_gpu_failure(result, it["gpu_obj"])
+                        fail_from_ir_batch_item(it, reason or "gpu2exe_failed",
+                                                log or result["log"], whole_s)
+                    else:
+                        fail_from_ir_batch_item(it, "gpu2exe_failed", result["log"], whole_s)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def process_from_ir_item(item):
         cmd = tool_command(gpu_path) + [
             "-c", "--from-ir", item["bundle"], "-o", item["gpu_obj"],
@@ -3509,21 +3675,32 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
             success_gpu_item(item, item["gpu_obj"], gpu_s)
 
     def dispatch_gpu_items(items):
-        groups = []
+        from_ir_items = []
         batch_groups = {}
         for it in items:
             if it.get("mode") == "from_ir":
-                groups.append(it)
+                from_ir_items.append(it)
             else:
                 key = tuple(it.get("extra_flags", ()))
                 batch_groups.setdefault(key, []).append(it)
-        for it in groups:
+        chunks = []
+        if from_ir_items:
+            if len(from_ir_items) >= 2 and from_ir_batch_max > 1:
+                for start in range(0, len(from_ir_items), from_ir_batch_max):
+                    chunks.append(from_ir_items[start:start + from_ir_batch_max])
+            else:
+                chunks = [[it] for it in from_ir_items]
+        for chunk in chunks:
             try:
-                process_from_ir_item(it)
+                if len(chunk) >= 2:
+                    process_from_ir_batch(chunk)
+                else:
+                    process_from_ir_item(chunk[0])
             except Exception:
                 traceback.print_exc()
-                if not it.get("_gpu_done"):
-                    fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0)
+                for it in chunk:
+                    if not it.get("_gpu_done"):
+                        fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0)
         for group in batch_groups.values():
             try:
                 process_batch_group(group)
@@ -3533,6 +3710,21 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     if not it.get("_gpu_done"):
                         fail_gpu_item_submit(it, "gpu2exe_failed", "", 0.0)
 
+    def wait_for_from_ir_batch_locked():
+        if from_ir_batch_wait_ms <= 0 or from_ir_batch_max <= 1:
+            return
+        deadline = time.perf_counter() + from_ir_batch_wait_ms / 1000.0
+        while not state["stop"]:
+            ir_count = sum(1 for it in gpu_queue if it.get("mode") == "from_ir")
+            if ir_count == 0 or ir_count >= from_ir_batch_max:
+                return
+            if state["cpu"] <= 0:
+                return
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return
+            cond.wait(remaining)
+
     def gpu_worker_loop():
         while True:
             with cond:
@@ -3540,6 +3732,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     cond.wait()
                 if not gpu_queue and state["stop"]:
                     return
+                wait_for_from_ir_batch_locked()
                 items = list(gpu_queue)
                 gpu_queue.clear()
             dispatch_gpu_items(items)
@@ -3555,7 +3748,16 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
         if not eligible:
             eligible = list(gpu_queue)
         seed = eligible[0]
-        if seed.get("mode") == "from_ir" or not seed.get("batchable", True):
+        if seed.get("mode") == "from_ir":
+            chunk = [seed]
+            if from_ir_batch_max > 1:
+                for it in eligible:
+                    if it is seed or it.get("mode") != "from_ir":
+                        continue
+                    chunk.append(it)
+                    if len(chunk) >= from_ir_batch_max:
+                        break
+        elif not seed.get("batchable", True):
             chunk = [seed]
         else:
             flags = tuple(seed.get("extra_flags", ()))
@@ -3600,6 +3802,7 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
                     if state["stop"]:
                         return
                     continue
+                wait_for_from_ir_batch_locked()
                 chunk = claim_gpu_chunk(prefer_nonsteal=True)
             if not chunk:
                 continue

@@ -20,7 +20,8 @@ static const char* kValueOptions[] = {
     "--cpu-o2-list", "--front", "--front-gpu", "--gpu2exe", "--cl",
     "--state-file", "--timeout", "--preprocess-timeout", "--front-timeout",
     "--gpu-timeout", "--cl-timeout", "--work-dir", "--obj-cache-dir", "--jobs",
-    "--gpu-batch-size", "--max-gpu-c-bytes", "--max-gpu-preprocessed-bytes",
+    "--gpu-batch-size", "--from-ir-batch-max", "--from-ir-batch-wait-ms",
+    "--max-gpu-c-bytes", "--max-gpu-preprocessed-bytes",
     "--steal-min-bytes", "--obj-cache-limit-mb", "--obj-cache-limit-bytes",
 };
 
@@ -279,7 +280,8 @@ std::pair<Options, std::vector<std::string>> parse_driver_args(
                 if (arg == "--jobs") opts.jobs = clamped;
                 else opts.gpu_batch_size = clamped;
             } else if (arg == "--max-gpu-c-bytes" || arg == "--max-gpu-preprocessed-bytes" ||
-                       arg == "--steal-min-bytes") {
+                       arg == "--steal-min-bytes" || arg == "--from-ir-batch-max" ||
+                       arg == "--from-ir-batch-wait-ms") {
                 bool ok = false;
                 int v = parse_python_int(value, ok);
                 if (!ok) {
@@ -289,7 +291,9 @@ std::pair<Options, std::vector<std::string>> parse_driver_args(
                 long long clamped = v < 0 ? 0 : static_cast<long long>(v);
                 if (arg == "--max-gpu-c-bytes") opts.max_gpu_c_bytes = clamped;
                 else if (arg == "--max-gpu-preprocessed-bytes") opts.max_gpu_preprocessed_bytes = clamped;
-                else opts.steal_min_bytes = clamped;
+                else if (arg == "--steal-min-bytes") opts.steal_min_bytes = clamped;
+                else if (arg == "--from-ir-batch-max") opts.from_ir_batch_max = static_cast<int>(clamped);
+                else opts.from_ir_batch_wait_ms = static_cast<int>(clamped);
             } else if (arg == "--obj-cache-limit-mb" || arg == "--obj-cache-limit-bytes") {
                 bool ok = false;
                 double v = parse_python_float(value, ok);

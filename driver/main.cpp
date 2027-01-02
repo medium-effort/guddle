@@ -21,6 +21,7 @@ static void print_help() {
         "Accepts cl.exe-style arguments plus driver options:\n"
         "  --front PATH --front-gpu PATH --gpu2exe PATH --cl PATH\n"
         "  --state-file PATH --work-dir PATH --jobs N --gpu-batch-size N\n"
+        "  --from-ir-batch-max N --from-ir-batch-wait-ms MS\n"
         "  --fallback-msvc --strict --no-fallback --direct-ir --gpu-front\n"
         "  --cpu-o2-list NAMES --no-default-cpu-o2 --max-gpu-c-bytes N\n"
         "  --max-gpu-preprocessed-bytes N --work-steal --cpu-steal --pch\n"
