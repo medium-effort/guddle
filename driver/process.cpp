@@ -669,10 +669,12 @@ struct FrontServerConfig {
     size_t workers = 3;
     unsigned long long idle_ms = 30000;
     size_t mem_mb = 2048;
+    size_t cache_mb = 0; // per-worker share of the total snapshot cache budget
     unsigned long long max_requests = 256;
     std::string key() const {
         return std::to_string(workers) + "|" + std::to_string(idle_ms) + "|" +
-               std::to_string(mem_mb) + "|" + std::to_string(max_requests);
+               std::to_string(mem_mb) + "|" + std::to_string(cache_mb) + "|" +
+               std::to_string(max_requests);
     }
 };
 
@@ -690,6 +692,11 @@ FrontServerConfig front_server_config() {
     if (mem < 1) mem = 64;
     if (mem > 65536) mem = 65536;
     cfg.mem_mb = static_cast<size_t>(mem);
+    // The snapshot cache budget is shared across the pool instead of giving
+    // every worker its own mem_mb/4 share.
+    const long long total_cache_mb = std::max<long long>(16, mem / 4);
+    cfg.cache_mb = static_cast<size_t>(
+        std::max<long long>(1, total_cache_mb / static_cast<long long>(cfg.workers)));
     long long max_req = tool_env::get_int(tool_env::EnvVar::FRONT_SERVER_MAX_REQUESTS);
     if (max_req < 1) max_req = 1;
     if (max_req > 1000000) max_req = 1000000;
@@ -914,6 +921,8 @@ private:
             std::to_string(cfg.idle_ms),
             "--mem-mb",
             std::to_string(cfg.mem_mb),
+            "--cache-mb",
+            std::to_string(cfg.cache_mb),
             "--max-requests",
             std::to_string(cfg.max_requests),
         };
@@ -1091,6 +1100,17 @@ bool front_worker_eligible(const std::string& front_path, const std::vector<std:
 
 bool front_server_enabled() {
     return tool_env::get_bool(tool_env::EnvVar::FRONT_SERVER);
+}
+
+long long front_server_reserved_mb() {
+    if (!front_server_enabled()) return 0;
+    const FrontServerConfig cfg = front_server_config();
+    const long long total_cache_mb =
+        static_cast<long long>(cfg.cache_mb) * static_cast<long long>(cfg.workers);
+    const long long scratch_per_worker =
+        std::min<long long>(static_cast<long long>(cfg.mem_mb), 256);
+    return total_cache_mb +
+           scratch_per_worker * static_cast<long long>(cfg.workers);
 }
 
 RunResult run_front_cpu_tool(const std::string& front_path, const std::vector<std::string>& cmd,

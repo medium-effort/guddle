@@ -44,6 +44,7 @@ enum Status : u32 {
 struct WorkerConfig {
     unsigned long long idle_ms = 30000;
     size_t mem_limit_bytes = 2048ull * 1024ull * 1024ull;
+    size_t cache_limit_bytes = 0; // 0 derives mem_limit_bytes / 4
     unsigned long max_requests = 256;
 };
 
@@ -221,8 +222,9 @@ struct CapturePipe {
 };
 
 static int execute_request(const Request& req, const WorkerConfig& cfg, ResidentPchCache& cache,
-                           u32& status) {
+                           FrontArena& arena, u32& status) {
     status = (u32)kOk;
+    arena.reset();
     bool have_old_cwd = false;
     std::wstring old_cwd;
     if (!req.cwd.empty()) {
@@ -239,7 +241,6 @@ static int execute_request(const Request& req, const WorkerConfig& cfg, Resident
         if (!wcwd.empty()) SetCurrentDirectoryW(wcwd.c_str());
     }
 
-    FrontArena arena(cfg.mem_limit_bytes);
     Front f{};
     f.m.cpu = true;
     f.m.arena = &arena;
@@ -256,6 +257,8 @@ static int execute_request(const Request& req, const WorkerConfig& cfg, Resident
     try {
         const double entry_ms = front_profile_clock_ms();
         rc = run_front_main(f, (int)av.size(), av.data(), entry_ms);
+        f.prof.arena_capacity_bytes = static_cast<unsigned long long>(arena.capacity());
+        f.prof.arena_peak_bytes = static_cast<unsigned long long>(arena.peak_used);
         f.prof.emit(rc);
     } catch (const std::bad_alloc&) {
         status = (u32)kMemoryLimit;
@@ -273,7 +276,8 @@ static int execute_request(const Request& req, const WorkerConfig& cfg, Resident
         std::fprintf(stderr, "front-worker: internal error\n");
         std::fflush(stderr);
     }
-    arena.clear();
+    arena.reset();
+    arena.trim_to(cfg.mem_limit_bytes);
     if (have_old_cwd) SetCurrentDirectoryW(old_cwd.c_str());
     return rc;
 }
@@ -288,6 +292,10 @@ static bool parse_config(int ac, char** av, WorkerConfig& cfg) {
             const long long v = std::strtoll(av[++i], nullptr, 10);
             if (v <= 0 || v > 65536) return false;
             cfg.mem_limit_bytes = (size_t)v * 1024ull * 1024ull;
+        } else if (!std::strcmp(av[i], "--cache-mb") && i + 1 < ac) {
+            const long long v = std::strtoll(av[++i], nullptr, 10);
+            if (v <= 0 || v > 65536) return false;
+            cfg.cache_limit_bytes = (size_t)v * 1024ull * 1024ull;
         } else if (!std::strcmp(av[i], "--max-requests") && i + 1 < ac) {
             const long long v = std::strtoll(av[++i], nullptr, 10);
             if (v <= 0) return false;
@@ -295,6 +303,9 @@ static bool parse_config(int ac, char** av, WorkerConfig& cfg) {
         } else {
             return false;
         }
+    }
+    if (cfg.cache_limit_bytes == 0) {
+        cfg.cache_limit_bytes = std::max<size_t>(cfg.mem_limit_bytes / 4, 1u);
     }
     return true;
 }
@@ -331,7 +342,8 @@ static int run_worker(WorkerConfig cfg) {
     }
 
     ResidentPchCache cache;
-    cache.configure(std::max<size_t>(cfg.mem_limit_bytes / 4, 1u));
+    cache.configure(std::max<size_t>(cfg.cache_limit_bytes, 1u));
+    FrontArena arena(cfg.mem_limit_bytes);
 
     unsigned long served = 0;
     int exit_rc = 0;
@@ -413,7 +425,7 @@ static int run_worker(WorkerConfig cfg) {
         err_cap.write_fd = -1;
 
         u32 status = (u32)kOk;
-        const int rc = execute_request(req, cfg, cache, status);
+        const int rc = execute_request(req, cfg, cache, arena, status);
 
         std::fflush(stdout);
         std::fflush(stderr);
@@ -434,6 +446,8 @@ static int run_worker(WorkerConfig cfg) {
         served++;
         if (cfg.max_requests && served >= cfg.max_requests) break;
     }
+    arena.clear();
+    cache.clear();
     if (nul_fd >= 0) _close(nul_fd);
     CloseHandle(h_in);
     CloseHandle(h_out);
@@ -448,7 +462,7 @@ static int run_front_worker_main(int ac, char** av, double entry_ms) {
     if (!front_worker::parse_config(ac, av, cfg)) {
         std::fprintf(stderr,
                      "front-worker: usage: front.cpu.exe --front-worker [--idle-ms N] "
-                     "[--mem-mb N] [--max-requests N]\n");
+                     "[--mem-mb N] [--cache-mb N] [--max-requests N]\n");
         return 2;
     }
     return front_worker::run_worker(cfg);

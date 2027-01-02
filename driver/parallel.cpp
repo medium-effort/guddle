@@ -205,7 +205,10 @@ long long available_memory_mb() {
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx(&status)) return -1;
     unsigned long long avail = std::min(status.ullAvailPhys, status.ullAvailPageFile);
-    return static_cast<long long>(avail / (1024ULL * 1024ULL));
+    long long mb = static_cast<long long>(avail / (1024ULL * 1024ULL));
+    const long long reserved = front_server_reserved_mb();
+    if (reserved > 0) mb = mb > reserved ? mb - reserved : 0;
+    return mb;
 }
 
 std::string driver_gpu_stem(const std::string& path) {

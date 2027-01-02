@@ -376,7 +376,7 @@ inline constexpr VarInfo kVarInfos[] = {
     {Var::FRONT_SERVER, "FRONT_SERVER", "bool", "client", true, "false", true, false, kLegacy_FRONT_SERVER, 1, "Enable the resident CPU front worker pool with fail-open one-shot fallback."},
     {Var::FRONT_SERVER_WORKERS, "FRONT_SERVER_WORKERS", "int", "startup", true, "3", false, false, kLegacy_FRONT_SERVER_WORKERS, 1, "Maximum resident CPU front workers per driver process."},
     {Var::FRONT_SERVER_IDLE_MS, "FRONT_SERVER_IDLE_MS", "int", "startup", true, "30000", false, false, kLegacy_FRONT_SERVER_IDLE_MS, 1, "Resident CPU front worker idle timeout in milliseconds."},
-    {Var::FRONT_SERVER_MEM_MB, "FRONT_SERVER_MEM_MB", "int", "startup", true, "2048", false, false, kLegacy_FRONT_SERVER_MEM_MB, 1, "Resident CPU front worker per-request memory limit in megabytes."},
+    {Var::FRONT_SERVER_MEM_MB, "FRONT_SERVER_MEM_MB", "int", "startup", true, "2048", false, false, kLegacy_FRONT_SERVER_MEM_MB, 1, "Resident CPU front worker per-request memory limit in megabytes; total snapshot cache budget across workers is derived as mem_mb/4."},
     {Var::FRONT_SERVER_MAX_REQUESTS, "FRONT_SERVER_MAX_REQUESTS", "int", "startup", true, "256", false, false, kLegacy_FRONT_SERVER_MAX_REQUESTS, 1, "Resident CPU front worker request count before recycling."},
     {Var::SCCACHE, "SCCACHE", "string", "startup", false, nullptr, false, false, kLegacy_SCCACHE, 1, "Optional sccache wrapper enable flag or executable path."},
     {Var::VERSION, "VERSION", "string", "startup", false, nullptr, false, false, kLegacy_VERSION, 1, "Build version string override."},

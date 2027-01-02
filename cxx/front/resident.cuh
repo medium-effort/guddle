@@ -420,7 +420,7 @@ inline bool pch_use_resident(Front& f, ResidentPchCache& cache, const char* pch_
     if (token_cap64 > (u64)UINT32_MAX) { fprintf(stderr, "PCH: token buffer size overflow\n"); return false; }
     const u32 token_cap = (u32)token_cap64;
     timer = f.prof.begin();
-    f.h.tok = f.m.alloc<Tok>(token_cap);
+    f.h.tok = f.m.alloc_uninit<Tok>(token_cap);
     for (u32 i = 0; i < h.saved_ntok; i++) {
         Tok t = snap->pref_tok[i];
         const u64 toff = (u64)prefix_at32 + (u64)t.off;

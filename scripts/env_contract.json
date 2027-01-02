@@ -504,7 +504,7 @@
       "legacy": [
         "GPU2EXE_FRONT_SERVER_MEM_MB"
       ],
-      "doc": "Resident CPU front worker per-request memory limit in megabytes."
+      "doc": "Resident CPU front worker per-request memory limit in megabytes; total snapshot cache budget across workers is derived as mem_mb/4."
     },
     "FRONT_SERVER_MAX_REQUESTS": {
       "type": "int",

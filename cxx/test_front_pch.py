@@ -64,8 +64,8 @@ def run(args, timeout=120, env=None):
     return p.returncode, time.perf_counter() - t0, p.stdout, p.stderr
 
 
-def start_front_worker(args, cwd):
-    return subprocess.Popen([str(FRONT), "--front-worker"] + args, cwd=str(cwd),
+def start_front_worker(args, cwd, env=None):
+    return subprocess.Popen([str(FRONT), "--front-worker"] + args, cwd=str(cwd), env=env,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -566,12 +566,13 @@ def main():
         # Resident worker loop: reuse one worker across several TUs, compare
         # each request against one-shot output/exit/stdout/stderr, and ensure
         # the request-count limit exits cleanly.
-        worker = start_front_worker(["--idle-ms", "60000", "--mem-mb", "2048", "--max-requests", "4"], work)
+        worker = start_front_worker(["--idle-ms", "60000", "--mem-mb", "2048", "--max-requests", "5"], work)
         try:
             requests = (
                 ("pch_a", ["--cpu", "--all", "--use-pch", str(pch), str(full_a), str(work / "wk1.c")]),
                 ("suffix_b", ["--cpu", "--all", "--use-pch", str(pch), str(suffix_b), str(work / "wk2.c")]),
                 ("missing", ["--cpu", str(work / "wk_missing.i"), str(work / "wk_missing.c")]),
+                ("plain", ["--cpu", "--all", str(full_a), str(work / "wk_plain.c")]),
                 ("pch_a_again", ["--cpu", "--all", "--use-pch", str(pch), str(full_a), str(work / "wk3.c")]),
             )
             for label, wargs in requests:
@@ -670,6 +671,69 @@ def main():
             if mem_worker.poll() is None:
                 mem_worker.kill()
                 mem_worker.wait(timeout=5)
+
+        # Persistent arena reuse: repeated identical PCH TUs must reuse chunks,
+        # keep arena high-water bounded, and stabilize working set/page faults.
+        stable_trace = work / "worker_mem_trace.log"
+        stable_env = dict(os.environ)
+        stable_env["GPU2EXE_FRONT_PROFILE"] = "1"
+        stable_env["GPU2EXE_FRONT_PROFILE_FILE"] = str(stable_trace)
+        stable_worker = start_front_worker(
+            ["--idle-ms", "60000", "--mem-mb", "2048", "--cache-mb", "512", "--max-requests", "4"],
+            work, env=stable_env)
+        try:
+            first_bytes = None
+            for i in range(4):
+                out_c = work / ("mem_stable_%d.c" % i)
+                wargs = ["--cpu", "--all", "--use-pch", str(pch), str(full_a), str(out_c)]
+                rw, status, ow, ew = front_worker_call(stable_worker, work, wargs)
+                if rw != 0 or status != 0 or not out_c.is_file():
+                    print("FAIL resident arena stability request %d: rc=%d status=%d err=%r" % (
+                        i, rw, status, ew[:200]))
+                    return 1
+                data = out_c.read_bytes()
+                if first_bytes is None:
+                    first_bytes = data
+                elif data != first_bytes:
+                    print("FAIL resident arena stability output changed on request %d" % i)
+                    return 1
+            proc_rc = stable_worker.wait(timeout=15)
+            if proc_rc != 0:
+                print("FAIL resident arena stability worker exit rc=%d" % proc_rc)
+                return 1
+            if not stable_trace.is_file():
+                print("FAIL resident arena stability trace missing")
+                return 1
+            rows = [dict(re.findall(r"(\w+)=([^\s]+)", ln))
+                    for ln in stable_trace.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if ln.startswith("[front-profile]")]
+            if len(rows) != 4:
+                print("FAIL resident arena stability trace rows=%d" % len(rows))
+                return 1
+            caps = [int(r.get("arena_capacity_bytes", 0)) for r in rows]
+            peaks = [int(r.get("arena_peak_bytes", 0)) for r in rows]
+            ws = [int(r.get("working_set_end_kb", 0)) for r in rows]
+            pfs = [int(r.get("page_faults_total", 0)) for r in rows]
+            if min(caps) <= 0 or min(peaks) <= 0:
+                print("FAIL resident arena stats missing: caps=%s peaks=%s" % (caps, peaks))
+                return 1
+            if max(caps[1:]) > caps[1] + 8 * 1024 * 1024:
+                print("FAIL resident arena capacity grew across repeated TUs: %s" % caps)
+                return 1
+            if max(peaks) > 2048 * 1024 * 1024 or max(peaks[1:]) > peaks[1] + 4 * 1024 * 1024:
+                print("FAIL resident arena peak grew or exceeded cap: %s" % peaks)
+                return 1
+            if max(ws[1:]) > ws[1] + 65536:
+                print("FAIL resident worker working set grew across repeated TUs: %s KB" % ws)
+                return 1
+            if max(pfs[1:]) > max(pfs[0], 25000):
+                print("FAIL resident worker page faults did not stabilize: %s" % pfs)
+                return 1
+            print("ok    resident arena reuse and memory stability")
+        finally:
+            if stable_worker.poll() is None:
+                stable_worker.kill()
+                stable_worker.wait(timeout=5)
 
         # Timing: normal full-prefix compile vs PCH-assisted compile, median of 5 warm runs.
         base_t, pch_t = [], []

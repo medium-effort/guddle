@@ -29,7 +29,7 @@ template <class F> __global__ void k_run(F f, u32 from, u32 n) { const u32 i = f
 struct Machine { // memory and parallel loops on either processor
     bool cpu; int order = 0; // order in which the CPU runs the pieces: 1 is backwards, 2 is mixed. No order may change the result, since the GPU has none.
 #ifndef __CUDA_ARCH__
-    FrontArena* arena = nullptr; // resident worker: per-request blocks freed after each request
+    FrontArena* arena = nullptr; // resident worker: persistent chunked scratch, reset per request
 #endif
     template <class T> T* alloc(size_t n, int fill = 0) const {
         void* p = nullptr; const size_t b = n * sizeof(T) + 16;
@@ -45,6 +45,20 @@ struct Machine { // memory and parallel loops on either processor
         }
 #endif
         p = fill ? malloc(b) : calloc(1, b); if (!p) { fprintf(stderr, "out of memory\n"); exit(9); } if (fill) memset(p, fill, b); return (T*)p;
+    }
+    // Append-only record arrays may skip zeroing in the resident arena when the
+    // caller overwrites every field before reading. One-shot/GPU paths keep the
+    // original zeroed allocation semantics.
+    template <class T> T* alloc_uninit(size_t n) const {
+#ifndef __CUDA_ARCH__
+        if (cpu && arena) {
+            const size_t b = n * sizeof(T) + 16;
+            void* p = arena->alloc(b, false);
+            if (!p) { fprintf(stderr, "out of memory\n"); fflush(stderr); throw std::bad_alloc(); }
+            return (T*)p;
+        }
+#endif
+        return alloc<T>(n, 0);
     }
     template <class T> void put(T* to, const T* from, size_t n) const {
 #ifdef __CUDACC__
@@ -233,8 +247,11 @@ struct Front {
         h.nsrc = nsrc; if (text.size() == nsrc) text.append(16, '\0'); const u32 u = h.nsrc / 16 + 4096;
         h.cap_ent = h.cap_tpar = h.cap_par = u; h.cap_type = 4 * u + 65536; h.cap_list = 16 * u; h.cap_inst = u; u32 s = 1 << 18; while (s < h.cap_type * 2) s *= 2; h.mask = s - 1; h.stack = stack ? stack : m.cpu ? 4 * STACK : STACK; h.cap_memo = s / 2 + 100000; // room for every thread to add one more after the table is half full
         char* src = m.alloc<char>(text.size()); m.put(src, text.data(), text.size()); h.src = src;
-        h.ent = m.alloc<Ent>(h.cap_ent); h.tpar = m.alloc<TPar>(h.cap_tpar); h.par = m.alloc<Par>(h.cap_par); h.names = m.alloc<u32>(s);
-        h.type = m.alloc<Type>(h.cap_type); h.memo = m.alloc<Memo>(h.cap_memo); h.memos = m.alloc<u32>(s); h.sel = m.alloc<u32>(h.cap_type); h.selargs = m.alloc<u32>(h.cap_type); h.types = m.alloc<u32>(s); h.list = m.alloc<u32>(h.cap_list); h.lists = m.alloc<u32>(s); h.inst = m.alloc<Inst>(h.cap_inst); h.cap_node = m.cpu ? 1u << 24 : 1u << 23; h.node = m.alloc<Node>(h.cap_node); h.insts = m.alloc<u32>(s);
+        // Append-only record arrays are fully written before read; hash tables,
+        // counters, room scratch and selection arrays stay zero-initialized.
+        h.ent = m.alloc_uninit<Ent>(h.cap_ent); h.tpar = m.alloc_uninit<TPar>(h.cap_tpar); h.par = m.alloc_uninit<Par>(h.cap_par); h.names = m.alloc<u32>(s);
+        h.type = m.alloc_uninit<Type>(h.cap_type); h.memo = m.alloc_uninit<Memo>(h.cap_memo); h.memos = m.alloc<u32>(s); h.sel = m.alloc<u32>(h.cap_type); h.selargs = m.alloc<u32>(h.cap_type); h.types = m.alloc<u32>(s); h.list = m.alloc_uninit<u32>(h.cap_list); h.lists = m.alloc<u32>(s); h.inst = m.alloc_uninit<Inst>(h.cap_inst); h.cap_node = m.cpu ? 1u << 24 : 1u << 23; h.node = m.alloc_uninit<Node>(h.cap_node); h.insts = m.alloc<u32>(s);
+        memset(h.type, 0, sizeof(Type)); memset(h.memo, 0, sizeof(Memo)); memset(h.list, 0, sizeof(u32)); memset(h.inst, 0, sizeof(Inst)); memset(h.node, 0, sizeof(Node));
         h.rooms = m.cpu ? 1 : ROOMS; h.room_size = m.cpu ? 4 * ROOM : ROOM; h.room = m.alloc<char>((size_t)h.rooms * h.room_size);
         h.cnt = m.alloc<u32>(C_N); d = m.alloc<Db>(1); m.put(d, &h, 1);
     }
@@ -283,7 +300,7 @@ struct Front {
             Lexer x; x.D = d; auto norm = [&](LexState& s, u32 i) { if (s.pos < start[i]) s.pos = start[i]; if (s.end != s.pos) s.end = ~0u; };
             LexState st{ start[0], ~0u, 0, 0, 0, 0, 0, 0, 0 }; u32 total = 0;
             for (u32 i = 0; i < n; i++) { norm(st, i); LexState o; total += x.piece(st, start[i + 1], o, 0, false); st = o; }
-            const u32 k = total + 1; h.ntok = k; h.cap_tok = k + 1; h.tok = m.alloc<Tok>(h.cap_tok); m.put(d, &h, 1);
+            const u32 k = total + 1; h.ntok = k; h.cap_tok = k + 1; h.tok = m.alloc_uninit<Tok>(h.cap_tok); m.put(d, &h, 1);
             Tok z{}; z.kind = T_EOF; m.put(h.tok, &z, 1); z.off = h.nsrc; m.put(h.tok + k, &z, 1);
             st = LexState{ start[0], ~0u, 0, 0, 0, 0, 0, 0, 0 }; u32 at = 1;
             for (u32 i = 0; i < n; i++) { norm(st, i); LexState o; at += x.piece(st, start[i + 1], o, at, true); st = o; }
@@ -302,7 +319,7 @@ struct Front {
             m.put(dout, out.data(), n); m.put(dc, cnt.data(), n);
         }
         u32 k = 1; for (u32 i = 0; i < n; i++) { const u32 c = cnt[i]; cnt[i] = k; k += c; } m.put(dc, cnt.data(), n); m.put(di, in.data(), n); // token 0 is unused, so 0 can mean "none"
-        h.ntok = k; h.cap_tok = k + 1; h.tok = m.alloc<Tok>(h.cap_tok); m.put(d, &h, 1); Tok z{}; z.kind = T_EOF; m.put(h.tok, &z, 1); z.off = h.nsrc; m.put(h.tok + k, &z, 1); m.each(n, LexJob{ d, dw, ds, di, dout, dc, true }, ~31u, true);
+        h.ntok = k; h.cap_tok = k + 1; h.tok = m.alloc_uninit<Tok>(h.cap_tok); m.put(d, &h, 1); Tok z{}; z.kind = T_EOF; m.put(h.tok, &z, 1); z.off = h.nsrc; m.put(h.tok + k, &z, 1); m.each(n, LexJob{ d, dw, ds, di, dout, dc, true }, ~31u, true);
         return brackets();
     }
     bool brackets() {

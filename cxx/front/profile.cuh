@@ -99,6 +99,8 @@ struct FrontProfile {
     unsigned long long source_bytes = 0;
     unsigned long long token_count = 0;
     unsigned long long entity_count = 0;
+    unsigned long long arena_capacity_bytes = 0;
+    unsigned long long arena_peak_bytes = 0;
     int pch_used = 0;
 
     FrontMemSnapshot mem_start{};
@@ -170,7 +172,8 @@ struct FrontProfile {
             "source_bytes=%llu tokens=%llu entities=%llu "
             "page_faults_total=%llu page_faults_pch=%llu page_faults_compile=%llu "
             "page_faults_other=%llu working_set_start_kb=%llu working_set_pch_kb=%llu "
-            "working_set_compile_kb=%llu working_set_end_kb=%llu peak_working_set_kb=%llu",
+            "working_set_compile_kb=%llu working_set_end_kb=%llu peak_working_set_kb=%llu "
+            "arena_capacity_bytes=%llu arena_peak_bytes=%llu",
             front_process_id(), rc,
             mode.empty() ? "unknown" : mode.c_str(), wall_ms, startup_ms, pch_use_ms,
             pch_emit_ms, open_ms, tokens_ms, declarations_ms, ready_ms, compile_ms,
@@ -183,7 +186,7 @@ struct FrontProfile {
             entity_count, pf_total, pf_pch, pf_compile, pf_other,
             mem_start.working_set_bytes / 1024, mem_after_pch.working_set_bytes / 1024,
             mem_after_compile.working_set_bytes / 1024, mem_end.working_set_bytes / 1024,
-            mem_end.peak_working_set_bytes / 1024);
+            mem_end.peak_working_set_bytes / 1024, arena_capacity_bytes, arena_peak_bytes);
         if (n <= 0) return;
         const size_t len = static_cast<size_t>(n) < sizeof(line) ? static_cast<size_t>(n) : sizeof(line) - 1;
         if (!trace_path.empty()) {
