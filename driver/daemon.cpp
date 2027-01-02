@@ -75,9 +75,13 @@ std::map<std::string, std::optional<std::string>> snapshot_managed_env() {
 
 bool set_managed_env(const std::string& name, const std::optional<std::string>& value) {
     std::wstring wname = wide_from_utf8(name);
-    if (!value.has_value()) return SetEnvironmentVariableW(wname.c_str(), nullptr) != FALSE;
-    std::wstring wvalue = wide_from_utf8(*value);
-    return SetEnvironmentVariableW(wname.c_str(), wvalue.c_str()) != FALSE;
+    std::wstring wvalue;
+    if (value.has_value()) wvalue = wide_from_utf8(*value);
+    const wchar_t* wvalue_ptr = value.has_value() ? wvalue.c_str() : nullptr;
+    const wchar_t* wcrt_value = value.has_value() ? wvalue.c_str() : L"";
+    BOOL win_ok = SetEnvironmentVariableW(wname.c_str(), wvalue_ptr);
+    errno_t crt_ok = _wputenv_s(wname.c_str(), wcrt_value);
+    return win_ok != FALSE && crt_ok == 0;
 }
 
 std::wstring current_user_sid() {

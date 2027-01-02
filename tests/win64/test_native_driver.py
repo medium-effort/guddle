@@ -1337,6 +1337,95 @@ def main():
                    restart_g[0].stderr, restart_g[1], restart_g[2],
                    status_restart.returncode, status_restart.stderr))
 
+            # Daemon env state path must follow each client request, not stick to baseline.
+            daemon_control("--internal-daemon-stop")
+            for _ in range(100):
+                if daemon_control("--internal-daemon-status").returncode != 0:
+                    break
+                time.sleep(0.02)
+            daemon_var = tool_env.env_name("DRIVER_DAEMON")
+            state_var = tool_env.env_name("DRIVER_STATE")
+
+            def compile_pp_env_state(case, work, state_path, args, config, opts,
+                                     env_extra):
+                h.clear()
+                h.write_config(config)
+                cmd = [
+                    str(DRIVER),
+                    "--gpu2exe", str(h.tools / "gpu2exe.py"),
+                    "--front", str(h.tools / "front.py"),
+                    "--front-gpu", str(h.tools / "front_gpu.py"),
+                    "--cl", str(h.tools / "cl.py"),
+                    "--no-guard",
+                    "--work-dir", str(work),
+                ] + list(opts) + list(args)
+                proc = subprocess.run(cmd, cwd=str(case), env=h.env(env_extra),
+                                      capture_output=True, text=True, errors="replace",
+                                      timeout=60)
+                records = []
+                if state_path.is_file():
+                    records = [json.loads(ln) for ln in
+                               state_path.read_text(encoding="utf-8").splitlines()
+                               if ln.strip()]
+                return proc, h.read_log(), records
+
+            env_cold_state = case_g / "env_cold_state.jsonl"
+            env_warm1_state = case_g / "env_warm1_state.jsonl"
+            env_warm2_state = case_g / "env_warm2_state.jsonl"
+            for state_p in (env_cold_state, env_warm1_state, env_warm2_state):
+                if state_p.exists():
+                    state_p.unlink()
+            env_cold_run = compile_pp_env_state(
+                case_g, work_g, env_cold_state, args_g, cfg_g, opts_g,
+                {daemon_var: "1", state_var: str(env_cold_state)})
+            env_warm1_run = compile_pp_env_state(
+                case_g, work_g, env_warm1_state, args_g, cfg_g, opts_g,
+                {daemon_var: "1", state_var: str(env_warm1_state)})
+            env_warm2_run = compile_pp_env_state(
+                case_g, work_g, env_warm2_state, args_g, cfg_g, opts_g,
+                {daemon_var: "1", state_var: str(env_warm2_state)})
+            env_cold_after = [json.loads(ln) for ln in
+                              env_cold_state.read_text(encoding="utf-8").splitlines()
+                              if ln.strip()] if env_cold_state.is_file() else []
+            env_warm1_after = [json.loads(ln) for ln in
+                               env_warm1_state.read_text(encoding="utf-8").splitlines()
+                               if ln.strip()] if env_warm1_state.is_file() else []
+            check("daemon env state path follows client DRIVER_STATE per request",
+                  env_cold_run[0].returncode == 0 and bool(env_cold_run[2])
+                  and env_cold_run[2][-1].get("route") == "gpu_direct_ir"
+                  and env_cold_run[2][-1].get("cache_hit") is False
+                  and env_warm1_run[0].returncode == 0 and not env_warm1_run[1]
+                  and len(env_warm1_run[2]) == 1
+                  and env_warm1_run[2][-1].get("route") == "cached_obj"
+                  and env_warm1_run[2][-1].get("cache_hit") is True
+                  and env_warm2_run[0].returncode == 0 and not env_warm2_run[1]
+                  and len(env_warm2_run[2]) == 1
+                  and env_warm2_run[2][-1].get("route") == "cached_obj"
+                  and env_warm2_run[2][-1].get("cache_hit") is True
+                  and len(env_cold_after) == len(env_cold_run[2])
+                  and len(env_warm1_after) == len(env_warm1_run[2]),
+                  (env_cold_run[0].stderr, env_warm1_run[0].stderr,
+                   env_warm1_run[1], env_warm1_run[2], env_warm2_run[0].stderr,
+                   env_warm2_run[1], env_warm2_run[2],
+                   len(env_cold_after), len(env_warm1_after)))
+
+            env_baseline_run = compile_pp_env_state(
+                case_g, work_g, env_cold_state, args_g, cfg_g, opts_g,
+                {daemon_var: "1", state_var: str(env_cold_state)})
+            env_warm2_after = [json.loads(ln) for ln in
+                               env_warm2_state.read_text(encoding="utf-8").splitlines()
+                               if ln.strip()] if env_warm2_state.is_file() else []
+            check("daemon env state restores baseline path after warm request",
+                  env_baseline_run[0].returncode == 0 and not env_baseline_run[1]
+                  and len(env_baseline_run[2]) == len(env_cold_run[2]) + 1
+                  and env_baseline_run[2][-1].get("route") == "cached_obj"
+                  and env_baseline_run[2][-1].get("cache_hit") is True
+                  and env_warm2_after == env_warm2_run[2],
+                  (env_baseline_run[0].stderr, env_baseline_run[1],
+                   len(env_baseline_run[2]), len(env_cold_run[2]),
+                   env_baseline_run[2][-1] if env_baseline_run[2] else None,
+                   len(env_warm2_after), len(env_warm2_run[2])))
+
             # F3: a post-send daemon failure must not fall back in-process and duplicate commits.
             daemon_control("--internal-daemon-stop")
             for _ in range(100):
