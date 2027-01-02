@@ -175,6 +175,43 @@ def main():
                 return 1
             print("ok    leading #line input parity TU %s (%d C bytes)" % (name, real_base.stat().st_size))
 
+        # A prefix ending in a whitespace-only lexer piece stores LexState.end
+        # as the ~0u sentinel. A leading-prelude TU (prefix_at32 > 0) must
+        # preserve that sentinel instead of overflowing the offset check.
+        sentinel_header = lead_header + "\n" * 300
+        sentinel_path = work / "sentinel_header.i"
+        sentinel_pch = work / "sentinel.pch"
+        sentinel_path.write_text(sentinel_header, encoding="utf-8")
+        rc, _, out, err = run(["--cpu", "--emit-pch", str(sentinel_pch), str(sentinel_path)])
+        if rc != 0 or not sentinel_pch.is_file():
+            print("FAIL sentinel emit-pch (%d): %s %s" % (rc, out[:200], err[:200]))
+            return 1
+        sentinel_bytes = sentinel_pch.read_bytes()
+        if len(sentinel_bytes) < 144 or sentinel_bytes[140:144] != b"\xff\xff\xff\xff":
+            print("FAIL sentinel PCH fixture did not store LexState.end=~0u")
+            return 1
+        sentinel_in = work / "sentinel_in.i"
+        sentinel_base = work / "sentinel_base.c"
+        sentinel_out = work / "sentinel_out.c"
+        sentinel_in.write_text('#line 1 "sentinel.cpp"\r\n' + sentinel_header +
+                               '#line 2 "sentinel.cpp"\r\n' + lead_body_a, encoding="utf-8")
+        rc1, _, _, e1 = compile_c(sentinel_in, sentinel_base, False)
+        rc2, _, _, e2 = run(["--cpu", "--all", "--use-pch", str(sentinel_pch), str(sentinel_in), str(sentinel_out)])
+        if rc1 != 0 or rc2 != 0:
+            print("FAIL leading-prelude sentinel PCH compile: base=%d (%s) pch=%d (%s)" % (
+                rc1, e1[:160], rc2, e2[:160]))
+            return 1
+        if sentinel_base.read_bytes() != sentinel_out.read_bytes():
+            print("FAIL leading-prelude sentinel PCH output parity")
+            return 1
+        rc1, _, o1, e1 = run(["--cpu", "--tokens", str(sentinel_in)])
+        rc2, _, o2, e2 = run(["--cpu", "--use-pch", str(sentinel_pch), "--tokens", str(sentinel_in)])
+        if rc1 != 0 or rc2 != 0 or o1 != o2:
+            print("FAIL leading-prelude sentinel PCH token parity rc=%d/%d: %s / %s" % (
+                rc1, rc2, e1[:160], e2[:160]))
+            return 1
+        print("ok    leading-prelude PCH preserves LexState.end sentinel")
+
         # Leading declarations or stateful pragmas before the PCH anchor must be
         # rejected instead of silently omitted from the token stream.
         reject_preludes = (

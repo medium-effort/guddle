@@ -429,12 +429,17 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     timer = f.prof.begin();
     // Lex the suffix plus synthetic tail starting at the saved lexer state.
     LexState st = h.lex;
-    if (prefix_at32 > UINT32_MAX - st.pos || prefix_at32 > UINT32_MAX - st.end || (st.attr && prefix_at32 > UINT32_MAX - st.attr)) {
+    // LexState.end uses ~0u as the "no previous token end" sentinel (for
+    // example when the prefix's final lexer piece is whitespace-only).
+    // Preserve it instead of adding prefix_at32. LexState.attr uses 0 for
+    // "none" and LexState.pos is always a real offset.
+    const bool end_sentinel = st.end == UINT32_MAX;
+    if (prefix_at32 > UINT32_MAX - st.pos || (!end_sentinel && prefix_at32 > UINT32_MAX - st.end) || (st.attr && prefix_at32 > UINT32_MAX - st.attr)) {
         fprintf(stderr, "PCH: lexer state offset overflow\n");
         return false;
     }
     st.pos += prefix_at32;
-    st.end += prefix_at32;
+    if (!end_sentinel) st.end += prefix_at32;
     if (st.attr) st.attr += prefix_at32;
     if (st.pos > final_nsrc) { fprintf(stderr, "PCH: lexer position outside source\n"); return false; }
     f.h.cap_tok = token_cap;
