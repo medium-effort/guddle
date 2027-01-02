@@ -144,9 +144,10 @@ const std::wstring& daemon_instance_name() {
         unsigned long long stamp =
             (static_cast<unsigned long long>(attr.ftLastWriteTime.dwHighDateTime) << 32) |
             static_cast<unsigned long long>(attr.ftLastWriteTime.dwLowDateTime);
+        std::string exe_sha = sha256_file_hex(utf8_from_wide(exe));
         std::wstring key = current_user_sid() + L"|" + std::to_wstring(session) + L"|" + exe +
                            L"|" + std::to_wstring(size) + L"|" + std::to_wstring(stamp) + L"|" +
-                           std::to_wstring(kDaemonProtocolVersion);
+                           wide_from_utf8(exe_sha) + L"|" + std::to_wstring(kDaemonProtocolVersion);
         std::string utf8 = utf8_from_wide(key);
         unsigned long long h = 14695981039346656037ull;
         for (unsigned char c : utf8) h = (h ^ c) * 1099511628211ull;
@@ -707,6 +708,7 @@ bool driver_daemon_disabled() {
 }
 
 int driver_daemon_server_main() {
+    if (driver_daemon_disabled()) return -1;
     return run_server_impl();
 }
 

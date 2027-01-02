@@ -324,6 +324,7 @@ ObjectCacheHook::ObjectCacheHook(const Options& opts, const Tools& tools,
             fp.push_back('\0');
         };
         append_tool("front", tools_.front);
+        append_tool("front_gpu", tools_.front_gpu);
         append_tool("gpu2exe", tools_.gpu2exe);
         append_tool("cl", tools_.cl);
         tool_fingerprint_ = sha256_hex(fp);
@@ -591,6 +592,10 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup(const std::string& source,
         if (!get_int64(*size_field, expected_size)) return miss;
     }
     if (osize <= 0 || osize != expected_size) return miss;
+    const JsonValue* obj_sha = manifest.get("object_sha256");
+    if (obj_sha && obj_sha->is_string()) {
+        if (sha256_file_hex(object_path) != obj_sha->s) return miss;
+    }
     std::vector<std::string> notes;
     const JsonValue* notes_field = manifest.get("include_notes");
     if (notes_field && notes_field->is_array()) {
@@ -620,17 +625,12 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
     };
     JsonValue parsed_manifest;
     const JsonValue* manifest_ptr = nullptr;
-    auto cached_it = g_pp_manifest_cache.find(manifest_path);
-    if (cached_it != g_pp_manifest_cache.end()) {
-        manifest_ptr = &cached_it->second;
-    } else {
-        auto manifest_data = read_file_bytes(manifest_path);
-        if (!manifest_data) return miss;
-        auto parsed = JsonValue::parse(*manifest_data);
-        if (!parsed || !parsed->is_object()) return invalid();
-        parsed_manifest = std::move(*parsed);
-        manifest_ptr = &parsed_manifest;
-    }
+    auto manifest_data = read_file_bytes(manifest_path);
+    if (!manifest_data) return miss;
+    auto parsed = JsonValue::parse(*manifest_data);
+    if (!parsed || !parsed->is_object()) return invalid();
+    parsed_manifest = std::move(*parsed);
+    manifest_ptr = &parsed_manifest;
     const JsonValue& manifest = *manifest_ptr;
     const JsonValue* version = manifest.get("version");
     long long vnum = 0;
@@ -699,9 +699,6 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
             if (!n.is_string()) return invalid();
             notes.push_back(n.s);
         }
-    }
-    if (!parsed_manifest.is_null()) {
-        g_pp_manifest_cache[manifest_path] = std::move(parsed_manifest);
     }
     Hit hit;
     hit.hit = true;
