@@ -134,17 +134,14 @@ def clean_env(extra=None):
     return env
 
 
-def _daemon_pipe_name_for_test(driver_path):
-    """Mirror driver/daemon.cpp daemon_instance_name() for the fake pipe server."""
+def _current_user_sid_text():
+    """Return the current process token user SID string (mirrors daemon.cpp)."""
     from ctypes import wintypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     adv = ctypes.WinDLL("advapi32", use_last_error=True)
     k32.GetCurrentProcess.restype = wintypes.HANDLE
-    k32.GetCurrentProcessId.restype = wintypes.DWORD
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.LocalFree.argtypes = [ctypes.c_void_p]
-    k32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
-    k32.GetFileAttributesExW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, ctypes.c_void_p]
     adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
     adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
                                         wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
@@ -168,11 +165,22 @@ def _daemon_pipe_name_for_test(driver_path):
         if not adv.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_text)):
             raise ctypes.WinError(ctypes.get_last_error())
         try:
-            sid = sid_text.value
+            return sid_text.value
         finally:
             k32.LocalFree(ctypes.cast(sid_text, ctypes.c_void_p))
     finally:
         k32.CloseHandle(token)
+
+
+def _daemon_pipe_name_for_test(driver_path):
+    """Mirror driver/daemon.cpp daemon_instance_name() for the fake pipe server."""
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.GetCurrentProcessId.restype = wintypes.DWORD
+    k32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetFileAttributesExW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, ctypes.c_void_p]
+    sid = _current_user_sid_text()
 
     session = wintypes.DWORD()
     if not k32.ProcessIdToSessionId(k32.GetCurrentProcessId(), ctypes.byref(session)):
@@ -218,6 +226,7 @@ def _fake_daemon_once(pipe_name, state_file, got_request, result):
     """Accept one request, simulate a commit, then close without replying."""
     from ctypes import wintypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
     k32.CreateNamedPipeW.restype = wintypes.HANDLE
     k32.CreateNamedPipeW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
@@ -227,12 +236,39 @@ def _fake_daemon_once(pipe_name, state_file, got_request, result):
                              ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
     k32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD)]
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("nLength", wintypes.DWORD),
+                    ("lpSecurityDescriptor", ctypes.c_void_p),
+                    ("bInheritHandle", wintypes.BOOL)]
+
+    # Mirror daemon.cpp OwnerOnly(): explicit owner and DACL for the current
+    # user. The default pipe owner is the token default owner, which is
+    # BUILTIN\Administrators for an elevated CI runner and would be rejected
+    # by the driver's owned_by_us() check.
+    sid = _current_user_sid_text()
+    sddl = "O:" + sid + "D:P(A;;GA;;;" + sid + ")"
+    sd = ctypes.c_void_p()
+    if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(sd), None):
+        result["error"] = ctypes.get_last_error()
+        return
+    sa = SecurityAttributes()
+    sa.nLength = ctypes.sizeof(sa)
+    sa.lpSecurityDescriptor = sd
+    sa.bInheritHandle = False
     invalid = ctypes.c_void_p(-1).value
     h = k32.CreateNamedPipeW(
         pipe_name,
         0x00000003 | 0x00080000,  # PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
         0x00000000 | 0x00000000 | 0x00000008,  # byte pipe, wait, reject remote
-        1, 1 << 16, 1 << 16, 0, None)
+        1, 1 << 16, 1 << 16, 0, ctypes.cast(ctypes.byref(sa), ctypes.c_void_p))
+    k32.LocalFree(sd)
     if h == invalid:
         result["error"] = ctypes.get_last_error()
         return
@@ -385,6 +421,42 @@ def normalize_calls(calls):
             continue
         argv = [normalize_paths_token(a) for a in rec.get("argv", [])]
         out.append({"tool": rec.get("tool"), "argv": argv})
+    return out
+
+
+def canonicalize_parallel_calls(calls):
+    """Canonicalize scheduling-dependent parallel gpu2exe batch grouping.
+
+    Non-direct gpu2exe C/C++ batches are formed from whichever CPU-front items
+    happen to be queued when the GPU worker wakes, so identical runs can emit
+    one multi-input batch or several single-input batches with completion-order
+    inputs. Expand each batch into one strict logical invocation per input,
+    preserving the exact flags and outdir token, so every required tool call
+    and argument is still verified without depending on thread timing.
+    """
+    out = []
+    for rec in calls:
+        argv = rec.get("argv")
+        if (rec.get("tool") == "gpu2exe" and isinstance(argv, list)
+                and len(argv) >= 4 and argv[0] == "-c" and argv[1] == "--outdir"
+                and not any(str(a).startswith("--from-ir") for a in argv[2:])):
+            prefix = argv[:3]
+            rest = argv[3:]
+            trailing = []
+            for idx, arg in enumerate(rest):
+                if str(arg).startswith("-"):
+                    trailing = rest[idx:]
+                    inputs = rest[:idx]
+                    break
+            else:
+                inputs = rest
+            if not inputs:
+                out.append(rec)
+                continue
+            for inp in inputs:
+                out.append({"tool": "gpu2exe", "argv": prefix + [inp] + trailing})
+        else:
+            out.append(rec)
     return out
 
 
@@ -1506,7 +1578,7 @@ def main():
             py_proc, py_calls, py_recs = h.compile(
                 "python", case_dir, state, list(cl_args), config=config,
                 driver_opts=driver_opts, work_dir=work, use_cache=use_cache)
-            py_calls_norm = normalize_calls(py_calls)
+            py_calls_norm = canonicalize_parallel_calls(normalize_calls(py_calls))
             py_recs_norm = sorted([normalize_record(r) for r in py_recs],
                                   key=lambda r: r.get("key", ""))
             py_out = out_files(case_dir)
@@ -1514,7 +1586,7 @@ def main():
             nv_proc, nv_calls, nv_recs = h.compile(
                 "native", case_dir, state, list(cl_args), config=config,
                 driver_opts=driver_opts, work_dir=work, use_cache=use_cache)
-            nv_calls_norm = normalize_calls(nv_calls)
+            nv_calls_norm = canonicalize_parallel_calls(normalize_calls(nv_calls))
             nv_recs_norm = sorted([normalize_record(r) for r in nv_recs],
                                   key=lambda r: r.get("key", ""))
             nv_out = out_files(case_dir)
