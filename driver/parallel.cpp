@@ -466,11 +466,12 @@ public:
         if (cache_enabled_) {
             for (auto& item : items_) {
                 try {
+                    const double lookup_start = perf_counter();
                     ObjCacheHit hit = cache_->lookup_restore(item->source, item->kind,
                                                               item->obj_abs, normalized_flags_,
                                                               show_includes_);
                     if (hit.hit) {
-                        double elapsed = round3(perf_counter() - item->started);
+                        double elapsed = round3(perf_counter() - lookup_start);
                         item->record.set("route", JsonValue::make_string("cached_obj"));
                         item->record.set("status", JsonValue::make_string("CACHE_HIT"));
                         item->record.set("reason", JsonValue::make_string("object_cache"));
