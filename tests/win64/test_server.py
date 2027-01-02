@@ -431,12 +431,14 @@ def main():
             memo_dir = ir_dir / "comdat_memo"
             memo_dir.mkdir()
 
-            def make_memo_bundle(tag, tail, arg):
+            def make_memo_bundle(tag, tail, extra_prefix=False):
                 src = ir_dir / f"{tag}.i"
+                prefix = "int memo_prefix(int x) { return x + 100; }\n" if extra_prefix else ""
                 src.write_text(
-                    "inline int memo_helper(int x) { return x + 1; }\n"
-                    f"inline int memo_shared(int x) {{ return memo_helper(x) + {tail}; }}\n"
-                    f"int main() {{ return memo_shared({arg}); }}\n",
+                    prefix
+                    + "inline int memo_helper(int x) { return x + 1; }\n"
+                    + f"inline int memo_shared(int x) {{ return memo_helper(x) + {tail}; }}\n"
+                    + "int memo_entry(int x) { return memo_shared(x); }\n",
                     encoding="utf-8",
                 )
                 bun = ir_dir / f"{tag}.gxir"
@@ -445,27 +447,35 @@ def main():
                     cwd=str(d), capture_output=True, text=True, timeout=60)
                 return bun, fr
 
-            memo_a, memo_fa = make_memo_bundle("memo_a", 2, 4)
-            memo_b, memo_fb = make_memo_bundle("memo_b", 2, 9)
-            memo_mut, memo_fm = make_memo_bundle("memo_mut", 6, 4)
+            memo_a, memo_fa = make_memo_bundle("memo_a", 2)
+            memo_b, memo_fb = make_memo_bundle("memo_b", 2, extra_prefix=True)
+            memo_mut, memo_fm = make_memo_bundle("memo_mut", 6)
+            memo_main_src = ir_dir / "memo_main.i"
+            memo_main_src.write_text("int memo_entry(int x);\nint main() { return memo_entry(4); }\n",
+                                     encoding="utf-8")
+            memo_main = ir_dir / "memo_main.gxir"
+            memo_fmain = subprocess.run(
+                [str(front_cpu), "--cpu", "--export-all", "--ir-bundle", str(memo_main), str(memo_main_src)],
+                cwd=str(d), capture_output=True, text=True, timeout=60)
             check("comdat memo bundles build",
-                  all(fr.returncode == 0 for fr in (memo_fa, memo_fb, memo_fm))
-                  and all(p.is_file() for p in (memo_a, memo_b, memo_mut)),
-                  (memo_fa.stderr[:200], memo_fb.stderr[:200], memo_fm.stderr[:200]))
+                  all(fr.returncode == 0 for fr in (memo_fa, memo_fb, memo_fm, memo_fmain))
+                  and all(p.is_file() for p in (memo_a, memo_b, memo_mut, memo_main)),
+                  (memo_fa.stderr[:200], memo_fb.stderr[:200], memo_fm.stderr[:200], memo_fmain.stderr[:200]))
 
             local_dir = memo_dir / "local"
             local_dir.mkdir()
             local_a = local_dir / "a.obj"
             local_b = local_dir / "b.obj"
             local_mut = local_dir / "mut.obj"
+            local_main = local_dir / "main.obj"
             local_results = []
-            for bun, obj in ((memo_a, local_a), (memo_b, local_b), (memo_mut, local_mut)):
+            for bun, obj in ((memo_a, local_a), (memo_b, local_b), (memo_mut, local_mut), (memo_main, local_main)):
                 rc, out = run(d, "-c", "--from-ir", str(bun), "-o", str(obj),
                               env_extra={"GPU2EXE_SERVER": "0", "GPU2EXE_COMDAT_MEMO": "0"})
                 local_results.append((rc, out))
             check("comdat memo local baseline builds",
                   all(r[0] == 0 and obj.is_file()
-                      for r, obj in zip(local_results, (local_a, local_b, local_mut))),
+                      for r, obj in zip(local_results, (local_a, local_b, local_mut, local_main))),
                   local_results)
 
             def memo_counts(out):
@@ -473,9 +483,13 @@ def main():
                               r"entries=(\d+) bytes=(\d+)", out)
                 return tuple(int(x) for x in m.groups()) if m else None
 
-            def link_and_run(obj, want):
-                exe = obj.with_suffix(".exe")
-                lrc, lout = run(d, str(obj), "-o", str(exe))
+            def link_and_run(objs, want):
+                if isinstance(objs, (str, pathlib.Path)):
+                    objs = [pathlib.Path(objs)]
+                else:
+                    objs = [pathlib.Path(x) for x in objs]
+                exe = objs[0].with_suffix(".exe")
+                lrc, lout = run(d, *[str(o) for o in objs], "-o", str(exe))
                 if lrc != 0 or not exe.is_file():
                     return False, ("link", lrc, lout)
                 rrc = subprocess.run([str(exe)], cwd=d, timeout=20).returncode
@@ -496,21 +510,21 @@ def main():
             counts_mut = memo_counts(out_mut)
             check("comdat memo first compile populates cache",
                   rc_a == 0 and srv_a.is_file() and counts_a is not None
-                  and counts_a[0] == 0 and counts_a[2] >= 1,
+                  and counts_a[0] == 0 and counts_a[1] >= 2 and counts_a[2] >= 2,
                   (rc_a, out_a, counts_a))
             check("comdat memo second bundle hits and matches uncached bytes",
                   rc_b == 0 and srv_b.is_file() and counts_b is not None
-                  and counts_b[0] >= 1 and counts_b[1] == 0
+                  and counts_b[0] >= 2 and counts_b[1] == 0
                   and local_b.is_file() and srv_b.read_bytes() == local_b.read_bytes(),
                   (rc_b, out_b, counts_b))
-            ok_link_b, detail_b = link_and_run(srv_b, 12)
+            ok_link_b, detail_b = link_and_run([srv_b, local_main], 7)
             check("comdat memo hit object links and runs", ok_link_b, detail_b)
             check("comdat memo mutated body misses and compiles fresh",
                   rc_mut == 0 and srv_mut.is_file() and counts_mut is not None
                   and counts_mut[1] >= 1 and counts_mut[2] >= 1
                   and local_mut.is_file() and srv_mut.read_bytes() == local_mut.read_bytes(),
                   (rc_mut, out_mut, counts_mut))
-            ok_link_mut, detail_mut = link_and_run(srv_mut, 11)
+            ok_link_mut, detail_mut = link_and_run([srv_mut, local_main], 11)
             check("comdat memo mutated object links and runs", ok_link_mut, detail_mut)
             check("comdat memo server stops cleanly", run(d, "--server-stop")[0] == 0)
 
@@ -522,7 +536,7 @@ def main():
             counts_b2 = memo_counts(out_b2)
             check("comdat memo clears on server stop",
                   rc_b2 == 0 and srv_b2.is_file() and counts_b2 is not None
-                  and counts_b2[0] == 0 and counts_b2[2] >= 1
+                  and counts_b2[0] == 0 and counts_b2[2] >= 2
                   and local_b.is_file() and srv_b2.read_bytes() == local_b.read_bytes(),
                   (rc_b2, out_b2, counts_b2))
             check("comdat memo restart server stops cleanly", run(d, "--server-stop")[0] == 0)
@@ -556,8 +570,8 @@ def main():
                   and grp_a.read_bytes() == local_a.read_bytes()
                   and grp_b.read_bytes() == local_b.read_bytes(),
                   grp_res)
-            ok_ga, detail_ga = link_and_run(grp_a, 7)
-            ok_gb, detail_gb = link_and_run(grp_b, 12)
+            ok_ga, detail_ga = link_and_run([grp_a, local_main], 7)
+            ok_gb, detail_gb = link_and_run([grp_b, local_main], 7)
             check("comdat memo microbatch objects link and run", ok_ga and ok_gb, (detail_ga, detail_gb))
             check("comdat memo microbatch server stops cleanly", run(d, "--server-stop")[0] == 0)
     check("temporary files are removed", not set(temp.glob("gpu2exe_*")) - before, set(temp.glob("gpu2exe_*")) - before)
