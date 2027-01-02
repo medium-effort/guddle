@@ -22,8 +22,22 @@ struct IrBundleWorkspace {
     void release();
 };
 
+// Host-only bounded memo for compiled weak/COMDAT functions. The resident daemon keeps one
+// instance for its lifetime; entries are evicted on byte/entry limits and cleared on process exit.
+struct IrBundleMemo {
+    struct Impl;
+    Impl* impl = nullptr;
+    IrBundleMemo();
+    ~IrBundleMemo();
+    IrBundleMemo(const IrBundleMemo&) = delete;
+    IrBundleMemo& operator=(const IrBundleMemo&) = delete;
+    void clear();
+    bool enabled() const;
+};
+
 bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_out,
-                            std::string& err, IrBundleWorkspace* workspace = nullptr);
+                            std::string& err, IrBundleWorkspace* workspace = nullptr,
+                            IrBundleMemo* memo = nullptr);
 
 // Compile several bundles in one GPU optimize/lower wave and split the results back into one ELF
 // per input. errs_out[i] is non-empty for a per-bundle parse/lowering/COFF error. Returns false
@@ -32,4 +46,5 @@ bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_o
 bool ir_bundle_compile_files(const std::vector<std::string>& paths,
                              std::vector<std::vector<uint8_t>>& elf_outs,
                              std::vector<std::string>& errs_out,
-                             IrBundleWorkspace* workspace = nullptr);
+                             IrBundleWorkspace* workspace = nullptr,
+                             IrBundleMemo* memo = nullptr);

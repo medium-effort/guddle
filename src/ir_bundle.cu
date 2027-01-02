@@ -11,9 +11,17 @@
 #include "optimize.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <new>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct IrBundleWorkspace::Impl {
@@ -454,171 +462,172 @@ bool build_elf(const std::vector<BSymbol>& syms,
 
 } // namespace
 
-bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_out, std::string& err,
-                            IrBundleWorkspace* workspace) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) { err = "ir-bundle: cannot open " + path; return false; }
-    Buf buf;
-    in.seekg(0, std::ios::end);
-    std::streamoff sz = in.tellg();
-    if (sz <= 0) { err = "ir-bundle: empty file " + path; return false; }
-    in.seekg(0, std::ios::beg);
-    buf.b.resize((size_t)sz);
-    if (!in.read((char*)buf.b.data(), sz)) { err = "ir-bundle: cannot read " + path; return false; }
 
-    char magic[8] = {};
-    if (!buf.bytes(magic, 8) || memcmp(magic, "GXIRBND1", 8) != 0) { err = "ir-bundle: bad magic"; return false; }
-    uint32_t version = 0, nsyms = 0, nfuncs = 0, total_ops = 0, reserved = 0;
-    if (!buf.u32(version) || version != 2) { err = "ir-bundle: unsupported version"; return false; }
-    if (!buf.u32(nsyms) || !buf.u32(nfuncs) || !buf.u32(total_ops) || !buf.u32(reserved)) { err = "ir-bundle: truncated header"; return false; }
-    if (nsyms > 1000000u || nfuncs > 1000000u || total_ops > 50000000u) { err = "ir-bundle: unreasonable sizes"; return false; }
+namespace {
 
-    std::vector<BSymbol> syms(nsyms);
-    for (uint32_t i = 0; i < nsyms; i++) {
-        uint32_t kind, name_len, data_len, inst, size, align, flags, res;
-        if (!buf.u32(kind) || !buf.u32(name_len) || !buf.u32(data_len) || !buf.u32(inst) ||
-            !buf.u32(size) || !buf.u32(align) || !buf.u32(flags) || !buf.u32(res)) {
-            err = "ir-bundle: truncated symbol record"; return false;
-        }
-        if (name_len > (1u << 20) || data_len > (1u << 26)) { err = "ir-bundle: symbol string too large"; return false; }
-        BSymbol& s = syms[i];
-        if (res > 1000000u) { err = "ir-bundle: too many data relocations"; return false; }
-        s.kind = kind; s.inst = inst; s.size = size; s.align = align; s.flags = flags;
-        if (!buf.str(s.name, name_len)) { err = "ir-bundle: truncated symbol name"; return false; }
-        s.bytes.resize(data_len);
-        if (data_len && !buf.bytes(s.bytes.data(), data_len)) { err = "ir-bundle: truncated symbol data"; return false; }
-        s.relocs.resize(res);
-        for (uint32_t k = 0; k < res; k++) {
-            uint64_t off = 0; uint32_t tgt = 0, add = 0;
-            if (!buf.u64(off) || !buf.u32(tgt) || !buf.u32(add)) { err = "ir-bundle: truncated data relocation"; return false; }
-            BReloc& br = s.relocs[k];
-            br.offset = off; br.target = tgt; br.addend = (int32_t)add;
-        }
+// ---------------------------------------------------------------------------
+// Host-only bounded memo for compiled weak/COMDAT functions.
+// ---------------------------------------------------------------------------
+struct ComdatMemoKey {
+    uint64_t h1 = 0, h2 = 0;
+    uint32_t nops = 0;
+    uint32_t token_count = 0;
+    uint32_t frame = 0;
+    uint32_t ret_kind = 0;
+    uint32_t pass_mask = 0;
+    bool operator==(const ComdatMemoKey& o) const {
+        return h1 == o.h1 && h2 == o.h2 && nops == o.nops && token_count == o.token_count &&
+               frame == o.frame && ret_kind == o.ret_kind && pass_mask == o.pass_mask;
     }
-    std::vector<BFunc> funcs(nfuncs);
-    for (uint32_t i = 0; i < nfuncs; i++) {
-        BFunc& f = funcs[i];
-        if (!buf.u32(f.sym) || !buf.u32(f.flags) || !buf.u32(f.num_ops) || !buf.u32(f.frame) ||
-            !buf.u32(f.ret_kind) || !buf.u32(f.inst)) {
-            err = "ir-bundle: truncated function record"; return false;
-        }
-        if (f.num_ops > total_ops) { err = "ir-bundle: function op count too large"; return false; }
-        f.ops.resize(f.num_ops);
-        for (uint32_t k = 0; k < f.num_ops; k++) {
-            uint64_t lo = 0, imm = 0;
-            if (!buf.u64(lo) || !buf.u64(imm)) { err = "ir-bundle: truncated op"; return false; }
-            IrOp& o = f.ops[k];
-            o.op = (uint8_t)(lo & 0xFF); o.r1 = (uint8_t)((lo >> 8) & 0xFF); o.r2 = (uint8_t)((lo >> 16) & 0xFF);
-            o.flags = (uint8_t)((lo >> 24) & 0xFF); o.aux = (uint32_t)(lo >> 32); o.imm = imm;
-        }
-    }
-    if (buf.p != buf.b.size()) { err = "ir-bundle: trailing bytes"; return false; }
+};
 
-    // Flatten ops and build jobs/meta.
-    std::vector<IrOp> all_ops;
-    all_ops.reserve(total_ops);
-    std::vector<FuncJob> jobs(nfuncs);
-    std::vector<IrFuncMeta> metas(nfuncs);
-    memset(jobs.data(), 0, jobs.size() * sizeof(FuncJob));
-    memset(metas.data(), 0, metas.size() * sizeof(IrFuncMeta));
-    for (uint32_t j = 0; j < nfuncs; j++) {
-        const BFunc& f = funcs[j];
-        FuncJob& job = jobs[j];
-        job.tu_id = 0; job.sym_id = f.sym; job.func_flags = 0;
-        job.type_id = f.ret_kind == 1 ? 3u : (f.ret_kind == 3 ? 5u : 4u);
-        IrFuncMeta& fm = metas[j];
-        fm.ir_off = (uint32_t)all_ops.size();
-        fm.ir_len = (uint32_t)f.ops.size();
-        fm.used_callee_mask = 0; fm.used_xmm = 0; fm.callee_save_base = 0;
-        all_ops.insert(all_ops.end(), f.ops.begin(), f.ops.end());
+struct ComdatMemoKeyHash {
+    size_t operator()(const ComdatMemoKey& k) const {
+        uint64_t h = k.h1 ^ (k.h2 + 0x9e3779b97f4a7c15ULL + (k.h1 << 6) + (k.h1 >> 2));
+        h ^= (uint64_t)k.nops * 0xbf58476d1ce4e5b9ULL;
+        h ^= (uint64_t)k.token_count + (uint64_t)k.frame * 31u + (uint64_t)k.ret_kind * 131u +
+             (uint64_t)k.pass_mask * 131071u;
+        return (size_t)(h ^ (h >> 32));
     }
-    uint32_t nuse = (uint32_t)all_ops.size();
-    if (nuse == 0) { err = "ir-bundle: no functions"; return false; }
+};
 
-    IrBundleWorkspace::Impl local_impl;
-    IrBundleWorkspace::Impl* ws = &local_impl;
-    if (!workspace || !workspace->impl) {
-        cudaError_t ce = cudaFree(0);
-        if (ce != cudaSuccess) { err = std::string("ir-bundle: CUDA init failed: ") + cudaGetErrorString(ce); return false; }
-        if (workspace) {
-            workspace->impl = new (std::nothrow) IrBundleWorkspace::Impl();
-            if (!workspace->impl) { err = "ir-bundle: out of memory"; return false; }
-            ws = workspace->impl;
-        }
-    } else {
-        ws = workspace->impl;
+struct ComdatMemoReloc {
+    uint32_t offset = 0;
+    int32_t addend = 0;
+    uint8_t type = 0;
+    uint8_t target_kind = 0;
+    uint32_t target_token = 0;
+};
+
+struct ComdatMemoEntry {
+    std::vector<uint8_t> code;
+    std::vector<ComdatMemoReloc> relocs;
+    uint32_t token_count = 0;
+};
+
+static std::string memo_env_lower(const char* name) {
+    const char* raw = getenv(name);
+    if (!raw) return {};
+    std::string v;
+    for (const char* p = raw; *p; ++p) {
+        char c = *p;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') v.push_back(c);
     }
-    IrOp*& d_ops = ws->d_ops; FuncJob*& d_jobs = ws->d_jobs; IrFuncMeta*& d_meta = ws->d_meta;
-    uint32_t*& d_scratch = ws->d_scratch; uint32_t*& d_next = ws->d_next; uint32_t*& d_ir2b = ws->d_ir2b;
-    uint8_t*& d_code = ws->d_code; uint32_t*& d_code_bump = ws->d_code_bump;
-    RelocRec*& d_reloc = ws->d_reloc; uint32_t*& d_reloc_bump = ws->d_reloc_bump;
-    TuEnv*& d_env = ws->d_env; TypeRec*& d_types = ws->d_types;
-    uint32_t code_cap = (uint32_t)std::max<size_t>(1u << 20, all_ops.size() * 64u + 4096u);
-    uint32_t reloc_cap = (uint32_t)std::max<size_t>(4096u, all_ops.size() * 2u + 64u);
-    size_t scratch_words = (size_t)nuse + 32u;
-    auto ck = [&](cudaError_t e, const char* what) -> bool {
-        if (e == cudaSuccess) return true;
-        err = std::string("ir-bundle: CUDA ") + what + ": " + cudaGetErrorString(e);
-        return false;
+    return v;
+}
+
+static bool memo_env_disabled() {
+    const std::string v = memo_env_lower("GPU2EXE_COMDAT_MEMO");
+    return v == "0" || v == "false" || v == "off" || v == "no" || v == "disable" || v == "disabled";
+}
+
+static bool memo_stats_enabled() {
+    const std::string v = memo_env_lower("GPU2EXE_COMDAT_MEMO_STATS");
+    return !(v.empty() || v == "0" || v == "false" || v == "off" || v == "no" || v == "disable" || v == "disabled");
+}
+
+static size_t memo_budget_bytes() {
+    const char* raw = getenv("GPU2EXE_COMDAT_MEMO_MB");
+    long mb = 64;
+    if (raw && *raw) {
+        char* endp = nullptr;
+        const long v = strtol(raw, &endp, 10);
+        if (endp && endp != raw && *endp == '\0' && v > 0) mb = v;
+    }
+    if (mb > 1024) mb = 1024;
+    if (mb < 1) mb = 1;
+    return (size_t)mb * 1024u * 1024u;
+}
+
+} // namespace
+
+struct IrBundleMemo::Impl {
+    struct Node {
+        ComdatMemoKey key;
+        std::shared_ptr<const ComdatMemoEntry> entry;
+        size_t bytes = 0;
     };
-    if (!ck(ensure_ws_buffer(d_ops, ws->cap_ops, all_ops.size() * sizeof(IrOp)), "alloc ops") ||
-        !ck(ensure_ws_buffer(d_jobs, ws->cap_jobs, jobs.size() * sizeof(FuncJob)), "alloc jobs") ||
-        !ck(ensure_ws_buffer(d_meta, ws->cap_meta, metas.size() * sizeof(IrFuncMeta)), "alloc meta") ||
-        !ck(ensure_ws_buffer(d_scratch, ws->cap_scratch, scratch_words * sizeof(uint32_t)), "alloc scratch") ||
-        !ck(ensure_ws_buffer(d_next, ws->cap_next, sizeof(uint32_t)), "alloc next") ||
-        !ck(ensure_ws_buffer(d_ir2b, ws->cap_ir2b, (size_t)nuse * sizeof(uint32_t)), "alloc ir2b") ||
-        !ck(ensure_ws_buffer(d_code, ws->cap_code, code_cap), "alloc code") ||
-        !ck(ensure_ws_buffer(d_code_bump, ws->cap_code_bump, sizeof(uint32_t)), "alloc code bump") ||
-        !ck(ensure_ws_buffer(d_reloc, ws->cap_reloc, (size_t)reloc_cap * sizeof(RelocRec)), "alloc relocs") ||
-        !ck(ensure_ws_buffer(d_reloc_bump, ws->cap_reloc_bump, sizeof(uint32_t)), "alloc reloc bump") ||
-        !ck(ensure_ws_buffer(d_types, ws->cap_types, 6 * sizeof(TypeRec)), "alloc types") ||
-        !ck(ensure_ws_buffer(d_env, ws->cap_env, sizeof(TuEnv)), "alloc env")) return false;
+    struct Snapshot {
+        uint64_t hits = 0, misses = 0, inserts = 0, evictions = 0;
+        size_t entries = 0, bytes = 0;
+    };
 
-    TypeRec htypes[6];
-    memset(htypes, 0, sizeof htypes);
-    htypes[0].kind = TY_VOID; htypes[1].kind = TY_I32; htypes[2].kind = TY_F64;
-    htypes[3].base = 0; htypes[4].base = 1; htypes[5].base = 2;
-    TuEnv henv; memset(&henv, 0, sizeof henv);
-    henv.types = d_types; henv.num_types = 6; henv.max_types = 6; henv.num_syms = 0;
+    bool enabled = false;
+    size_t max_bytes = 64u << 20;
+    size_t max_entries = 65536;
+    size_t total_bytes = 0;
+    uint64_t hits = 0, misses = 0, inserts = 0, evictions = 0;
+    std::mutex mu;
+    std::list<Node> lru;
+    std::unordered_map<ComdatMemoKey, std::list<Node>::iterator, ComdatMemoKeyHash> map;
 
-    if (!ck(cudaMemcpy(d_ops, all_ops.data(), all_ops.size() * sizeof(IrOp), cudaMemcpyHostToDevice), "copy ops") ||
-        !ck(cudaMemcpy(d_jobs, jobs.data(), jobs.size() * sizeof(FuncJob), cudaMemcpyHostToDevice), "copy jobs") ||
-        !ck(cudaMemcpy(d_meta, metas.data(), metas.size() * sizeof(IrFuncMeta), cudaMemcpyHostToDevice), "copy meta") ||
-        !ck(cudaMemcpy(d_types, htypes, sizeof htypes, cudaMemcpyHostToDevice), "copy types") ||
-        !ck(cudaMemcpy(d_env, &henv, sizeof henv, cudaMemcpyHostToDevice), "copy env")) return false;
-
-    uint32_t blocks = 4;
-    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
-        !ck(cudaMemset(d_scratch, 0, scratch_words * sizeof(uint32_t)), "memset scratch") ||
-        !ck(cudaMemset(d_ir2b, 0, (size_t)nuse * sizeof(uint32_t)), "memset ir2b")) return false;
-    optimize_functions(d_jobs, nullptr, d_env, nfuncs, d_next, d_ops, d_meta, d_scratch, blocks);
-    if (!ck(cudaGetLastError(), "optimize launch") || !ck(cudaDeviceSynchronize(), "optimize sync")) return false;
-
-    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
-        !ck(cudaMemset(d_code_bump, 0, sizeof(uint32_t)), "memset code bump") ||
-        !ck(cudaMemset(d_reloc_bump, 0, sizeof(uint32_t)), "memset reloc bump") ||
-        !ck(cudaMemset(d_code, 0, code_cap), "memset code")) return false;
-    lower_functions(d_jobs, nullptr, nfuncs, d_next, d_ops, d_meta, d_ir2b, d_code, d_code_bump,
-                    code_cap, d_reloc, d_reloc_bump, reloc_cap, blocks);
-    if (!ck(cudaGetLastError(), "lower launch") || !ck(cudaDeviceSynchronize(), "lower sync")) return false;
-
-    std::vector<FuncJob> out_jobs(nfuncs);
-    uint32_t code_used = 0, reloc_used = 0;
-    if (!ck(cudaMemcpy(out_jobs.data(), d_jobs, out_jobs.size() * sizeof(FuncJob), cudaMemcpyDeviceToHost), "copy jobs back") ||
-        !ck(cudaMemcpy(&code_used, d_code_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy code used") ||
-        !ck(cudaMemcpy(&reloc_used, d_reloc_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy reloc used")) return false;
-    if (code_used > code_cap || reloc_used > reloc_cap) { err = "ir-bundle: lowered output overflow"; return false; }
-    for (uint32_t j = 0; j < nfuncs; j++) {
-        if (out_jobs[j].error_code != 0) {
-            err = "ir-bundle: backend error " + std::to_string(out_jobs[j].error_code) + " in function " + std::to_string(j);
-            return false;
+    std::shared_ptr<const ComdatMemoEntry> get(const ComdatMemoKey& key) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = map.find(key);
+        if (it == map.end()) {
+            ++misses;
+            return {};
         }
+        ++hits;
+        lru.splice(lru.begin(), lru, it->second);
+        return it->second->entry;
     }
-    std::vector<uint8_t> code_arena(code_used);
-    std::vector<RelocRec> relocs(reloc_used);
-    if (code_used && !ck(cudaMemcpy(code_arena.data(), d_code, code_used, cudaMemcpyDeviceToHost), "copy code")) return false;
-    if (reloc_used && !ck(cudaMemcpy(relocs.data(), d_reloc, (size_t)reloc_used * sizeof(RelocRec), cudaMemcpyDeviceToHost), "copy relocs")) return false;
-    return build_elf(syms, funcs, out_jobs, code_arena, relocs, elf_out, err);
+
+    void put(const ComdatMemoKey& key, ComdatMemoEntry&& entry) {
+        if (!enabled || max_entries == 0) return;
+        const size_t bytes = sizeof(ComdatMemoEntry) + entry.code.size() +
+                             entry.relocs.size() * sizeof(ComdatMemoReloc) +
+                             sizeof(Node) + sizeof(ComdatMemoKey) + 96u;
+        if (bytes > max_bytes) return;
+        std::lock_guard<std::mutex> lock(mu);
+        if (map.find(key) != map.end()) return;
+        while (!lru.empty() && (total_bytes + bytes > max_bytes || lru.size() >= max_entries)) {
+            auto last = lru.end();
+            --last;
+            total_bytes -= last->bytes;
+            map.erase(last->key);
+            lru.erase(last);
+            ++evictions;
+        }
+        std::shared_ptr<const ComdatMemoEntry> ptr = std::make_shared<ComdatMemoEntry>(std::move(entry));
+        lru.push_front(Node{key, ptr, bytes});
+        map.emplace(key, lru.begin());
+        total_bytes += bytes;
+        ++inserts;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(mu);
+        map.clear();
+        lru.clear();
+        total_bytes = 0;
+        hits = misses = inserts = evictions = 0;
+    }
+
+    Snapshot snapshot() {
+        std::lock_guard<std::mutex> lock(mu);
+        return Snapshot{hits, misses, inserts, evictions, lru.size(), total_bytes};
+    }
+};
+
+IrBundleMemo::IrBundleMemo() : impl(new Impl()) {
+    impl->enabled = !memo_env_disabled();
+    impl->max_bytes = memo_budget_bytes();
+    impl->max_entries = 65536;
+}
+
+IrBundleMemo::~IrBundleMemo() {
+    delete impl;
+    impl = nullptr;
+}
+
+void IrBundleMemo::clear() {
+    if (impl) impl->clear();
+}
+
+bool IrBundleMemo::enabled() const {
+    return impl && impl->enabled;
 }
 
 namespace {
@@ -742,16 +751,189 @@ bool rewrite_bundle_symbol_ids(ParsedIrBundleBatch& pb, size_t sym_base, std::st
     return true;
 }
 
-} // namespace
+// ---------------------------------------------------------------------------
+// Canonical key for a weak/COMDAT function: normalized IR body plus symbol
+// descriptors and target/pass namespace.
+// ---------------------------------------------------------------------------
+struct Hash128 {
+    uint64_t a = 14695981039346656037ULL;
+    uint64_t b = 14695981039346656037ULL ^ 0x9e3779b97f4a7c15ULL;
+};
 
-bool ir_bundle_compile_files(const std::vector<std::string>& paths,
-                             std::vector<std::vector<uint8_t>>& elf_outs,
-                             std::vector<std::string>& errs_out,
-                             IrBundleWorkspace* workspace) {
+static uint64_t memo_hash_mix(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+    h ^= h >> 32;
+    return h;
+}
+
+static void memo_hash_u64(Hash128& h, uint64_t v) {
+    h.a = memo_hash_mix(h.a, v);
+    h.b = memo_hash_mix(h.b, v ^ 0x517cc1b727220a95ULL);
+}
+
+static void memo_hash_str(Hash128& h, const std::string& s) {
+    memo_hash_u64(h, (uint64_t)s.size());
+    for (size_t i = 0; i < s.size(); ++i) memo_hash_u64(h, (uint8_t)s[i]);
+}
+
+struct CanonicalFunc {
+    bool cacheable = false;
+    ComdatMemoKey key{};
+    std::vector<uint32_t> token_sym_ids;
+    std::unordered_map<uint32_t, uint32_t> sym_to_token;
+};
+
+static bool canonicalize_weak_function(const ParsedIrBundleBatch& pb, size_t func_index, uint32_t pass_mask,
+                                       CanonicalFunc& out) {
+    out = CanonicalFunc{};
+    if (func_index >= pb.funcs.size() || func_index >= pb.metas.size()) return false;
+    const BFunc& f = pb.funcs[func_index];
+    if (f.sym >= pb.syms.size()) return false;
+    const BSymbol& fsym = pb.syms[f.sym];
+    if (fsym.kind != 0 || !(fsym.flags & 1) || !(fsym.flags & 4)) return false;
+    const IrFuncMeta& fm = pb.metas[func_index];
+    if ((size_t)fm.ir_off > pb.ops.size() || (size_t)fm.ir_len > pb.ops.size() - fm.ir_off) return false;
+
+    Hash128 hh;
+    memo_hash_u64(hh, 0x434f4d4441544d31ULL); // memo key format tag/version
+    memo_hash_u64(hh, (uint64_t)fm.ir_len);
+    memo_hash_u64(hh, (uint64_t)f.frame);
+    memo_hash_u64(hh, (uint64_t)f.ret_kind);
+    memo_hash_u64(hh, (uint64_t)pass_mask);
+
+    uint32_t local_ordinal = 0;
+    auto token_for = [&](uint32_t sid, uint32_t& tok_out) -> bool {
+        if ((size_t)sid >= pb.syms.size()) return false;
+        auto it = out.sym_to_token.find(sid);
+        if (it != out.sym_to_token.end()) { tok_out = it->second; return true; }
+        const BSymbol& bs = pb.syms[sid];
+        const uint32_t tok = (uint32_t)out.token_sym_ids.size();
+        if (tok >= MAX_SYMBOL) return false;
+        const bool global = (bs.flags & 6u) != 0;
+        memo_hash_u64(hh, global ? 0x47ULL : 0x4cULL);
+        memo_hash_u64(hh, (uint64_t)bs.kind);
+        if (global) memo_hash_str(hh, bs.name);
+        else memo_hash_u64(hh, (uint64_t)local_ordinal++);
+        out.token_sym_ids.push_back(sid);
+        out.sym_to_token.emplace(sid, tok);
+        tok_out = tok;
+        return true;
+    };
+
+    for (uint32_t i = 0; i < fm.ir_len; ++i) {
+        IrOp o = pb.ops[(size_t)fm.ir_off + i];
+        if (o.op == IR_INLINE_ASM || o.op == IR_CLABEL || o.op == IR_ASM_BARRIER || o.op == IR_RAW_BYTES) return false;
+        if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S) {
+            if (o.imm >= (uint64_t)pb.syms.size()) return false;
+            uint32_t tok = 0;
+            if (!token_for((uint32_t)o.imm, tok)) return false;
+            o.imm = (uint64_t)tok;
+        } else if (o.op == IR_LEA_RIP_RELOC) {
+            if ((uint32_t)o.r2 != (uint32_t)REL_SYM) return false;
+            if (o.imm >= (uint64_t)pb.syms.size()) return false;
+            uint32_t tok = 0;
+            if (!token_for((uint32_t)o.imm, tok)) return false;
+            o.imm = (uint64_t)tok;
+        } else if (ir_has_address(o.op) && (o.aux & MEM_SYMBOL)) {
+            const uint32_t kind = (o.aux >> 27) & 3u;
+            if (kind != (uint32_t)REL_SYM) return false;
+            const uint32_t sid = o.aux & (MAX_SYMBOL - 1u);
+            if ((size_t)sid >= pb.syms.size()) return false;
+            uint32_t tok = 0;
+            if (!token_for(sid, tok)) return false;
+            o.aux = (o.aux & ~(uint32_t)(MAX_SYMBOL - 1u)) | tok;
+        }
+        const uint64_t lo = (uint64_t)o.op | ((uint64_t)o.r1 << 8) | ((uint64_t)o.r2 << 16) |
+                            ((uint64_t)o.flags << 24) | ((uint64_t)o.aux << 32);
+        memo_hash_u64(hh, lo);
+        memo_hash_u64(hh, o.imm);
+    }
+    memo_hash_u64(hh, (uint64_t)out.token_sym_ids.size());
+    out.key.h1 = hh.a;
+    out.key.h2 = hh.b;
+    out.key.nops = fm.ir_len;
+    out.key.token_count = (uint32_t)out.token_sym_ids.size();
+    out.key.frame = f.frame;
+    out.key.ret_kind = f.ret_kind;
+    out.key.pass_mask = pass_mask;
+    out.cacheable = true;
+    return true;
+}
+
+struct FuncPlan {
+    size_t bi = 0;
+    size_t lj = 0;
+    int kind = 0; // 0 raw miss, 1 cacheable miss representative, 2 pending duplicate, 3 cache hit
+    int rep = -1;
+    int job_index = -1;
+    bool failed = false;
+    int backend_code = 0;
+    std::string error;
+    CanonicalFunc canon;
+    std::shared_ptr<const ComdatMemoEntry> hit;
+    std::vector<uint8_t> out_code;
+    std::vector<RelocRec> out_relocs;
+    std::vector<ComdatMemoReloc> canonical_relocs;
+};
+
+struct BundleWork {
+    size_t sym_base = 0;
+    bool failed = false;
+    std::string error;
+    std::vector<int> plan_of_func;
+};
+
+static bool materialize_cached_entry(const FuncPlan& fp, const ComdatMemoEntry& entry,
+                                     std::vector<RelocRec>& relocs_out) {
+    if (entry.token_count != (uint32_t)fp.canon.token_sym_ids.size()) return false;
+    relocs_out.clear();
+    relocs_out.reserve(entry.relocs.size());
+    for (const ComdatMemoReloc& cr : entry.relocs) {
+        if (cr.target_token >= fp.canon.token_sym_ids.size()) return false;
+        if (cr.target_kind != (uint8_t)REL_SYM) return false;
+        RelocRec r{};
+        r.offset = cr.offset;
+        r.target_id = fp.canon.token_sym_ids[cr.target_token];
+        r.addend = cr.addend;
+        r.type = cr.type;
+        r.target_kind = cr.target_kind;
+        relocs_out.push_back(r);
+    }
+    return true;
+}
+
+static bool ir_bundle_compile_impl(const std::vector<std::string>& paths,
+                                   std::vector<std::vector<uint8_t>>& elf_outs,
+                                   std::vector<std::string>& errs_out,
+                                   IrBundleWorkspace* workspace,
+                                   IrBundleMemo* memo) {
     const size_t n = paths.size();
     elf_outs.assign(n, {});
     errs_out.assign(n, {});
     if (n == 0) return true;
+
+    IrBundleMemo::Impl* memo_impl = (memo && memo->impl && memo->impl->enabled) ? memo->impl : nullptr;
+    const bool memo_on = memo_impl != nullptr;
+    const bool stats_on = memo_on && memo_stats_enabled();
+    const uint32_t pass_mask = [] {
+        const char* only = getenv("GPU2EXE_PASSES");
+        return only ? (uint32_t)atoi(only) : 1023u;
+    }();
+    IrBundleMemo::Impl::Snapshot stats_before{};
+    if (stats_on) stats_before = memo_impl->snapshot();
+
+    auto print_stats = [&]() {
+        if (!stats_on || !memo_impl) return;
+        const IrBundleMemo::Impl::Snapshot after = memo_impl->snapshot();
+        fprintf(stderr, "[comdat-memo] hits=%llu misses=%llu inserts=%llu evictions=%llu entries=%zu bytes=%zu\n",
+                (unsigned long long)(after.hits - stats_before.hits),
+                (unsigned long long)(after.misses - stats_before.misses),
+                (unsigned long long)(after.inserts - stats_before.inserts),
+                (unsigned long long)(after.evictions - stats_before.evictions),
+                after.entries, after.bytes);
+        fflush(stderr);
+    };
 
     std::vector<ParsedIrBundleBatch> parsed(n);
     std::vector<size_t> valid;
@@ -763,205 +945,496 @@ bool ir_bundle_compile_files(const std::vector<std::string>& paths,
         }
         valid.push_back(i);
     }
-    if (valid.empty()) return true;
+    if (valid.empty()) {
+        print_stats();
+        return true;
+    }
+
+    std::vector<BundleWork> work(n);
+    std::vector<FuncPlan> plans;
+    for (size_t idx : valid) {
+        BundleWork& bw = work[idx];
+        ParsedIrBundleBatch& pb = parsed[idx];
+        bw.plan_of_func.assign(pb.funcs.size(), -1);
+        for (size_t lj = 0; lj < pb.funcs.size(); ++lj) {
+            const int pi = (int)plans.size();
+            plans.emplace_back();
+            plans[pi].bi = idx;
+            plans[pi].lj = lj;
+            bw.plan_of_func[lj] = pi;
+            if (!memo_on) {
+                plans[pi].kind = 0;
+                continue;
+            }
+            CanonicalFunc cf;
+            if (!canonicalize_weak_function(pb, lj, pass_mask, cf)) {
+                plans[pi].kind = 0;
+                continue;
+            }
+            auto entry = memo_impl->get(cf.key);
+            if (entry && entry->token_count == (uint32_t)cf.token_sym_ids.size()) {
+                plans[pi].kind = 3;
+                plans[pi].hit = entry;
+                plans[pi].canon = std::move(cf);
+                continue;
+            }
+            plans[pi].kind = 1;
+            plans[pi].canon = std::move(cf);
+        }
+    }
+
+    // Assign global symbol ranges and rewrite ids for every bundle that needs GPU work.
+    size_t sym_base = 0;
+    for (size_t idx : valid) {
+        BundleWork& bw = work[idx];
+        bool needs_gpu = false;
+        for (int pi : bw.plan_of_func) {
+            if (plans[pi].kind != 3) { needs_gpu = true; break; }
+        }
+        if (!needs_gpu) continue;
+        ParsedIrBundleBatch& pb = parsed[idx];
+        if (pb.syms.size() > (size_t)MAX_SYMBOL || sym_base + pb.syms.size() > (size_t)MAX_SYMBOL) {
+            bw.failed = true;
+            bw.error = "ir-bundle: symbol table too large for server batch";
+            errs_out[idx] = bw.error;
+            continue;
+        }
+        std::string rerr;
+        if (!rewrite_bundle_symbol_ids(pb, sym_base, rerr)) {
+            bw.failed = true;
+            bw.error = rerr;
+            errs_out[idx] = rerr;
+            continue;
+        }
+        bw.sym_base = sym_base;
+        sym_base += pb.syms.size();
+    }
+
+    // Group identical cacheable misses in this wave onto one representative job.
+    std::unordered_map<ComdatMemoKey, int, ComdatMemoKeyHash> pending;
+    if (memo_on) {
+        for (size_t idx : valid) {
+            if (work[idx].failed) continue;
+            for (int pi : work[idx].plan_of_func) {
+                if (plans[pi].kind != 1) continue;
+                auto it = pending.find(plans[pi].canon.key);
+                if (it != pending.end()) {
+                    plans[pi].kind = 2;
+                    plans[pi].rep = it->second;
+                } else {
+                    pending.emplace(plans[pi].canon.key, pi);
+                }
+            }
+        }
+    }
 
     std::vector<IrOp> all_ops;
     std::vector<FuncJob> all_jobs;
     std::vector<IrFuncMeta> all_metas;
-    std::vector<size_t> included;
-    size_t sym_base = 0;
     for (size_t idx : valid) {
+        BundleWork& bw = work[idx];
+        if (bw.failed) continue;
         ParsedIrBundleBatch& pb = parsed[idx];
-        if (pb.syms.size() > (size_t)MAX_SYMBOL ||
-            sym_base + pb.syms.size() > (size_t)MAX_SYMBOL) {
-            errs_out[idx] = "ir-bundle: symbol table too large for server batch";
-            continue;
+        for (size_t lj = 0; lj < pb.funcs.size(); ++lj) {
+            const int pi = bw.plan_of_func[lj];
+            FuncPlan& fp = plans[pi];
+            if (fp.kind != 0 && fp.kind != 1) continue;
+            const IrFuncMeta& fm = pb.metas[lj];
+            if ((size_t)fm.ir_off > pb.ops.size() || (size_t)fm.ir_len > pb.ops.size() - fm.ir_off ||
+                all_ops.size() + fm.ir_len > 0xFFFFFFFFu ||
+                all_jobs.size() + 1 > 0xFFFFFFFFu || all_metas.size() + 1 > 0xFFFFFFFFu) {
+                bw.failed = true;
+                bw.error = "ir-bundle: server batch is too large";
+                if (errs_out[idx].empty()) errs_out[idx] = bw.error;
+                break;
+            }
+            IrFuncMeta outm = fm;
+            outm.ir_off = (uint32_t)all_ops.size();
+            const size_t copy_start = (size_t)fm.ir_off;
+            all_ops.insert(all_ops.end(), pb.ops.begin() + copy_start,
+                           pb.ops.begin() + copy_start + fm.ir_len);
+            fp.job_index = (int)all_jobs.size();
+            all_jobs.push_back(pb.jobs[lj]);
+            all_metas.push_back(outm);
         }
-        std::string rewrite_err;
-        if (!rewrite_bundle_symbol_ids(pb, sym_base, rewrite_err)) {
-            errs_out[idx] = rewrite_err;
-            continue;
-        }
-        if (all_ops.size() + pb.ops.size() > 0xFFFFFFFFu ||
-            all_jobs.size() + pb.jobs.size() > 0xFFFFFFFFu ||
-            all_metas.size() + pb.metas.size() > 0xFFFFFFFFu) {
-            errs_out[idx] = "ir-bundle: server batch is too large";
-            continue;
-        }
-        pb.sym_base = sym_base;
-        pb.op_base = all_ops.size();
-        pb.job_base = all_jobs.size();
-        all_ops.insert(all_ops.end(), pb.ops.begin(), pb.ops.end());
-        for (IrFuncMeta& fm : pb.metas) {
-            fm.ir_off += (uint32_t)pb.op_base;
-            all_metas.push_back(fm);
-        }
-        all_jobs.insert(all_jobs.end(), pb.jobs.begin(), pb.jobs.end());
-        pb.included = true;
-        included.push_back(idx);
-        sym_base += pb.syms.size();
-        std::vector<IrOp>().swap(pb.ops);
     }
-    if (included.empty()) return true;
 
-    auto fail_all = [&](const std::string& message) -> bool {
-        for (size_t idx : included) {
-            if (errs_out[idx].empty()) errs_out[idx] = message;
-        }
-        return false;
-    };
+    bool wave_failed = false;
+    uint32_t code_used = 0, reloc_used = 0;
+    std::vector<FuncJob> out_jobs;
+    std::vector<uint8_t> code_arena;
+    std::vector<RelocRec> relocs;
 
-    const uint32_t nfuncs = (uint32_t)all_jobs.size();
-    const uint32_t nuse = (uint32_t)all_ops.size();
-    IrBundleWorkspace::Impl local_impl;
-    IrBundleWorkspace::Impl* ws = &local_impl;
-    if (!workspace || !workspace->impl) {
-        cudaError_t ce = cudaFree(0);
-        if (ce != cudaSuccess) return fail_all(std::string("ir-bundle: CUDA init failed: ") + cudaGetErrorString(ce));
-        if (workspace) {
-            workspace->impl = new (std::nothrow) IrBundleWorkspace::Impl();
-            if (!workspace->impl) return fail_all("ir-bundle: out of memory");
+    if (!all_jobs.empty()) {
+        const uint32_t nfuncs = (uint32_t)all_jobs.size();
+        const uint32_t nuse = (uint32_t)all_ops.size();
+        IrBundleWorkspace::Impl local_impl;
+        IrBundleWorkspace::Impl* ws = &local_impl;
+        if (!workspace || !workspace->impl) {
+            cudaError_t ce = cudaFree(0);
+            if (ce != cudaSuccess) {
+                const std::string msg = std::string("ir-bundle: CUDA init failed: ") + cudaGetErrorString(ce);
+                for (size_t idx : valid) if (!work[idx].failed && errs_out[idx].empty()) errs_out[idx] = msg;
+                print_stats();
+                return false;
+            }
+            if (workspace) {
+                workspace->impl = new (std::nothrow) IrBundleWorkspace::Impl();
+                if (!workspace->impl) {
+                    const std::string msg = "ir-bundle: out of memory";
+                    for (size_t idx : valid) if (!work[idx].failed && errs_out[idx].empty()) errs_out[idx] = msg;
+                    print_stats();
+                    return false;
+                }
+                ws = workspace->impl;
+            }
+        } else {
             ws = workspace->impl;
         }
-    } else {
-        ws = workspace->impl;
+        IrOp*& d_ops = ws->d_ops; FuncJob*& d_jobs = ws->d_jobs; IrFuncMeta*& d_meta = ws->d_meta;
+        uint32_t*& d_scratch = ws->d_scratch; uint32_t*& d_next = ws->d_next; uint32_t*& d_ir2b = ws->d_ir2b;
+        uint8_t*& d_code = ws->d_code; uint32_t*& d_code_bump = ws->d_code_bump;
+        RelocRec*& d_reloc = ws->d_reloc; uint32_t*& d_reloc_bump = ws->d_reloc_bump;
+        TuEnv*& d_env = ws->d_env; TypeRec*& d_types = ws->d_types;
+        uint32_t code_cap = (uint32_t)std::max<size_t>(1u << 20, all_ops.size() * 64u + 4096u);
+        uint32_t reloc_cap = (uint32_t)std::max<size_t>(4096u, all_ops.size() * 2u + 64u);
+        size_t scratch_words = (size_t)nuse + 32u;
+        std::string cuda_err;
+        auto ck = [&](cudaError_t e, const char* what) -> bool {
+            if (e == cudaSuccess) return true;
+            cuda_err = std::string("ir-bundle: CUDA ") + what + ": " + cudaGetErrorString(e);
+            return false;
+        };
+        auto fail_wave = [&](const std::string& msg) -> bool {
+            wave_failed = true;
+            for (size_t idx : valid) {
+                if (!work[idx].failed && errs_out[idx].empty()) errs_out[idx] = msg;
+            }
+            print_stats();
+            return false;
+        };
+        if (!ck(ensure_ws_buffer(d_ops, ws->cap_ops, all_ops.size() * sizeof(IrOp)), "alloc ops") ||
+            !ck(ensure_ws_buffer(d_jobs, ws->cap_jobs, all_jobs.size() * sizeof(FuncJob)), "alloc jobs") ||
+            !ck(ensure_ws_buffer(d_meta, ws->cap_meta, all_metas.size() * sizeof(IrFuncMeta)), "alloc meta") ||
+            !ck(ensure_ws_buffer(d_scratch, ws->cap_scratch, scratch_words * sizeof(uint32_t)), "alloc scratch") ||
+            !ck(ensure_ws_buffer(d_next, ws->cap_next, sizeof(uint32_t)), "alloc next") ||
+            !ck(ensure_ws_buffer(d_ir2b, ws->cap_ir2b, (size_t)nuse * sizeof(uint32_t)), "alloc ir2b") ||
+            !ck(ensure_ws_buffer(d_code, ws->cap_code, code_cap), "alloc code") ||
+            !ck(ensure_ws_buffer(d_code_bump, ws->cap_code_bump, sizeof(uint32_t)), "alloc code bump") ||
+            !ck(ensure_ws_buffer(d_reloc, ws->cap_reloc, (size_t)reloc_cap * sizeof(RelocRec)), "alloc relocs") ||
+            !ck(ensure_ws_buffer(d_reloc_bump, ws->cap_reloc_bump, sizeof(uint32_t)), "alloc reloc bump") ||
+            !ck(ensure_ws_buffer(d_types, ws->cap_types, 6 * sizeof(TypeRec)), "alloc types") ||
+            !ck(ensure_ws_buffer(d_env, ws->cap_env, sizeof(TuEnv)), "alloc env")) {
+            fail_wave(cuda_err);
+            return false;
+        }
+
+        TypeRec htypes[6];
+        memset(htypes, 0, sizeof htypes);
+        htypes[0].kind = TY_VOID; htypes[1].kind = TY_I32; htypes[2].kind = TY_F64;
+        htypes[3].base = 0; htypes[4].base = 1; htypes[5].base = 2;
+        TuEnv henv; memset(&henv, 0, sizeof henv);
+        henv.types = d_types; henv.num_types = 6; henv.max_types = 6; henv.num_syms = 0;
+
+        if (!ck(cudaMemcpy(d_ops, all_ops.data(), all_ops.size() * sizeof(IrOp), cudaMemcpyHostToDevice), "copy ops") ||
+            !ck(cudaMemcpy(d_jobs, all_jobs.data(), all_jobs.size() * sizeof(FuncJob), cudaMemcpyHostToDevice), "copy jobs") ||
+            !ck(cudaMemcpy(d_meta, all_metas.data(), all_metas.size() * sizeof(IrFuncMeta), cudaMemcpyHostToDevice), "copy meta") ||
+            !ck(cudaMemcpy(d_types, htypes, sizeof htypes, cudaMemcpyHostToDevice), "copy types") ||
+            !ck(cudaMemcpy(d_env, &henv, sizeof henv, cudaMemcpyHostToDevice), "copy env")) {
+            fail_wave(cuda_err);
+            return false;
+        }
+
+        uint32_t blocks = 4;
+        if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
+            !ck(cudaMemset(d_scratch, 0, scratch_words * sizeof(uint32_t)), "memset scratch") ||
+            !ck(cudaMemset(d_ir2b, 0, (size_t)nuse * sizeof(uint32_t)), "memset ir2b")) {
+            fail_wave(cuda_err);
+            return false;
+        }
+        optimize_functions(d_jobs, nullptr, d_env, nfuncs, d_next, d_ops, d_meta, d_scratch, blocks);
+        if (!ck(cudaGetLastError(), "optimize launch") || !ck(cudaDeviceSynchronize(), "optimize sync")) {
+            fail_wave(cuda_err);
+            return false;
+        }
+
+        if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
+            !ck(cudaMemset(d_code_bump, 0, sizeof(uint32_t)), "memset code bump") ||
+            !ck(cudaMemset(d_reloc_bump, 0, sizeof(uint32_t)), "memset reloc bump") ||
+            !ck(cudaMemset(d_code, 0, code_cap), "memset code")) {
+            fail_wave(cuda_err);
+            return false;
+        }
+        lower_functions(d_jobs, nullptr, nfuncs, d_next, d_ops, d_meta, d_ir2b, d_code, d_code_bump,
+                        code_cap, d_reloc, d_reloc_bump, reloc_cap, blocks);
+        if (!ck(cudaGetLastError(), "lower launch") || !ck(cudaDeviceSynchronize(), "lower sync")) {
+            fail_wave(cuda_err);
+            return false;
+        }
+
+        out_jobs.resize(nfuncs);
+        if (!ck(cudaMemcpy(out_jobs.data(), d_jobs, out_jobs.size() * sizeof(FuncJob), cudaMemcpyDeviceToHost), "copy jobs back") ||
+            !ck(cudaMemcpy(&code_used, d_code_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy code used") ||
+            !ck(cudaMemcpy(&reloc_used, d_reloc_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy reloc used")) {
+            fail_wave(cuda_err);
+            return false;
+        }
+        if (code_used > code_cap || reloc_used > reloc_cap) {
+            fail_wave("ir-bundle: lowered output overflow");
+            return false;
+        }
+        code_arena.resize(code_used);
+        relocs.resize(reloc_used);
+        if (code_used && !ck(cudaMemcpy(code_arena.data(), d_code, code_used, cudaMemcpyDeviceToHost), "copy code")) {
+            fail_wave(cuda_err);
+            return false;
+        }
+        if (reloc_used && !ck(cudaMemcpy(relocs.data(), d_reloc, (size_t)reloc_used * sizeof(RelocRec), cudaMemcpyDeviceToHost), "copy relocs")) {
+            fail_wave(cuda_err);
+            return false;
+        }
     }
-    IrOp*& d_ops = ws->d_ops; FuncJob*& d_jobs = ws->d_jobs; IrFuncMeta*& d_meta = ws->d_meta;
-    uint32_t*& d_scratch = ws->d_scratch; uint32_t*& d_next = ws->d_next; uint32_t*& d_ir2b = ws->d_ir2b;
-    uint8_t*& d_code = ws->d_code; uint32_t*& d_code_bump = ws->d_code_bump;
-    RelocRec*& d_reloc = ws->d_reloc; uint32_t*& d_reloc_bump = ws->d_reloc_bump;
-    TuEnv*& d_env = ws->d_env; TypeRec*& d_types = ws->d_types;
-    uint32_t code_cap = (uint32_t)std::max<size_t>(1u << 20, all_ops.size() * 64u + 4096u);
-    uint32_t reloc_cap = (uint32_t)std::max<size_t>(4096u, all_ops.size() * 2u + 64u);
-    size_t scratch_words = (size_t)nuse + 32u;
-    std::string cuda_err;
-    auto ck = [&](cudaError_t e, const char* what) -> bool {
-        if (e == cudaSuccess) return true;
-        cuda_err = std::string("ir-bundle: CUDA ") + what + ": " + cudaGetErrorString(e);
+    if (wave_failed) {
+        print_stats();
         return false;
+    }
+
+    auto fail_bundle = [&](size_t bi, std::string msg) {
+        if (work[bi].failed) return;
+        work[bi].failed = true;
+        work[bi].error = msg;
+        if (errs_out[bi].empty()) errs_out[bi] = msg;
     };
-    if (!ck(ensure_ws_buffer(d_ops, ws->cap_ops, all_ops.size() * sizeof(IrOp)), "alloc ops") ||
-        !ck(ensure_ws_buffer(d_jobs, ws->cap_jobs, all_jobs.size() * sizeof(FuncJob)), "alloc jobs") ||
-        !ck(ensure_ws_buffer(d_meta, ws->cap_meta, all_metas.size() * sizeof(IrFuncMeta)), "alloc meta") ||
-        !ck(ensure_ws_buffer(d_scratch, ws->cap_scratch, scratch_words * sizeof(uint32_t)), "alloc scratch") ||
-        !ck(ensure_ws_buffer(d_next, ws->cap_next, sizeof(uint32_t)), "alloc next") ||
-        !ck(ensure_ws_buffer(d_ir2b, ws->cap_ir2b, (size_t)nuse * sizeof(uint32_t)), "alloc ir2b") ||
-        !ck(ensure_ws_buffer(d_code, ws->cap_code, code_cap), "alloc code") ||
-        !ck(ensure_ws_buffer(d_code_bump, ws->cap_code_bump, sizeof(uint32_t)), "alloc code bump") ||
-        !ck(ensure_ws_buffer(d_reloc, ws->cap_reloc, (size_t)reloc_cap * sizeof(RelocRec)), "alloc relocs") ||
-        !ck(ensure_ws_buffer(d_reloc_bump, ws->cap_reloc_bump, sizeof(uint32_t)), "alloc reloc bump") ||
-        !ck(ensure_ws_buffer(d_types, ws->cap_types, 6 * sizeof(TypeRec)), "alloc types") ||
-        !ck(ensure_ws_buffer(d_env, ws->cap_env, sizeof(TuEnv)), "alloc env")) return fail_all(cuda_err);
 
-    TypeRec htypes[6];
-    memset(htypes, 0, sizeof htypes);
-    htypes[0].kind = TY_VOID; htypes[1].kind = TY_I32; htypes[2].kind = TY_F64;
-    htypes[3].base = 0; htypes[4].base = 1; htypes[5].base = 2;
-    TuEnv henv; memset(&henv, 0, sizeof henv);
-    henv.types = d_types; henv.num_types = 6; henv.max_types = 6; henv.num_syms = 0;
-
-    if (!ck(cudaMemcpy(d_ops, all_ops.data(), all_ops.size() * sizeof(IrOp), cudaMemcpyHostToDevice), "copy ops") ||
-        !ck(cudaMemcpy(d_jobs, all_jobs.data(), all_jobs.size() * sizeof(FuncJob), cudaMemcpyHostToDevice), "copy jobs") ||
-        !ck(cudaMemcpy(d_meta, all_metas.data(), all_metas.size() * sizeof(IrFuncMeta), cudaMemcpyHostToDevice), "copy meta") ||
-        !ck(cudaMemcpy(d_types, htypes, sizeof htypes, cudaMemcpyHostToDevice), "copy types") ||
-        !ck(cudaMemcpy(d_env, &henv, sizeof henv, cudaMemcpyHostToDevice), "copy env")) return fail_all(cuda_err);
-
-    uint32_t blocks = 4;
-    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
-        !ck(cudaMemset(d_scratch, 0, scratch_words * sizeof(uint32_t)), "memset scratch") ||
-        !ck(cudaMemset(d_ir2b, 0, (size_t)nuse * sizeof(uint32_t)), "memset ir2b")) return fail_all(cuda_err);
-    optimize_functions(d_jobs, nullptr, d_env, nfuncs, d_next, d_ops, d_meta, d_scratch, blocks);
-    if (!ck(cudaGetLastError(), "optimize launch") || !ck(cudaDeviceSynchronize(), "optimize sync")) return fail_all(cuda_err);
-
-    if (!ck(cudaMemset(d_next, 0, sizeof(uint32_t)), "memset next") ||
-        !ck(cudaMemset(d_code_bump, 0, sizeof(uint32_t)), "memset code bump") ||
-        !ck(cudaMemset(d_reloc_bump, 0, sizeof(uint32_t)), "memset reloc bump") ||
-        !ck(cudaMemset(d_code, 0, code_cap), "memset code")) return fail_all(cuda_err);
-    lower_functions(d_jobs, nullptr, nfuncs, d_next, d_ops, d_meta, d_ir2b, d_code, d_code_bump,
-                    code_cap, d_reloc, d_reloc_bump, reloc_cap, blocks);
-    if (!ck(cudaGetLastError(), "lower launch") || !ck(cudaDeviceSynchronize(), "lower sync")) return fail_all(cuda_err);
-
-    std::vector<FuncJob> out_jobs(nfuncs);
-    uint32_t code_used = 0, reloc_used = 0;
-    if (!ck(cudaMemcpy(out_jobs.data(), d_jobs, out_jobs.size() * sizeof(FuncJob), cudaMemcpyDeviceToHost), "copy jobs back") ||
-        !ck(cudaMemcpy(&code_used, d_code_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy code used") ||
-        !ck(cudaMemcpy(&reloc_used, d_reloc_bump, sizeof(uint32_t), cudaMemcpyDeviceToHost), "copy reloc used")) return fail_all(cuda_err);
-    if (code_used > code_cap || reloc_used > reloc_cap) return fail_all("ir-bundle: lowered output overflow");
-
-    std::vector<uint8_t> code_arena(code_used);
-    std::vector<RelocRec> relocs(reloc_used);
-    if (code_used && !ck(cudaMemcpy(code_arena.data(), d_code, code_used, cudaMemcpyDeviceToHost), "copy code")) return fail_all(cuda_err);
-    if (reloc_used && !ck(cudaMemcpy(relocs.data(), d_reloc, (size_t)reloc_used * sizeof(RelocRec), cudaMemcpyDeviceToHost), "copy relocs")) return fail_all(cuda_err);
-
-    for (size_t idx : included) {
-        ParsedIrBundleBatch& pb = parsed[idx];
-        const size_t func_count = pb.funcs.size();
-        bool bad = false;
-        for (size_t lj = 0; lj < func_count; ++lj) {
-            const FuncJob& fj = out_jobs[pb.job_base + lj];
+    // Materialize raw misses and cacheable representatives first.
+    for (size_t idx : valid) {
+        BundleWork& bw = work[idx];
+        if (bw.failed) continue;
+        const ParsedIrBundleBatch& pb = parsed[idx];
+        for (size_t lj = 0; lj < pb.funcs.size(); ++lj) {
+            const int pi = bw.plan_of_func[lj];
+            FuncPlan& fp = plans[pi];
+            if (fp.kind == 2) continue;
+            auto fail_plan = [&](const std::string& msg) {
+                fp.failed = true;
+                fp.error = msg;
+                fail_bundle(idx, msg);
+            };
+            if (fp.kind == 3) {
+                if (!materialize_cached_entry(fp, *fp.hit, fp.out_relocs)) {
+                    fail_plan("ir-bundle: invalid cached function");
+                    break;
+                }
+                fp.out_code = fp.hit->code;
+                continue;
+            }
+            const FuncJob& fj = out_jobs[(size_t)fp.job_index];
             if (fj.error_code != 0) {
-                errs_out[idx] = "ir-bundle: backend error " + std::to_string(fj.error_code) +
-                                " in function " + std::to_string(lj);
+                fp.backend_code = fj.error_code;
+                fail_plan("ir-bundle: backend error " + std::to_string(fj.error_code) +
+                          " in function " + std::to_string(lj));
+                break;
+            }
+            if (fj.code_off > code_used || fj.code_len > code_used - fj.code_off) {
+                fail_plan("ir-bundle: lowered code range out of bounds");
+                break;
+            }
+            const uint32_t old_reloc_off = fj.reloc_off;
+            if (old_reloc_off > reloc_used || fj.reloc_count > reloc_used - old_reloc_off) {
+                fail_plan("ir-bundle: relocation range out of bounds");
+                break;
+            }
+            fp.out_code.assign(code_arena.begin() + fj.code_off, code_arena.begin() + fj.code_off + fj.code_len);
+            fp.out_relocs.clear();
+            fp.out_relocs.reserve(fj.reloc_count);
+            if (fp.kind == 1) fp.canonical_relocs.clear();
+            bool bad_reloc = false;
+            for (uint32_t k = 0; k < fj.reloc_count; ++k) {
+                RelocRec r = relocs[(size_t)old_reloc_off + k];
+                if (fp.kind == 1) {
+                    if (r.target_kind != (uint8_t)REL_SYM) {
+                        fail_plan("ir-bundle: unsupported non-symbol relocation target kind");
+                        bad_reloc = true;
+                        break;
+                    }
+                    if ((size_t)r.target_id < bw.sym_base ||
+                        (size_t)r.target_id >= bw.sym_base + pb.syms.size()) {
+                        fail_plan("ir-bundle: relocation target symbol out of range");
+                        bad_reloc = true;
+                        break;
+                    }
+                    const uint32_t local_id = (uint32_t)((size_t)r.target_id - bw.sym_base);
+                    auto tit = fp.canon.sym_to_token.find(local_id);
+                    if (tit == fp.canon.sym_to_token.end()) {
+                        fail_plan("ir-bundle: memo relocation target missing");
+                        bad_reloc = true;
+                        break;
+                    }
+                    ComdatMemoReloc cr{};
+                    cr.offset = r.offset;
+                    cr.addend = r.addend;
+                    cr.type = r.type;
+                    cr.target_kind = r.target_kind;
+                    cr.target_token = tit->second;
+                    fp.canonical_relocs.push_back(cr);
+                    r.target_id = local_id;
+                } else if (r.target_kind == (uint8_t)REL_SYM) {
+                    if ((size_t)r.target_id < bw.sym_base ||
+                        (size_t)r.target_id >= bw.sym_base + pb.syms.size()) {
+                        fail_plan("ir-bundle: relocation target symbol out of range");
+                        bad_reloc = true;
+                        break;
+                    }
+                    r.target_id = (uint32_t)((size_t)r.target_id - bw.sym_base);
+                }
+                fp.out_relocs.push_back(r);
+            }
+            if (bad_reloc) break;
+        }
+    }
+
+    // Resolve pending duplicates from their representative's canonical output.
+    for (size_t pi = 0; pi < plans.size(); ++pi) {
+        FuncPlan& fp = plans[pi];
+        if (fp.kind != 2) continue;
+        BundleWork& bw = work[fp.bi];
+        if (bw.failed) continue;
+        const FuncPlan& rp = plans[(size_t)fp.rep];
+        if (rp.failed || work[rp.bi].failed) {
+            if (rp.backend_code != 0) {
+                const std::string msg = "ir-bundle: backend error " + std::to_string(rp.backend_code) +
+                                        " in function " + std::to_string(fp.lj);
+                fail_bundle(fp.bi, msg);
+            } else {
+                const std::string msg = rp.error.empty()
+                                            ? (work[rp.bi].error.empty() ? "ir-bundle: representative function failed"
+                                                                         : work[rp.bi].error)
+                                            : rp.error;
+                fail_bundle(fp.bi, msg);
+            }
+            continue;
+        }
+        if (rp.canon.token_sym_ids.size() != fp.canon.token_sym_ids.size()) {
+            fail_bundle(fp.bi, "ir-bundle: memo symbol table mismatch");
+            continue;
+        }
+        fp.out_code = rp.out_code;
+        fp.out_relocs.clear();
+        fp.out_relocs.reserve(rp.canonical_relocs.size());
+        bool bad = false;
+        for (const ComdatMemoReloc& cr : rp.canonical_relocs) {
+            if (cr.target_token >= fp.canon.token_sym_ids.size() || cr.target_kind != (uint8_t)REL_SYM) {
+                fail_bundle(fp.bi, "ir-bundle: memo relocation target mismatch");
                 bad = true;
                 break;
             }
+            RelocRec r{};
+            r.offset = cr.offset;
+            r.target_id = fp.canon.token_sym_ids[cr.target_token];
+            r.addend = cr.addend;
+            r.type = cr.type;
+            r.target_kind = cr.target_kind;
+            fp.out_relocs.push_back(r);
         }
-        if (bad) continue;
+        (void)bad;
+    }
 
+    // Repack each bundle into deterministic function order for build_elf and cache tests.
+    for (size_t idx : valid) {
+        BundleWork& bw = work[idx];
+        if (bw.failed) continue;
+        ParsedIrBundleBatch& pb = parsed[idx];
+        const size_t func_count = pb.funcs.size();
         std::vector<FuncJob> bundle_jobs(func_count);
         std::vector<uint8_t> bundle_code;
         std::vector<RelocRec> bundle_relocs;
         bool ok = true;
-        for (size_t lj = 0; lj < func_count && ok; ++lj) {
-            FuncJob fj = out_jobs[pb.job_base + lj];
-            if (fj.code_off > code_used || fj.code_len > code_used - fj.code_off) {
-                errs_out[idx] = "ir-bundle: lowered code range out of bounds";
-                ok = false;
-                break;
-            }
-            size_t new_off = bundle_code.size();
-            if (new_off > 0xFFFFFFFFu) {
-                errs_out[idx] = "ir-bundle: lowered code too large";
-                ok = false;
-                break;
-            }
-            size_t slot = fj.code_len ? ((static_cast<size_t>(fj.code_len) + 15u) & ~static_cast<size_t>(15u)) : 0u;
-            bundle_code.resize(new_off + slot, 0);
-            if (fj.code_len) memcpy(bundle_code.data() + new_off, code_arena.data() + fj.code_off, fj.code_len);
-            fj.code_off = (uint32_t)new_off;
-
-            const uint32_t old_reloc_off = fj.reloc_off;
-            if (old_reloc_off > reloc_used || fj.reloc_count > reloc_used - old_reloc_off) {
-                errs_out[idx] = "ir-bundle: relocation range out of bounds";
-                ok = false;
-                break;
-            }
-            if (bundle_relocs.size() > 0xFFFFFFFFu) {
-                errs_out[idx] = "ir-bundle: too many relocations";
-                ok = false;
-                break;
-            }
-            fj.reloc_off = (uint32_t)bundle_relocs.size();
-            for (uint32_t k = 0; k < fj.reloc_count; ++k) {
-                RelocRec r = relocs[(size_t)old_reloc_off + k];
-                if (r.target_kind == REL_SYM) {
-                    if ((size_t)r.target_id < pb.sym_base ||
-                        (size_t)r.target_id >= pb.sym_base + pb.syms.size()) {
-                        errs_out[idx] = "ir-bundle: relocation target symbol out of range";
-                        ok = false;
-                        break;
-                    }
-                    r.target_id = (uint32_t)((size_t)r.target_id - pb.sym_base);
-                }
-                bundle_relocs.push_back(r);
-            }
-            bundle_jobs[lj] = fj;
-        }
-        if (!ok) continue;
         std::string berr;
-        if (!build_elf(pb.syms, pb.funcs, bundle_jobs, bundle_code, bundle_relocs, elf_outs[idx], berr)) {
-            errs_out[idx] = berr;
+        for (size_t lj = 0; lj < func_count && ok; ++lj) {
+            const int pi = bw.plan_of_func[lj];
+            const FuncPlan& fp = plans[pi];
+            if (fp.failed) {
+                berr = fp.error.empty() ? "ir-bundle: function failed" : fp.error;
+                ok = false;
+                break;
+            }
+            const size_t new_off = bundle_code.size();
+            if (new_off > 0xFFFFFFFFu || fp.out_code.size() > 0xFFFFFFFFu ||
+                bundle_relocs.size() > 0xFFFFFFFFu || fp.out_relocs.size() > 0xFFFFFFFFu) {
+                berr = "ir-bundle: lowered output too large";
+                ok = false;
+                break;
+            }
+            const size_t code_len = fp.out_code.size();
+            const size_t slot = code_len ? ((code_len + 15u) & ~size_t(15u)) : 0u;
+            bundle_code.resize(new_off + slot, 0);
+            if (code_len) memcpy(bundle_code.data() + new_off, fp.out_code.data(), code_len);
+            FuncJob fj = pb.jobs[lj];
+            fj.code_off = (uint32_t)new_off;
+            fj.code_len = (uint32_t)code_len;
+            fj.reloc_off = (uint32_t)bundle_relocs.size();
+            fj.reloc_count = (uint32_t)fp.out_relocs.size();
+            fj.error_code = 0;
+            bundle_jobs[lj] = fj;
+            bundle_relocs.insert(bundle_relocs.end(), fp.out_relocs.begin(), fp.out_relocs.end());
+        }
+        if (!ok) {
+            fail_bundle(idx, berr);
+            continue;
+        }
+        std::string e;
+        if (!build_elf(pb.syms, pb.funcs, bundle_jobs, bundle_code, bundle_relocs, elf_outs[idx], e)) {
+            fail_bundle(idx, e);
+            continue;
+        }
+        if (memo_on) {
+            for (size_t lj = 0; lj < func_count; ++lj) {
+                const int pi = bw.plan_of_func[lj];
+                FuncPlan& fp = plans[pi];
+                if (fp.kind != 1 || !fp.canon.cacheable) continue;
+                ComdatMemoEntry entry;
+                entry.code = std::move(fp.out_code);
+                entry.relocs = std::move(fp.canonical_relocs);
+                entry.token_count = (uint32_t)fp.canon.token_sym_ids.size();
+                memo_impl->put(fp.canon.key, std::move(entry));
+            }
         }
     }
+
+    print_stats();
     return true;
+}
+
+} // namespace
+
+bool ir_bundle_compile_file(const std::string& path, std::vector<uint8_t>& elf_out, std::string& err,
+                            IrBundleWorkspace* workspace, IrBundleMemo* memo) {
+    std::vector<std::string> paths;
+    paths.push_back(path);
+    std::vector<std::vector<uint8_t>> elfs;
+    std::vector<std::string> errs;
+    const bool wave_ok = ir_bundle_compile_impl(paths, elfs, errs, workspace, memo);
+    if (!wave_ok) {
+        if (!errs.empty() && !errs[0].empty()) err = errs[0];
+        else err = "ir-bundle: compile failed";
+        return false;
+    }
+    if (errs.empty() || !errs[0].empty()) {
+        err = !errs.empty() ? errs[0] : "ir-bundle: compile failed";
+        return false;
+    }
+    if (elfs.empty() || elfs[0].empty()) {
+        err = "ir-bundle: missing compiler output";
+        return false;
+    }
+    elf_out.swap(elfs[0]);
+    return true;
+}
+
+bool ir_bundle_compile_files(const std::vector<std::string>& paths,
+                             std::vector<std::vector<uint8_t>>& elf_outs,
+                             std::vector<std::string>& errs_out,
+                             IrBundleWorkspace* workspace,
+                             IrBundleMemo* memo) {
+    return ir_bundle_compile_impl(paths, elf_outs, errs_out, workspace, memo);
 }

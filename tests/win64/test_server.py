@@ -7,6 +7,7 @@ compile, notice every changed file, and never be the reason that a compile fails
 import concurrent.futures
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -425,6 +426,140 @@ def main():
                       and bad_res[3][0] == 0 and bad_obj_good3.is_file())
             check("server microbatch isolates one bad bundle per client", bad_ok, (bad_res,))
             check("microbatch isolation server stops cleanly", run(d, "--server-stop")[0] == 0)
+
+            # Resident-server COMDAT function memoization (host memory, enabled by default).
+            memo_dir = ir_dir / "comdat_memo"
+            memo_dir.mkdir()
+
+            def make_memo_bundle(tag, tail, arg):
+                src = ir_dir / f"{tag}.i"
+                src.write_text(
+                    "inline int memo_helper(int x) { return x + 1; }\n"
+                    f"inline int memo_shared(int x) {{ return memo_helper(x) + {tail}; }}\n"
+                    f"int main() {{ return memo_shared({arg}); }}\n",
+                    encoding="utf-8",
+                )
+                bun = ir_dir / f"{tag}.gxir"
+                fr = subprocess.run(
+                    [str(front_cpu), "--cpu", "--export-all", "--ir-bundle", str(bun), str(src)],
+                    cwd=str(d), capture_output=True, text=True, timeout=60)
+                return bun, fr
+
+            memo_a, memo_fa = make_memo_bundle("memo_a", 2, 4)
+            memo_b, memo_fb = make_memo_bundle("memo_b", 2, 9)
+            memo_mut, memo_fm = make_memo_bundle("memo_mut", 6, 4)
+            check("comdat memo bundles build",
+                  all(fr.returncode == 0 for fr in (memo_fa, memo_fb, memo_fm))
+                  and all(p.is_file() for p in (memo_a, memo_b, memo_mut)),
+                  (memo_fa.stderr[:200], memo_fb.stderr[:200], memo_fm.stderr[:200]))
+
+            local_dir = memo_dir / "local"
+            local_dir.mkdir()
+            local_a = local_dir / "a.obj"
+            local_b = local_dir / "b.obj"
+            local_mut = local_dir / "mut.obj"
+            local_results = []
+            for bun, obj in ((memo_a, local_a), (memo_b, local_b), (memo_mut, local_mut)):
+                rc, out = run(d, "-c", "--from-ir", str(bun), "-o", str(obj),
+                              env_extra={"GPU2EXE_SERVER": "0", "GPU2EXE_COMDAT_MEMO": "0"})
+                local_results.append((rc, out))
+            check("comdat memo local baseline builds",
+                  all(r[0] == 0 and obj.is_file()
+                      for r, obj in zip(local_results, (local_a, local_b, local_mut))),
+                  local_results)
+
+            def memo_counts(out):
+                m = re.search(r"\[comdat-memo\] hits=(\d+) misses=(\d+) inserts=(\d+) evictions=(\d+) "
+                              r"entries=(\d+) bytes=(\d+)", out)
+                return tuple(int(x) for x in m.groups()) if m else None
+
+            def link_and_run(obj, want):
+                exe = obj.with_suffix(".exe")
+                lrc, lout = run(d, str(obj), "-o", str(exe))
+                if lrc != 0 or not exe.is_file():
+                    return False, ("link", lrc, lout)
+                rrc = subprocess.run([str(exe)], cwd=d, timeout=20).returncode
+                return rrc == want, ("run", rrc, want)
+
+            run(d, "--server-stop")
+            check("comdat memo server starts",
+                  run(d, "--server-start", env_extra={"GPU2EXE_SERVER_MICROBATCH_MS": "0",
+                                                       "GPU2EXE_COMDAT_MEMO_STATS": "1"})[0] == 0)
+            srv_a = memo_dir / "srv_a.obj"
+            srv_b = memo_dir / "srv_b.obj"
+            srv_mut = memo_dir / "srv_mut.obj"
+            rc_a, out_a = run(d, "-c", "--from-ir", str(memo_a), "-o", str(srv_a))
+            counts_a = memo_counts(out_a)
+            rc_b, out_b = run(d, "-c", "--from-ir", str(memo_b), "-o", str(srv_b))
+            counts_b = memo_counts(out_b)
+            rc_mut, out_mut = run(d, "-c", "--from-ir", str(memo_mut), "-o", str(srv_mut))
+            counts_mut = memo_counts(out_mut)
+            check("comdat memo first compile populates cache",
+                  rc_a == 0 and srv_a.is_file() and counts_a is not None
+                  and counts_a[0] == 0 and counts_a[2] >= 1,
+                  (rc_a, out_a, counts_a))
+            check("comdat memo second bundle hits and matches uncached bytes",
+                  rc_b == 0 and srv_b.is_file() and counts_b is not None
+                  and counts_b[0] >= 1 and counts_b[1] == 0
+                  and local_b.is_file() and srv_b.read_bytes() == local_b.read_bytes(),
+                  (rc_b, out_b, counts_b))
+            ok_link_b, detail_b = link_and_run(srv_b, 12)
+            check("comdat memo hit object links and runs", ok_link_b, detail_b)
+            check("comdat memo mutated body misses and compiles fresh",
+                  rc_mut == 0 and srv_mut.is_file() and counts_mut is not None
+                  and counts_mut[1] >= 1 and counts_mut[2] >= 1
+                  and local_mut.is_file() and srv_mut.read_bytes() == local_mut.read_bytes(),
+                  (rc_mut, out_mut, counts_mut))
+            ok_link_mut, detail_mut = link_and_run(srv_mut, 11)
+            check("comdat memo mutated object links and runs", ok_link_mut, detail_mut)
+            check("comdat memo server stops cleanly", run(d, "--server-stop")[0] == 0)
+
+            check("comdat memo restart server starts",
+                  run(d, "--server-start", env_extra={"GPU2EXE_SERVER_MICROBATCH_MS": "0",
+                                                       "GPU2EXE_COMDAT_MEMO_STATS": "1"})[0] == 0)
+            srv_b2 = memo_dir / "srv_b_after_stop.obj"
+            rc_b2, out_b2 = run(d, "-c", "--from-ir", str(memo_b), "-o", str(srv_b2))
+            counts_b2 = memo_counts(out_b2)
+            check("comdat memo clears on server stop",
+                  rc_b2 == 0 and srv_b2.is_file() and counts_b2 is not None
+                  and counts_b2[0] == 0 and counts_b2[2] >= 1
+                  and local_b.is_file() and srv_b2.read_bytes() == local_b.read_bytes(),
+                  (rc_b2, out_b2, counts_b2))
+            check("comdat memo restart server stops cleanly", run(d, "--server-stop")[0] == 0)
+
+            check("comdat memo disabled server starts",
+                  run(d, "--server-start", env_extra={"GPU2EXE_SERVER_MICROBATCH_MS": "0",
+                                                       "GPU2EXE_COMDAT_MEMO": "0",
+                                                       "GPU2EXE_COMDAT_MEMO_STATS": "1"})[0] == 0)
+            off_a = memo_dir / "off_a.obj"
+            off_b = memo_dir / "off_b.obj"
+            rc_oa, out_oa = run(d, "-c", "--from-ir", str(memo_a), "-o", str(off_a))
+            rc_ob, out_ob = run(d, "-c", "--from-ir", str(memo_b), "-o", str(off_b))
+            check("comdat memo env=0 bypasses cache",
+                  rc_oa == 0 and rc_ob == 0 and off_a.is_file() and off_b.is_file()
+                  and memo_counts(out_oa) is None and memo_counts(out_ob) is None
+                  and local_a.is_file() and off_a.read_bytes() == local_a.read_bytes()
+                  and local_b.is_file() and off_b.read_bytes() == local_b.read_bytes(),
+                  (rc_oa, out_oa, rc_ob, out_ob))
+            check("comdat memo disabled server stops cleanly", run(d, "--server-stop")[0] == 0)
+
+            # Concurrent group reuses one COMDAT within a single wave and keeps byte parity.
+            check("comdat memo microbatch server starts",
+                  run(d, "--server-start", "--server-microbatch-ms", "500")[0] == 0)
+            grp_a = memo_dir / "group_a.obj"
+            grp_b = memo_dir / "group_b.obj"
+            grp_res = concurrent_from_ir([(memo_a, grp_a), (memo_b, grp_b)])
+            check("comdat memo microbatch preserves COMDAT bytes",
+                  grp_res[0][0] == 0 and grp_res[1][0] == 0
+                  and grp_a.is_file() and grp_b.is_file()
+                  and local_a.is_file() and local_b.is_file()
+                  and grp_a.read_bytes() == local_a.read_bytes()
+                  and grp_b.read_bytes() == local_b.read_bytes(),
+                  grp_res)
+            ok_ga, detail_ga = link_and_run(grp_a, 7)
+            ok_gb, detail_gb = link_and_run(grp_b, 12)
+            check("comdat memo microbatch objects link and run", ok_ga and ok_gb, (detail_ga, detail_gb))
+            check("comdat memo microbatch server stops cleanly", run(d, "--server-stop")[0] == 0)
     check("temporary files are removed", not set(temp.glob("gpu2exe_*")) - before, set(temp.glob("gpu2exe_*")) - before)
     shutil.rmtree(temp, ignore_errors=True)
 

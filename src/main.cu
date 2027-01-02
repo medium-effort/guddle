@@ -309,6 +309,7 @@ struct DaemonState {
     size_t            h_pinned_cap = 0;
     size_t            last_big_tus = 0;
     IrBundleWorkspace ir_workspace;
+    IrBundleMemo      comdat_memo;
 
     void invalidate_vram_caches() {
         vfs_snap.invalidate();
@@ -1455,7 +1456,7 @@ static void compile_server_from_ir_group(const std::vector<ServerFromIrItem>& it
     for (const auto& item : items) paths.push_back(item.bundle_abs);
     std::vector<std::vector<uint8_t>> elfs;
     std::vector<std::string> errs;
-    const bool wave_ok = ir_bundle_compile_files(paths, elfs, errs, &state.ir_workspace);
+    const bool wave_ok = ir_bundle_compile_files(paths, elfs, errs, &state.ir_workspace, &state.comdat_memo);
     for (size_t i = 0; i < items.size(); ++i) {
         int code = 1;
         std::string err;
@@ -1657,7 +1658,8 @@ static int run_from_ir_local(const CliOpts& opt, DaemonState* daemon) {
     std::vector<uint8_t> elf;
     std::string err;
     IrBundleWorkspace* workspace = daemon ? &daemon->ir_workspace : nullptr;
-    if (!ir_bundle_compile_file(opt.from_ir, elf, err, workspace)) {
+    IrBundleMemo* memo = daemon ? &daemon->comdat_memo : nullptr;
+    if (!ir_bundle_compile_file(opt.from_ir, elf, err, workspace, memo)) {
         fprintf(stderr, "gpu2exe: %s\n", err.c_str());
         return 1;
     }
@@ -1888,6 +1890,8 @@ static int run_from_ir_list_local(const CliOpts& opt, DaemonState* daemon) {
     if (daemon) daemon->prepare_from_ir();
     IrBundleWorkspace local_workspace;
     IrBundleWorkspace* workspace = daemon ? &daemon->ir_workspace : &local_workspace;
+    IrBundleMemo local_memo;
+    IrBundleMemo* memo = daemon ? &daemon->comdat_memo : &local_memo;
     auto append_status = [&](const FromIrListEntry& entry, bool ok, long long elapsed_ms,
                              const std::string& text) -> bool {
         status << entry.index << '\t' << (ok ? "ok" : "fail") << '\t' << elapsed_ms << '\t';
@@ -1905,7 +1909,7 @@ static int run_from_ir_list_local(const CliOpts& opt, DaemonState* daemon) {
         std::vector<uint8_t> coff;
         std::string item_err;
         bool ok = false;
-        if (!ir_bundle_compile_file(entry.bundle, elf, item_err, workspace)) {
+        if (!ir_bundle_compile_file(entry.bundle, elf, item_err, workspace, memo)) {
             ok = false;
         } else if (!host_coff::elf_to_coff(elf.data(), elf.size(), coff, item_err)) {
             ok = false;
