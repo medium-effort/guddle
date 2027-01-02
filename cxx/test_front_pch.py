@@ -317,6 +317,10 @@ def main():
             if rc == 0 or "PCH:" not in err:
                 print("FAIL accepted malformed PCH counter (%s, rc=%d): %s" % (label, rc, err[:200]))
                 return 1
+            try:
+                bad_pch.unlink()
+            except OSError:
+                pass
             print("ok    rejects malformed PCH counter: %s" % label)
 
         # Snapshot headers whose table layout matches the payload but whose counts
@@ -376,6 +380,10 @@ def main():
             if rc == 0 or "table counts exceed allocated database capacity" not in err:
                 print("FAIL over-capacity PCH %s was not rejected (rc=%d): %s" % (label, rc, err[:200]))
                 return 1
+            try:
+                bad_pch.unlink()
+            except OSError:
+                pass
             print("ok    rejects over-capacity PCH table: %s" % label)
 
         # A token delta that only fits in u32 after truncation must be rejected.
