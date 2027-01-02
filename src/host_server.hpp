@@ -12,27 +12,35 @@
 namespace host_server {
 
 // ---- in a normal command ----
-bool running();
+// `config` identifies startup-scoped server settings (microbatch, memo, pass settings). Servers
+// with a different config or build identity are not reused; a start request replaces them.
+bool running(const std::string& config = std::string());
 // Starts the background process and waits until it is ready. Prints an error if that fails.
-// microbatch_ms is passed to the server when >= 0; -1 uses its env/default.
-bool start(int microbatch_ms = -1);
+bool start(const std::string& config, unsigned int microbatch_ms);
 // Quiet automatic start (for example from compile-only --from-ir): no error output on failure and
 // a caller-chosen idle timeout in milliseconds (0 uses the manual start timeout).
-bool start_auto(unsigned long long idle_ms, int microbatch_ms = -1);
-// Stops it, also when it is busy. Returns false if it does not stop.
+bool start_auto(const std::string& config, unsigned long long idle_ms, unsigned int microbatch_ms);
+// Stops every server configuration of this build, also when a server is busy. Returns false if it does not stop.
 bool stop();
 // Sends a request and waits for the answer. False if there is no background process or it broke off.
-bool call(const std::string& request, std::string& response);
+// When exact_config is false, an already-running server of this build is used even if its
+// startup-scoped configuration differs from `config`.
+bool call(const std::string& config, bool exact_config, const std::string& request, std::string& response);
 
 // ---- in the background process ----
 using BatchHandler = std::function<std::vector<std::string>(const std::vector<std::string>& requests)>;
 using BatchPredicate = std::function<bool(const std::string& request)>;
+using IdleHandler = std::function<void()>;
 // Answers one or more connected requests until it is stopped or idle for too long. When
 // microbatch_ms > 0 and the first request satisfies coalescable, more clients connecting within
-// that window (up to max_batch) are passed to handler together. Returns the exit code.
-int serve(const BatchHandler& handler, const BatchPredicate& coalescable,
+// that window (up to max_batch) are passed to handler together. After idle_release_ms without a
+// new request, on_idle is called once per idle period (used to release resident GPU workspaces).
+// Returns the exit code.
+int serve(const std::string& config,
+          const BatchHandler& handler, const BatchPredicate& coalescable,
           unsigned long long idle_ms = 0, unsigned int microbatch_ms = 0,
-          unsigned int max_batch = 1);
+          unsigned int max_batch = 1, unsigned int idle_release_ms = 0,
+          const IdleHandler& on_idle = {});
 // Answers the current request(s) and makes room for a new background process. For use before _exit().
 void answer_and_replace(const std::string& response);
 

@@ -7,9 +7,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <io.h>
 #include <vector>
 #include "platform_stat.hpp"
+
+#if __has_include("build_info.h")
+#include "build_info.h"
+#endif
+#ifndef TOOL_BUILD_COMMIT
+#define TOOL_BUILD_COMMIT "unknown"
+#endif
+#ifndef TOOL_BUILD_DIRTY
+#define TOOL_BUILD_DIRTY 0
+#endif
 
 #pragma comment(lib, "advapi32.lib")
 
@@ -26,8 +37,9 @@ HANDLE g_listen_event = nullptr;
 OVERLAPPED g_listen_ov{};
 bool g_listen_io = false;
 std::vector<HANDLE> g_active_conns;          // connections the current handler is answering
+std::string g_config;                        // startup-scoped config token (inherited by replacements)
 unsigned long long g_idle_ms = IDLE_MS;      // this process's idle timeout (inherited by replacements)
-int g_microbatch_ms = -1;                    // this process's coalescing window (inherited by replacements)
+int g_microbatch_ms = 0;                     // this process's coalescing window (inherited by replacements)
 
 std::string exe_path() {
     char buf[32768];
@@ -60,26 +72,87 @@ bool is_elevated() {
     return !ok || e.TokenIsElevated != 0;
 }
 
-// The same for all commands of one user, session and build of gpu2exe.exe.
-const std::string& instance_name() {
+std::string hex64(const std::string& key) {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+    return std::string(buf);
+}
+
+// The same for all commands of one user, session and build. Build identity covers the tool
+// executable and its build manifest so rebuilds and installs never reuse an older server.
+const std::string& build_instance_name() {
     static const std::string name = [] {
         const std::string exe = exe_path();
         WIN32_FILE_ATTRIBUTE_DATA a{};
+        WIN32_FILE_ATTRIBUTE_DATA m{};
         GetFileAttributesExA(exe.c_str(), GetFileExInfoStandard, &a);
+        std::string manifest = exe;
+        const size_t slash = manifest.find_last_of("\\/");
+        if (slash != std::string::npos) manifest.resize(slash + 1);
+        else manifest.clear();
+        manifest += "build-manifest.json";
+        const bool has_manifest = GetFileAttributesExA(manifest.c_str(), GetFileExInfoStandard, &m) != 0;
         DWORD session = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &session);
-        const std::string key = user_sid() + "|" + std::to_string(session) + "|" + exe + "|" + std::to_string(a.nFileSizeLow) + "|" +
-                                std::to_string(a.ftLastWriteTime.dwHighDateTime) + "|" + std::to_string(a.ftLastWriteTime.dwLowDateTime);
-        uint64_t h = 14695981039346656037ull;
-        for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
-        char buf[32];
-        snprintf(buf, sizeof(buf), "gpu2exe-%016llx", (unsigned long long)h);
-        return std::string(buf);
+        const std::string manifest_key = has_manifest
+            ? std::to_string(m.nFileSizeLow) + "|" + std::to_string(m.ftLastWriteTime.dwHighDateTime) + "|" +
+                  std::to_string(m.ftLastWriteTime.dwLowDateTime)
+            : std::string("none");
+        const std::string key = std::string(TOOL_BUILD_COMMIT) + "|" + std::to_string(TOOL_BUILD_DIRTY) + "|" +
+                                user_sid() + "|" + std::to_string(session) + "|" + exe + "|" +
+                                std::to_string(a.nFileSizeLow) + "|" + std::to_string(a.ftLastWriteTime.dwHighDateTime) + "|" +
+                                std::to_string(a.ftLastWriteTime.dwLowDateTime) + "|" + manifest_key;
+        return "gpu2exe-" + hex64(key);
     }();
     return name;
 }
-std::string pipe_name() { return "\\\\.\\pipe\\" + instance_name(); }
-std::string stop_event_name() { return "Local\\" + instance_name() + "-stop"; }
+
+// Startup-scoped config is part of the pipe identity. The stop event stays build-scoped so
+// --server-stop and replacement stop every configuration of this build.
+std::string instance_name(const std::string& config) {
+    if (config.empty()) return build_instance_name();
+    return "gpu2exe-" + hex64(build_instance_name() + "|" + config);
+}
+std::string pipe_name(const std::string& config) { return "\\\\.\\pipe\\" + instance_name(config); }
+std::string stop_event_name() { return "Local\\" + build_instance_name() + "-stop"; }
+std::string start_mutex_name() { return "Local\\" + build_instance_name() + "-start"; }
+
+std::string active_config_path() {
+    char temp[MAX_PATH + 1] = "";
+    GetTempPathA(sizeof(temp), temp);
+    return std::string(temp) + build_instance_name() + "-active";
+}
+
+std::string read_active_config() {
+    std::ifstream in(active_config_path(), std::ios::binary);
+    if (!in) return {};
+    std::string s;
+    std::getline(in, s);
+    if (s.empty() || s.size() > 64) return {};
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return {};
+    }
+    return s;
+}
+
+void write_active_config(const std::string& config) {
+    const std::string path = active_config_path();
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out.write(config.data(), (std::streamsize)config.size());
+        out.close();
+        if (!out) return;
+    }
+    MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+void clear_active_config() {
+    DeleteFileA(active_config_path().c_str());
+}
 
 // Access for the current user only.
 struct OwnerOnly {
@@ -136,11 +209,11 @@ bool receive(HANDLE h, std::string& s, DWORD timeout) {
     return transfer(h, &s[0], n, false, timeout);
 }
 
-bool spawn(DWORD* pid, HANDLE* process, unsigned long long idle_ms, int microbatch_ms) {
+bool spawn(DWORD* pid, HANDLE* process, unsigned long long idle_ms, unsigned int microbatch_ms,
+           const std::string& config) {
     const std::string exe = exe_path();
-    std::string cmd = "\"" + exe + "\" --server-run";
-    if (idle_ms > 0) cmd += " " + std::to_string(idle_ms);
-    if (microbatch_ms >= 0) cmd += " " + std::to_string(microbatch_ms);
+    std::string cmd = "\"" + exe + "\" --server-run " + std::to_string(idle_ms) + " " +
+                      std::to_string(microbatch_ms) + " " + config;
     char temp[MAX_PATH + 1] = "";
     GetTempPathA(sizeof(temp), temp); // its current folder cannot be deleted, so do not use the user's
     STARTUPINFOA si{};
@@ -168,7 +241,7 @@ void answer_client(HANDLE pipe, const std::string& response) {
 HANDLE create_pipe_instance(OwnerOnly& access, bool first) {
     DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if (first) open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-    return CreateNamedPipeA(pipe_name().c_str(), open_mode,
+    return CreateNamedPipeA(pipe_name(g_config).c_str(), open_mode,
                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                             PIPE_UNLIMITED_INSTANCES, 1 << 16, 1 << 16, 0, &access.sa);
 }
@@ -228,60 +301,107 @@ HANDLE take_connected_client() {
 
 } // namespace
 
-bool running() { return WaitNamedPipeA(pipe_name().c_str(), 1) || GetLastError() == ERROR_SEM_TIMEOUT; }
+bool running(const std::string& config) {
+    const std::string pipe = pipe_name(config);
+    if (!(WaitNamedPipeA(pipe.c_str(), 1) || GetLastError() == ERROR_SEM_TIMEOUT)) return false;
+    HANDLE ev = OpenEventA(SYNCHRONIZE, FALSE, stop_event_name().c_str());
+    if (!ev) return false; // not ready yet or a stale pipe without a live server loop
+    CloseHandle(ev);
+    return true;
+}
 
-bool call(const std::string& request, std::string& response) {
+bool call(const std::string& config, bool exact_config, const std::string& request, std::string& response) {
     if (is_elevated()) return false;
+    std::string use_config = config;
+    if (!exact_config) {
+        const std::string active = read_active_config();
+        if (!active.empty() && running(active)) use_config = active;
+    }
+    const std::string pipe = pipe_name(use_config);
     HANDLE h;
-    while ((h = CreateFileA(pipe_name().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+    while ((h = CreateFileA(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr)) == INVALID_HANDLE_VALUE) {
         if (GetLastError() != ERROR_PIPE_BUSY) return false;
-        if (!WaitNamedPipeA(pipe_name().c_str(), 60 * 1000) && GetLastError() != ERROR_SEM_TIMEOUT) return false; // another compile is running
+        if (!WaitNamedPipeA(pipe.c_str(), 60 * 1000) && GetLastError() != ERROR_SEM_TIMEOUT) return false; // another compile is running
     }
     const bool ok = owned_by_us(h) && send(h, request, MESSAGE_MS) && receive(h, response, INFINITE);
     CloseHandle(h);
     return ok;
 }
 
-static bool start_impl(bool quiet, unsigned long long idle_ms, int microbatch_ms) {
+static bool start_impl(bool quiet, const std::string& config, unsigned long long idle_ms,
+                       unsigned int microbatch_ms) {
     if (is_elevated()) {
         if (!quiet) fprintf(stderr, "gpu2exe: error: the background process does not run as administrator; use a normal command prompt\n");
         return false;
     }
-    if (running()) return true;
     if (idle_ms == 0) idle_ms = IDLE_MS;
+    if (microbatch_ms > 1000u) microbatch_ms = 1000u;
+
+    // Serialize start/stop choices so concurrent clients do not spawn duplicate servers or
+    // replace each other while one is starting.
+    HANDLE start_lock = CreateMutexA(nullptr, FALSE, start_mutex_name().c_str());
+    bool locked = false;
+    if (start_lock) {
+        const DWORD wr = WaitForSingleObject(start_lock, START_MS + 15 * 1000);
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) locked = true;
+    }
+    struct Unlock {
+        HANDLE h; bool locked;
+        ~Unlock() { if (h) { if (locked) ReleaseMutex(h); CloseHandle(h); } }
+    } unlock{start_lock, locked};
+    if (start_lock && !locked) {
+        if (!quiet) fprintf(stderr, "gpu2exe: error: timed out waiting to start the background process\n");
+        return false;
+    }
+    if (running(config)) {
+        write_active_config(config);
+        return true;
+    }
+
+    // Stop an existing server of this build with another config (or an unhealthy stale state)
+    // so startup-scoped settings restart/replace instead of being ignored.
+    if (!stop()) {
+        if (!quiet) fprintf(stderr, "gpu2exe: error: the old background process did not stop\n");
+        return false;
+    }
+
     HANDLE process = nullptr;
-    if (!spawn(nullptr, &process, idle_ms, microbatch_ms)) {
+    if (!spawn(nullptr, &process, idle_ms, microbatch_ms, config)) {
         if (!quiet) fprintf(stderr, "gpu2exe: error: cannot start the background process\n");
         return false;
     }
     const ULONGLONG t0 = GetTickCount64();
     bool ok = false;
-    while (!(ok = running()) && GetTickCount64() - t0 < START_MS && WaitForSingleObject(process, 10) == WAIT_TIMEOUT) {}
+    while (!(ok = running(config)) && GetTickCount64() - t0 < START_MS && WaitForSingleObject(process, 10) == WAIT_TIMEOUT) {}
     if (!ok) {
         TerminateProcess(process, 1);
         if (!quiet) fprintf(stderr, "gpu2exe: error: the background process did not start\n");
+    } else {
+        write_active_config(config);
     }
     CloseHandle(process);
     return ok;
 }
 
-bool start(int microbatch_ms) { return start_impl(false, IDLE_MS, microbatch_ms); }
+bool start(const std::string& config, unsigned int microbatch_ms) {
+    return start_impl(false, config, IDLE_MS, microbatch_ms);
+}
 
-bool start_auto(unsigned long long idle_ms, int microbatch_ms) {
-    return start_impl(true, idle_ms, microbatch_ms);
+bool start_auto(const std::string& config, unsigned long long idle_ms, unsigned int microbatch_ms) {
+    return start_impl(true, config, idle_ms, microbatch_ms);
 }
 
 bool stop() {
     HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, stop_event_name().c_str());
-    if (!ev) return true; // not running
+    if (!ev) { clear_active_config(); return true; } // not running
     SetEvent(ev);
     CloseHandle(ev);
     const ULONGLONG t0 = GetTickCount64();
     while (GetTickCount64() - t0 < 10 * 1000) { // the event disappears with the process
         Sleep(20);
         ev = OpenEventA(SYNCHRONIZE, FALSE, stop_event_name().c_str());
-        if (!ev) return true;
+        if (!ev) { clear_active_config(); return true; }
         CloseHandle(ev);
     }
     return false;
@@ -293,8 +413,10 @@ static DWORD WINAPI stop_thread(void* ev) {
     return 0;
 }
 
-int serve(const BatchHandler& handler, const BatchPredicate& coalescable,
-          unsigned long long idle_ms, unsigned int microbatch_ms, unsigned int max_batch) {
+int serve(const std::string& config,
+          const BatchHandler& handler, const BatchPredicate& coalescable,
+          unsigned long long idle_ms, unsigned int microbatch_ms, unsigned int max_batch,
+          unsigned int idle_release_ms, const IdleHandler& on_idle) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); // no message boxes
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     if (is_elevated()) return 1;
@@ -303,9 +425,11 @@ int serve(const BatchHandler& handler, const BatchPredicate& coalescable,
     if (idle_ms == 0) idle_ms = IDLE_MS;
     if (idle_ms < 1000ULL) idle_ms = 1000ULL;
     if (idle_ms > 24ULL * 60ULL * 60ULL * 1000ULL) idle_ms = 24ULL * 60ULL * 60ULL * 1000ULL;
+    g_config = config;
     g_idle_ms = idle_ms;
     g_microbatch_ms = (int)microbatch_ms;
     if (microbatch_ms > 1000u) microbatch_ms = 1000u;
+    if (idle_release_ms > 60000u) idle_release_ms = 60000u;
     const unsigned int limit = max_batch > 1u ? (max_batch > 64u ? 64u : max_batch) : 1u;
 
     g_listen_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -330,10 +454,30 @@ int serve(const BatchHandler& handler, const BatchPredicate& coalescable,
         return false;
     };
 
+    const DWORD idle_total = (DWORD)g_idle_ms;
+    const DWORD release_after = idle_release_ms;
+    bool idle_released = false;
     while (true) {
         if (g_pipe == INVALID_HANDLE_VALUE && !ensure_listen()) return 1;
-        const int got = wait_listen((DWORD)g_idle_ms);
-        if (got == 0) return 0; // idle for too long
+        int got = 0;
+        const ULONGLONG idle_start = GetTickCount64();
+        DWORD remaining = idle_total;
+        while (true) {
+            DWORD slice = remaining;
+            if (on_idle && release_after > 0 && !idle_released && release_after < slice) slice = release_after;
+            got = wait_listen(slice);
+            if (got != 0) break;
+            const ULONGLONG elapsed = GetTickCount64() - idle_start;
+            if (elapsed >= (ULONGLONG)idle_total) {
+                clear_active_config();
+                return 0; // idle for too long
+            }
+            remaining = (DWORD)((ULONGLONG)idle_total - elapsed);
+            if (on_idle && !idle_released) {
+                on_idle();
+                idle_released = true;
+            }
+        }
         if (got < 0) {
             if (g_pipe != INVALID_HANDLE_VALUE) CloseHandle(g_pipe);
             g_pipe = INVALID_HANDLE_VALUE;
@@ -341,6 +485,7 @@ int serve(const BatchHandler& handler, const BatchPredicate& coalescable,
             if (!ensure_listen()) return 1;
             continue;
         }
+        idle_released = false;
         HANDLE first = take_connected_client();
         ensure_listen();
         std::string first_req;
@@ -411,7 +556,7 @@ void answer_and_replace(const std::string& response) {
         g_pipe = INVALID_HANDLE_VALUE;
     }
     g_listen_io = false;
-    spawn(nullptr, nullptr, g_idle_ms, g_microbatch_ms);
+    spawn(nullptr, nullptr, g_idle_ms, (unsigned int)g_microbatch_ms, g_config);
 }
 
 } // namespace host_server

@@ -1279,11 +1279,41 @@ static bool unpack_request(const std::string& b, CliOpts& o) {
     return _chdir(req.cwd.c_str()) == 0;
 }
 
+static unsigned int resolve_server_microbatch_ms(int requested);
+static const char* const kServerConfigEnv[] = {
+    "GPU2EXE_COMDAT_MEMO", "GPU2EXE_COMDAT_MEMO_MB", "GPU2EXE_COMDAT_MEMO_STATS", "GPU2EXE_PASSES"
+};
+
+static std::string server_config_token(int requested_microbatch_ms) {
+    const unsigned int mb = resolve_server_microbatch_ms(requested_microbatch_ms);
+    std::string key = "mb=" + std::to_string(mb);
+    for (const char* name : kServerConfigEnv) {
+        key += "|";
+        key += name;
+        key += "=";
+        const char* v = getenv(name);
+        if (v) key += v;
+    }
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+    return std::string(buf);
+}
+
+static bool server_config_explicit(const CliOpts& opt) {
+    if (opt.server_microbatch_ms >= 0) return true;
+    if (getenv("GPU2EXE_SERVER_MICROBATCH_MS") != nullptr) return true;
+    for (const char* name : kServerConfigEnv) if (getenv(name) != nullptr) return true;
+    return false;
+}
+
 // Runs the compile in the background process. False if there is none or it broke off; the caller then
 // compiles by itself. Also hands over where the linker is, which takes a while to find.
 static bool compile_in_background(const CliOpts& opt, int& rc, host_link::Toolchain* tc) {
     std::string resp;
-    if (!host_server::call(pack_request(opt), resp)) return false;
+    if (!host_server::call(server_config_token(opt.server_microbatch_ms), server_config_explicit(opt),
+                           pack_request(opt), resp)) return false;
     Reader r{resp};
     const int code = (int)r.num();
     const std::string out = r.str(), err = r.str(), linker = r.str();
@@ -1357,6 +1387,7 @@ static bool write_bin_file(const std::string& path, const std::vector<uint8_t>& 
 
 static constexpr unsigned int kServerMicrobatchDefaultMs = 10;
 static constexpr unsigned int kServerMicrobatchMax = 8;
+static constexpr unsigned int kServerIdleReleaseMs = 250;
 
 static unsigned int resolve_server_microbatch_ms(int requested) {
     long v = -1;
@@ -1554,7 +1585,8 @@ static bool request_is_coalescable(const std::string& request) {
            from_ir_compile_only(o) && o.emit_archive.empty();
 }
 
-static int run_background_process(unsigned long long idle_ms = 0, int microbatch_ms = -1) {
+static int run_background_process(unsigned long long idle_ms = 0, int microbatch_ms = -1,
+                                  const std::string& config_token = std::string()) {
     for (int i = 0; i < 2; i++) {
         const std::string path = plat_temp_dir() + "/gpu2exe_" + std::to_string(::getpid()) + (i ? "_err.txt" : "_out.txt");
         g_capture[i] = _open(path.c_str(), _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY | _O_TEMPORARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
@@ -1570,11 +1602,13 @@ static int run_background_process(unsigned long long idle_ms = 0, int microbatch
     atexit([] { _exit(1); }); // CUDA_CHECK calls exit(): do not run destructors while threads are busy
     const unsigned int mb_ms = resolve_server_microbatch_ms(microbatch_ms);
     const int rc = host_server::serve(
+        config_token,
         [](const std::vector<std::string>& requests) {
             return handle_server_batch(requests, state);
         },
         [](const std::string& request) { return request_is_coalescable(request); },
-        idle_ms, mb_ms, kServerMicrobatchMax);
+        idle_ms, mb_ms, kServerMicrobatchMax, kServerIdleReleaseMs,
+        [] { state.ir_workspace.release(); });
     _exit(rc);
 }
 
@@ -1974,7 +2008,9 @@ static int run_from_ir_list(const CliOpts& opt) {
     if (!from_ir_server_disabled()) {
         int rc = 0;
         if (compile_in_background(opt, rc, nullptr)) return rc;
-        if (host_server::start_auto(kAutoServerIdleMs, opt.server_microbatch_ms)) {
+        const std::string cfg = server_config_token(opt.server_microbatch_ms);
+        const unsigned int mb = resolve_server_microbatch_ms(opt.server_microbatch_ms);
+        if (host_server::start_auto(cfg, kAutoServerIdleMs, mb)) {
             if (compile_in_background(opt, rc, nullptr)) return rc;
         }
     }
@@ -1987,7 +2023,9 @@ static int run_from_ir(const CliOpts& opt) {
         if (compile_in_background(opt, rc, nullptr)) return rc;
         // No resident server answered: start one quietly with a short idle timeout
         // so repeated direct-IR calls reuse it and VRAM is released soon afterwards.
-        if (host_server::start_auto(kAutoServerIdleMs, opt.server_microbatch_ms)) {
+        const std::string cfg = server_config_token(opt.server_microbatch_ms);
+        const unsigned int mb = resolve_server_microbatch_ms(opt.server_microbatch_ms);
+        if (host_server::start_auto(cfg, kAutoServerIdleMs, mb)) {
             if (compile_in_background(opt, rc, nullptr)) return rc;
         }
     }
@@ -2019,8 +2057,10 @@ int main(int argc, char** argv) {
                 microbatch_ms = (int)(parsed > 1000 ? 1000 : parsed);
             }
         }
+        std::string config_token;
+        if (argc >= 5) config_token = argv[4];
         setenv("CUDA_MODULE_LOADING", "LAZY", 0);
-        return run_background_process(idle_ms, microbatch_ms);
+        return run_background_process(idle_ms, microbatch_ms, config_token);
     }
     if (argc >= 2 && std::string(argv[1]) == "--server-start") {
         int microbatch_ms = -1;
@@ -2039,7 +2079,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        if (!host_server::start(microbatch_ms)) return 1;
+        const unsigned int mb = resolve_server_microbatch_ms(microbatch_ms);
+        if (!host_server::start(server_config_token(microbatch_ms), mb)) return 1;
         printf("gpu2exe stays ready in the background. It stops after 15 idle minutes, or with --server-stop.\n");
         return 0;
     }

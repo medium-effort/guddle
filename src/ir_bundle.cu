@@ -39,18 +39,18 @@ struct IrBundleWorkspace::Impl {
     TypeRec* d_types = nullptr; size_t cap_types = 0;
 
     void release() {
-        if (d_ops) { cudaFree(d_ops); d_ops = nullptr; } cap_ops = 0;
-        if (d_jobs) { cudaFree(d_jobs); d_jobs = nullptr; } cap_jobs = 0;
-        if (d_meta) { cudaFree(d_meta); d_meta = nullptr; } cap_meta = 0;
-        if (d_scratch) { cudaFree(d_scratch); d_scratch = nullptr; } cap_scratch = 0;
-        if (d_next) { cudaFree(d_next); d_next = nullptr; } cap_next = 0;
-        if (d_ir2b) { cudaFree(d_ir2b); d_ir2b = nullptr; } cap_ir2b = 0;
-        if (d_code) { cudaFree(d_code); d_code = nullptr; } cap_code = 0;
-        if (d_code_bump) { cudaFree(d_code_bump); d_code_bump = nullptr; } cap_code_bump = 0;
-        if (d_reloc) { cudaFree(d_reloc); d_reloc = nullptr; } cap_reloc = 0;
-        if (d_reloc_bump) { cudaFree(d_reloc_bump); d_reloc_bump = nullptr; } cap_reloc_bump = 0;
-        if (d_env) { cudaFree(d_env); d_env = nullptr; } cap_env = 0;
-        if (d_types) { cudaFree(d_types); d_types = nullptr; } cap_types = 0;
+        if (d_ops) { cudaFree(d_ops); d_ops = nullptr; gpu_vram_track_release(cap_ops); } cap_ops = 0;
+        if (d_jobs) { cudaFree(d_jobs); d_jobs = nullptr; gpu_vram_track_release(cap_jobs); } cap_jobs = 0;
+        if (d_meta) { cudaFree(d_meta); d_meta = nullptr; gpu_vram_track_release(cap_meta); } cap_meta = 0;
+        if (d_scratch) { cudaFree(d_scratch); d_scratch = nullptr; gpu_vram_track_release(cap_scratch); } cap_scratch = 0;
+        if (d_next) { cudaFree(d_next); d_next = nullptr; gpu_vram_track_release(cap_next); } cap_next = 0;
+        if (d_ir2b) { cudaFree(d_ir2b); d_ir2b = nullptr; gpu_vram_track_release(cap_ir2b); } cap_ir2b = 0;
+        if (d_code) { cudaFree(d_code); d_code = nullptr; gpu_vram_track_release(cap_code); } cap_code = 0;
+        if (d_code_bump) { cudaFree(d_code_bump); d_code_bump = nullptr; gpu_vram_track_release(cap_code_bump); } cap_code_bump = 0;
+        if (d_reloc) { cudaFree(d_reloc); d_reloc = nullptr; gpu_vram_track_release(cap_reloc); } cap_reloc = 0;
+        if (d_reloc_bump) { cudaFree(d_reloc_bump); d_reloc_bump = nullptr; gpu_vram_track_release(cap_reloc_bump); } cap_reloc_bump = 0;
+        if (d_env) { cudaFree(d_env); d_env = nullptr; gpu_vram_track_release(cap_env); } cap_env = 0;
+        if (d_types) { cudaFree(d_types); d_types = nullptr; gpu_vram_track_release(cap_types); } cap_types = 0;
     }
 
     ~Impl() { release(); }
@@ -102,6 +102,7 @@ cudaError_t ensure_ws_buffer(T*& ptr, size_t& cap_bytes, size_t need_bytes) {
     if (ptr && cap_bytes >= need_bytes) return cudaSuccess;
     if (ptr) {
         cudaError_t e = cudaFree(ptr);
+        gpu_vram_track_release(cap_bytes);
         ptr = nullptr;
         cap_bytes = 0;
         if (e != cudaSuccess) return e;
@@ -109,6 +110,7 @@ cudaError_t ensure_ws_buffer(T*& ptr, size_t& cap_bytes, size_t need_bytes) {
     void* fresh = nullptr;
     cudaError_t e = cudaMalloc(&fresh, need_bytes);
     if (e != cudaSuccess) return e;
+    gpu_vram_track_alloc(need_bytes);
     ptr = static_cast<T*>(fresh);
     cap_bytes = need_bytes;
     return cudaSuccess;

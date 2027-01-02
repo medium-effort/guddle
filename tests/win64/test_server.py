@@ -541,6 +541,22 @@ def main():
                   (rc_b2, out_b2, counts_b2))
             check("comdat memo restart server stops cleanly", run(d, "--server-stop")[0] == 0)
 
+            # Startup-scoped config changes must replace the running server instead of being ignored.
+            check("config change server starts with stats",
+                  run(d, "--server-start", env_extra={"GPU2EXE_SERVER_MICROBATCH_MS": "0",
+                                                       "GPU2EXE_COMDAT_MEMO_STATS": "1"})[0] == 0)
+            old_cfg_obj = memo_dir / "old_cfg.obj"
+            rc_oc, out_oc = run(d, "-c", "--from-ir", str(memo_a), "-o", str(old_cfg_obj))
+            check("config change old server reports stats",
+                  rc_oc == 0 and old_cfg_obj.is_file() and memo_counts(out_oc) is not None, out_oc)
+            check("config change replacement server starts",
+                  run(d, "--server-start", env_extra={"GPU2EXE_SERVER_MICROBATCH_MS": "0"})[0] == 0)
+            new_cfg_obj = memo_dir / "new_cfg.obj"
+            rc_nc, out_nc = run(d, "-c", "--from-ir", str(memo_b), "-o", str(new_cfg_obj))
+            check("config change replaces existing server",
+                  rc_nc == 0 and new_cfg_obj.is_file() and "[comdat-memo]" not in out_nc, out_nc)
+            check("config change server stops cleanly", run(d, "--server-stop")[0] == 0)
+
             check("comdat memo disabled server starts",
                   run(d, "--server-start", env_extra={"GPU2EXE_SERVER_MICROBATCH_MS": "0",
                                                        "GPU2EXE_COMDAT_MEMO": "0",
