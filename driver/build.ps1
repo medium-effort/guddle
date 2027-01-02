@@ -57,7 +57,7 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or -not $env:INCLUD
 New-Item -ItemType Directory -Force $buildDir | Out-Null
 New-Item -ItemType Directory -Force $objDir | Out-Null
 
-$coreSources = @("util.cpp", "options.cpp", "pch.cpp", "process.cpp", "state.cpp", "coff.cpp", "route_cache.cpp", "compile.cpp", "obj_cache.cpp", "parallel.cpp")
+$coreSources = @("util.cpp", "options.cpp", "pch.cpp", "process.cpp", "state.cpp", "coff.cpp", "route_cache.cpp", "compile.cpp", "obj_cache.cpp", "parallel.cpp", "daemon.cpp")
 $commonFlags = @("/nologo", "/O2", "/std:c++17", "/EHsc", "/utf-8", "/DUNICODE", "/D_UNICODE", "/W3", "/c")
 $objects = @{}
 

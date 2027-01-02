@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "compile.h"
+#include "daemon.h"
 #include "obj_cache.h"
 #include "options.h"
 #include "parallel.h"
@@ -37,7 +38,8 @@ static void print_help() {
         "Python reference driver (compiler_driver.py) for parity/bisect;\n"
         "GPU2EXE_DRIVER=native (the default) runs this driver. Set\n"
         "GPU2EXE_PP_CACHE=0 to disable only the stat/mtime manifest shortcut, or\n"
-        "GPU2EXE_OBJ_CACHE=0 to disable the content-hash object cache.\n"
+        "GPU2EXE_OBJ_CACHE=0 to disable the content-hash object cache. The resident\n"
+        "warm-hit daemon starts automatically; set GPU2EXE_DRIVER_DAEMON=0 to disable it.\n"
         "\n"
         "Reference implementation and full contract: scripts/compiler_driver.py and driver/DESIGN.md\n");
     std::fflush(stdout);
@@ -85,10 +87,18 @@ static int maybe_run_python_driver(int argc, wchar_t** wargv, const std::string&
 }
 
 int wmain(int argc, wchar_t** wargv) {
+    if (argc == 2) {
+        std::wstring arg = wargv[1];
+        if (arg == L"--internal-daemon") return driver_daemon_server_main();
+        if (arg == L"--internal-daemon-stop") return driver_daemon_stop();
+        if (arg == L"--internal-daemon-status") return driver_daemon_status();
+    }
     std::string root = repo_root_from_exe();
     std::string exe_dir = exe_directory();
     int delegated = maybe_run_python_driver(argc, wargv, root, exe_dir);
     if (delegated >= 0) return delegated;
+    int daemon_rc = driver_daemon_try_client(argc, wargv);
+    if (daemon_rc >= 0) return daemon_rc;
     std::vector<std::string> argv;
     for (int i = 1; i < argc; ++i) argv.push_back(utf8_from_wide(wargv[i]));
 

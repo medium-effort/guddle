@@ -132,6 +132,7 @@ def clean_env(extra=None):
                 "GPU2EXE_ROUTE_CACHE", "GPU2EXE_SERVER", "GPU2EXE_DRIVER_PROFILE",
                 "GPU2EXE_DRIVER_PROFILE_PCH", "GPU2EXE_DRIVER_PROFILE_MEM",
                 "GPU2EXE_MEM_BUDGET_MB", "GPU2EXE_DRIVER",
+                "GPU2EXE_DRIVER_DAEMON", "GPU2EXE_DRIVER_DAEMON_IDLE_MS",
                 "GPU2EXE_TOOL_NAME", "GPU2EXE_EXE_NAME", "GPU2EXE_RT_LIB_NAME",
                 "GPU2EXE_ROOT"):
         env.pop(key, None)
@@ -170,6 +171,7 @@ class Harness:
 
     def env(self, extra=None):
         env = clean_env(extra)
+        env.setdefault("GPU2EXE_DRIVER_DAEMON", "0")
         env["TEMP"] = str(self.tmp)
         env["TMP"] = str(self.tmp)
         env["FAKE_TOOL_LOG"] = str(self.log)
@@ -1050,6 +1052,101 @@ def main():
               and bool(cl_prep_calls(disable_f[1])),
               (cold_f[0].stderr, disable_f[0].stderr, disable_f[1], disable_f[2],
                pp_manifest_files(work_f)))
+
+        # --- 4c. Warm-hit daemon: in-memory manifest/sidecar cache, invalidation, stop. ---
+        def daemon_control(flag):
+            return subprocess.run([str(DRIVER), flag], cwd=str(base),
+                                  env=h.env({"GPU2EXE_DRIVER_DAEMON": "0"}),
+                                  capture_output=True, text=True, errors="replace", timeout=20)
+
+        try:
+            daemon_control("--internal-daemon-stop")
+            case_g, work_g, src_g, hdr_g, cfg_g, args_g, opts_g = make_pp_case("daemon_hot")
+            daemon_env = {"GPU2EXE_DRIVER_DAEMON": "1"}
+            cold_g = compile_pp(case_g, work_g, "cold.jsonl", args_g, cfg_g, opts_g,
+                                env_extra=daemon_env)
+            check("daemon cold request falls back to normal compile",
+                  cold_g[0].returncode == 0 and bool(cold_g[2])
+                  and cold_g[2][-1].get("route") == "gpu_direct_ir"
+                  and cold_g[2][-1].get("cache_hit") is False
+                  and bool(cl_prep_calls(cold_g[1]))
+                  and len(pp_manifest_files(work_g)) == 1,
+                  (cold_g[0].stderr, cold_g[1], cold_g[2], pp_manifest_files(work_g)))
+            sidecar_g = work_g / "gpu2exe_obj_cache" / ".tool_hash_cache.json"
+            try:
+                sidecar_g.unlink()
+            except OSError:
+                pass
+            warm_g = compile_pp(case_g, work_g, "warm.jsonl", args_g, cfg_g, opts_g,
+                                env_extra=daemon_env)
+            check("daemon warm hit reuses in-RAM sidecar and records cached_obj",
+                  warm_g[0].returncode == 0 and not warm_g[1]
+                  and bool(warm_g[2]) and warm_g[2][-1].get("route") == "cached_obj"
+                  and warm_g[2][-1].get("cache_hit") is True
+                  and not sidecar_g.exists(),
+                  (warm_g[0].stderr, warm_g[1], warm_g[2], sidecar_g.exists()))
+            obj_root_g = work_g / "gpu2exe_obj_cache"
+            for manifest in pp_manifest_files(work_g):
+                try:
+                    manifest.unlink()
+                except OSError:
+                    pass
+            for entry in obj_root_g.iterdir() if obj_root_g.is_dir() else []:
+                if entry.is_dir():
+                    try:
+                        (entry / "manifest.json").unlink()
+                    except OSError:
+                        pass
+            try:
+                sidecar_g.unlink()
+            except OSError:
+                pass
+            hot_g = compile_pp(case_g, work_g, "hot.jsonl", args_g, cfg_g, opts_g,
+                               env_extra=daemon_env)
+            check("daemon warm hit keeps pp manifest in RAM after disk eviction",
+                  hot_g[0].returncode == 0 and not hot_g[1]
+                  and bool(hot_g[2]) and hot_g[2][-1].get("route") == "cached_obj"
+                  and hot_g[2][-1].get("cache_hit") is True
+                  and not pp_manifest_files(work_g) and not sidecar_g.exists(),
+                  (hot_g[0].stderr, hot_g[1], hot_g[2], pp_manifest_files(work_g),
+                   sidecar_g.exists()))
+            hdr_g.write_text("int pp_dep = 987654321;\n", encoding="utf-8")
+            st_g = hdr_g.stat()
+            os.utime(hdr_g, (st_g.st_atime + 5, st_g.st_mtime + 5))
+            edit_g = compile_pp(case_g, work_g, "edit.jsonl", args_g, cfg_g, opts_g,
+                                env_extra=daemon_env)
+            check("daemon header edit invalidates cached manifest and reruns cl /P",
+                  edit_g[0].returncode == 0 and bool(edit_g[2])
+                  and edit_g[2][-1].get("cache_hit") is False
+                  and edit_g[2][-1].get("route") != "cached_obj"
+                  and bool(cl_prep_calls(edit_g[1])),
+                  (edit_g[0].stderr, edit_g[1], edit_g[2]))
+            try:
+                sidecar_g.unlink()
+            except OSError:
+                pass
+            bypass_g = compile_pp(case_g, work_g, "bypass.jsonl", args_g, cfg_g, opts_g,
+                                  env_extra={"GPU2EXE_DRIVER_DAEMON": "0"})
+            check("GPU2EXE_DRIVER_DAEMON=0 bypasses daemon and runs in-process",
+                  bypass_g[0].returncode == 0 and not bypass_g[1]
+                  and bool(bypass_g[2]) and bypass_g[2][-1].get("route") == "cached_obj"
+                  and sidecar_g.is_file(),
+                  (bypass_g[0].stderr, bypass_g[1], bypass_g[2], sidecar_g.exists()))
+            stop_g = daemon_control("--internal-daemon-stop")
+            status_after = daemon_control("--internal-daemon-status")
+            restart_g = compile_pp(case_g, work_g, "restart.jsonl", args_g, cfg_g, opts_g,
+                                   env_extra=daemon_env)
+            status_restart = daemon_control("--internal-daemon-status")
+            check("daemon clean stop and automatic restart on next request",
+                  stop_g.returncode == 0 and status_after.returncode != 0
+                  and restart_g[0].returncode == 0 and not restart_g[1]
+                  and bool(restart_g[2]) and restart_g[2][-1].get("route") == "cached_obj"
+                  and status_restart.returncode == 0,
+                  (stop_g.returncode, stop_g.stderr, status_after.returncode,
+                   restart_g[0].stderr, restart_g[1], restart_g[2],
+                   status_restart.returncode, status_restart.stderr))
+        finally:
+            daemon_control("--internal-daemon-stop")
 
         # --- 5. Parallel multi-source parity (jobs, batches, PCH, failures). ---
         def wipe_parallel(case_dir, keep_work=False):

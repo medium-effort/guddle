@@ -31,6 +31,12 @@ static const char* kPpCacheDirName = "gpu2exe_preprocess_cache";
 
 static std::mutex g_obj_cache_mutex;
 static std::atomic<unsigned long long> g_temp_seq{0};
+// Process-lifetime cache of parsed pp_cache manifests. In a short-lived driver
+// process this is a single use; in the warm-hit daemon it avoids re-reading and
+// re-parsing the same manifest on every request.
+static std::map<std::string, JsonValue> g_pp_manifest_cache;
+static std::mutex g_binary_cache_mutex;
+static std::map<std::string, std::shared_ptr<BinaryHashCache>> g_binary_caches;
 
 static std::string rstrip_ws_local(const std::string& s) {
     size_t b = s.size();
@@ -259,6 +265,17 @@ std::string ObjectCacheHook::hash_provider_hash(const std::string& path) {
     return binary_->hash(path);
 }
 
+static std::shared_ptr<BinaryHashCache> shared_binary_hash_cache(const std::string& path,
+                                                                  bool persist) {
+    std::lock_guard<std::mutex> lock(g_binary_cache_mutex);
+    std::string key = path + (persist ? "|p" : "|m");
+    auto it = g_binary_caches.find(key);
+    if (it != g_binary_caches.end()) return it->second;
+    auto cache = std::make_shared<BinaryHashCache>(path, persist);
+    g_binary_caches[key] = cache;
+    return cache;
+}
+
 ObjectCacheHook::ObjectCacheHook(const Options& opts, const Tools& tools,
                                  const std::vector<std::string>& normalized_flags,
                                  bool show_includes)
@@ -297,8 +314,7 @@ ObjectCacheHook::ObjectCacheHook(const Options& opts, const Tools& tools,
         pp_root_ = join_path(pp_base, kPpCacheDirName);
     }
     pp_enabled_ = enabled_ && !pp_env_disabled_;
-    binary_ = std::make_unique<BinaryHashCache>(join_path(root_, ".tool_hash_cache.json"),
-                                                enabled_);
+    binary_ = shared_binary_hash_cache(join_path(root_, ".tool_hash_cache.json"), enabled_);
     if (enabled_) {
         std::string fp;
         auto append_tool = [&](const char* label, const std::optional<std::string>& path) {
@@ -597,15 +613,25 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
     std::string source_abs = absolute_path(source);
     std::string source_norm = normcase_path(source_abs);
     std::lock_guard<std::mutex> lock(g_obj_cache_mutex);
-    auto manifest_data = read_file_bytes(manifest_path);
-    if (!manifest_data) return miss;
     auto invalid = [&]() {
+        g_pp_manifest_cache.erase(manifest_path);
         remove_file(manifest_path);
         return miss;
     };
-    auto parsed = JsonValue::parse(*manifest_data);
-    if (!parsed || !parsed->is_object()) return invalid();
-    const JsonValue& manifest = *parsed;
+    JsonValue parsed_manifest;
+    const JsonValue* manifest_ptr = nullptr;
+    auto cached_it = g_pp_manifest_cache.find(manifest_path);
+    if (cached_it != g_pp_manifest_cache.end()) {
+        manifest_ptr = &cached_it->second;
+    } else {
+        auto manifest_data = read_file_bytes(manifest_path);
+        if (!manifest_data) return miss;
+        auto parsed = JsonValue::parse(*manifest_data);
+        if (!parsed || !parsed->is_object()) return invalid();
+        parsed_manifest = std::move(*parsed);
+        manifest_ptr = &parsed_manifest;
+    }
+    const JsonValue& manifest = *manifest_ptr;
     const JsonValue* version = manifest.get("version");
     long long vnum = 0;
     if (!version || !json_to_int64(*version, vnum) || vnum != kPpManifestVersion) {
@@ -674,6 +700,9 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
             notes.push_back(n.s);
         }
     }
+    if (!parsed_manifest.is_null()) {
+        g_pp_manifest_cache[manifest_path] = std::move(parsed_manifest);
+    }
     Hit hit;
     hit.hit = true;
     hit.object_path = object_path;
@@ -730,7 +759,19 @@ void ObjectCacheHook::store_manifest_locked(const std::string& source, const std
     std::wstring wdst = wide_path(dst_path);
     if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         remove_file(tmp);
+        return;
     }
+    g_pp_manifest_cache.erase(dst_path);
+}
+
+bool ObjectCacheHook::has_cache_hit(const std::string& source, const std::string& kind) {
+    if (!enabled_) return false;
+    if (pp_enabled_) {
+        Hit hit = lookup_manifest(source, kind);
+        if (hit.hit) return true;
+    }
+    Hit hit = lookup(source, kind);
+    return hit.hit;
 }
 
 bool ObjectCacheHook::restore(const Hit& hit, const std::string& obj_abs) {
@@ -782,6 +823,7 @@ ObjCacheHit ObjectCacheHook::lookup_restore(const std::string& source, const std
             }
             {
                 std::lock_guard<std::mutex> lock(g_obj_cache_mutex);
+                g_pp_manifest_cache.erase(hit.manifest_path);
                 remove_file(hit.manifest_path);
             }
         }

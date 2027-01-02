@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <thread>
 
 #include "state.h"
@@ -66,6 +68,18 @@ static bool safe_role_name(const std::string& value) {
 }
 
 LayoutNames layout_names_from_exe(const std::string& exe_dir) {
+    static std::mutex cache_mutex;
+    static std::map<std::string, LayoutNames> cache;
+    const std::string manifest_path = join_path(exe_dir, "build-manifest.json");
+    FileStat mst = stat_file(manifest_path);
+    std::string cache_key = exe_dir + "|" + getenv_str("GPU2EXE_TOOL_NAME") + "|" +
+                            (mst.ok ? std::to_string(mst.size) + "|" + std::to_string(mst.mtime_ns)
+                                    : std::string("none"));
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cache.find(cache_key);
+        if (it != cache.end()) return it->second;
+    }
     LayoutNames layout;
     // Derive fallback roles from own executable name and tool stem.
     std::string own_exe = basename(exe_path_utf8());
@@ -87,7 +101,6 @@ LayoutNames layout_names_from_exe(const std::string& exe_dir) {
         layout.front_cpu = base + "_front_cpu.exe";
     }
     // Merge manifest roles when build-manifest.json sits beside the executable.
-    std::string manifest_path = join_path(exe_dir, "build-manifest.json");
     auto manifest_data = read_file_bytes(manifest_path);
     if (manifest_data) {
         auto parsed = JsonValue::parse(*manifest_data);
@@ -116,6 +129,10 @@ LayoutNames layout_names_from_exe(const std::string& exe_dir) {
                 if (!rt_lib.empty()) layout.rt_lib = rt_lib;
             }
         }
+    }
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cache[cache_key] = layout;
     }
     return layout;
 }

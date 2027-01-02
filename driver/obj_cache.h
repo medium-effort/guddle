@@ -51,6 +51,8 @@ public:
     ~ObjectCacheHook() override;
 
     bool enabled() const override;
+    // Validate that a warm hit exists without restoring the object or writing state.
+    bool has_cache_hit(const std::string& source, const std::string& kind);
     ObjCacheHit lookup_restore(const std::string& source, const std::string& kind,
                                const std::string& obj_abs,
                                const std::vector<std::string>& normalized_flags,
@@ -107,7 +109,7 @@ private:
     std::string root_;
     std::string pp_root_;
     std::string tool_fingerprint_;
-    std::unique_ptr<BinaryHashCache> binary_;
+    std::shared_ptr<BinaryHashCache> binary_;
 };
 
 }  // namespace drv
