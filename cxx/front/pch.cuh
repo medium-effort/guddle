@@ -150,7 +150,8 @@ static bool parse_header(const std::string& buf, Header& h, std::string& err) {
     h.payload_size = (size_t)payload_size;
     if (h.saved_ntok < 1 || h.saved_ntok >= (1u << 26) || h.prefix_len != h.lex.pos) { err = "invalid PCH prefix state"; return false; }
     if (h.cnts[C_ENT] >= (1u << 26) || h.cnts[C_TPAR] >= (1u << 26) || h.cnts[C_PAR] >= (1u << 26) || h.cnts[C_TYPE] >= (1u << 26) ||
-        h.cnts[C_LIST] >= (1u << 28) || h.cnts[C_NODE] >= (1u << 26)) { err = "invalid PCH table counts"; return false; }
+        h.cnts[C_LIST] >= (1u << 28) || h.cnts[C_INST] >= (1u << 26) || h.cnts[C_MEMO] >= (1u << 26) || h.cnts[C_NODE] >= (1u << 24) ||
+        h.cnts[C_ERR] != 0 || h.cnts[C_FULL] != 0) { err = "invalid PCH table counts"; return false; }
     size_t at = 0;
     auto take = [&](size_t bytes, size_t& off) -> bool {
         if (at > h.payload_size || bytes > h.payload_size - at) return false;
@@ -276,6 +277,7 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     f.text.clear();
     if (!f.read_into_text(in_path)) return false;
     std::string input = f.text;
+    if (input.size() > (size_t)UINT32_MAX) { fprintf(stderr, "PCH: input source is too large\n"); return false; }
     const u32 input_bits = Front::stop_markers(input);
     Front::blank_raise_handler(input);
     const char* prefix = (const char*)h.payload + h.off_text;
@@ -308,11 +310,23 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     f.file = in_path;
     Front::append_source_tail(f.text, h.stop_bits | input_bits);
     Front::blank_raise_handler(f.text);
+    if (f.text.size() > (size_t)UINT32_MAX) { fprintf(stderr, "PCH: input source is too large\n"); return false; }
     const u32 final_nsrc = (u32)f.text.size();
     const u32 prefix_at32 = (u32)prefix_at;
     f.h = Db{};
     f.d = nullptr;
     f.allocate_db(final_nsrc);
+    if (h.cnts[C_ENT] > f.h.cap_ent || h.cnts[C_TPAR] > f.h.cap_tpar || h.cnts[C_PAR] > f.h.cap_par ||
+        h.cnts[C_TYPE] > f.h.cap_type || h.cnts[C_LIST] > f.h.cap_list || h.cnts[C_INST] > f.h.cap_inst ||
+        h.cnts[C_MEMO] > f.h.cap_memo || h.cnts[C_NODE] > f.h.cap_node) {
+        fprintf(stderr, "PCH: table counts exceed allocated database capacity\n");
+        return false;
+    }
+    const u32 name_slots = f.h.mask + 1u;
+    if (h.cnts[C_ENT] > name_slots / 2u) {
+        fprintf(stderr, "PCH: entity count exceeds name hash table capacity\n");
+        return false;
+    }
     for (u32 i = 0; i < C_N; i++) f.set(i, h.cnts[i]);
     auto copy_to = [&](void* dst, size_t off, size_t bytes) { if (bytes) memcpy(dst, h.payload + off, bytes); };
     copy_to(f.h.ent, h.off_ent, (size_t)h.cnts[C_ENT] * sizeof(Ent));
@@ -326,18 +340,30 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
     copy_to(f.h.sel, h.off_sel, (size_t)h.cnts[C_TYPE] * sizeof(u32));
     copy_to(f.h.selargs, h.off_selargs, (size_t)h.cnts[C_TYPE] * sizeof(u32));
     // Rebuild the name hash table deterministically from entity records.
-    for (u32 id = 0; id < h.cnts[C_ENT]; id++) {
-        Ent& e = f.h.ent[id];
-        if (e.kind == E_ASSERT) continue;
-        for (u32 sl = slot(mix(e.scope, e.h)) & f.h.mask;; sl = (sl + 1) & f.h.mask) {
-            const u32 v = f.h.names[sl];
-            if (!v) { e.next = -1; f.h.names[sl] = id + 1; break; }
-            if (f.h.ent[v - 1].h == e.h && f.h.ent[v - 1].scope == e.scope) { e.next = (i32)v - 1; f.h.names[sl] = id + 1; break; }
+    auto rebuild_names = [&](u32 nent) -> bool {
+        memset(f.h.names, 0, (size_t)name_slots * sizeof(u32));
+        for (u32 id = 0; id < nent; id++) {
+            Ent& e = f.h.ent[id];
+            if (e.kind == E_ASSERT) continue;
+            u32 sl = slot(mix(e.scope, e.h)) & f.h.mask;
+            u32 probes = 0;
+            for (; probes < name_slots; probes++) {
+                const u32 v = f.h.names[sl];
+                if (!v) { e.next = -1; f.h.names[sl] = id + 1; break; }
+                if (f.h.ent[v - 1].h == e.h && f.h.ent[v - 1].scope == e.scope) { e.next = (i32)v - 1; f.h.names[sl] = id + 1; break; }
+                sl = (sl + 1) & f.h.mask;
+            }
+            if (probes == name_slots) { fprintf(stderr, "PCH: name hash table probe limit exceeded\n"); return false; }
         }
-    }
+        return true;
+    };
+    if (!rebuild_names(h.cnts[C_ENT])) return false;
     f.items = h.items;
     // Decode the prefix tokens directly into the new token arena.
-    const u32 token_cap = h.saved_ntok + (final_nsrc - (u32)prefix_end) + 2;
+    if (prefix_end > (size_t)final_nsrc) { fprintf(stderr, "PCH: prefix does not fit source\n"); return false; }
+    const u64 token_cap64 = (u64)h.saved_ntok + (u64)(final_nsrc - (u32)prefix_end) + 2ull;
+    if (token_cap64 > (u64)UINT32_MAX) { fprintf(stderr, "PCH: token buffer size overflow\n"); return false; }
+    const u32 token_cap = (u32)token_cap64;
     f.h.tok = f.m.alloc<Tok>(token_cap);
     const u8* tp = h.payload + h.off_tok;
     const u8* te = tp + (size_t)h.tok_bytes;
@@ -360,23 +386,39 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
             if ((em & 2) && !pch_io::get_var(tp, te, al)) { fprintf(stderr, "PCH: damaged token stream\n"); return false; }
             if ((em & 4) && !pch_io::get_var(tp, te, at)) { fprintf(stderr, "PCH: damaged token stream\n"); return false; }
         }
+        if (prev_off > final_nsrc || d_off > (u64)(final_nsrc - prev_off)) { fprintf(stderr, "PCH: token offset overflow\n"); return false; }
         prev_off += (u32)d_off;
-        Tok t{}; t.h = hv; t.off = prefix_at32 + prev_off; t.len = (u32)ln;
-        if (t.off > final_nsrc || t.len > final_nsrc - t.off) { fprintf(stderr, "PCH: token outside source\n"); return false; }
+        const u64 toff = (u64)prefix_at32 + (u64)prev_off;
+        Tok t{}; t.h = hv;
+        if (toff > (u64)final_nsrc || ln > (u64)final_nsrc - toff) { fprintf(stderr, "PCH: token outside source\n"); return false; }
+        t.off = (u32)toff; t.len = (u32)ln;
         t.kind = kind; t.adj = adj; t.pack = (u8)pk; t.align = (u8)al; t.attr = (u32)at;
         f.h.tok[i] = t;
     }
     if (tp != te) { fprintf(stderr, "PCH: token stream size mismatch\n"); return false; }
     // Lex the suffix plus synthetic tail starting at the saved lexer state.
     LexState st = h.lex;
+    if (prefix_at32 > UINT32_MAX - st.pos || prefix_at32 > UINT32_MAX - st.end || (st.attr && prefix_at32 > UINT32_MAX - st.attr)) {
+        fprintf(stderr, "PCH: lexer state offset overflow\n");
+        return false;
+    }
     st.pos += prefix_at32;
     st.end += prefix_at32;
     if (st.attr) st.attr += prefix_at32;
+    if (st.pos > final_nsrc) { fprintf(stderr, "PCH: lexer position outside source\n"); return false; }
     f.h.cap_tok = token_cap;
     f.m.put(f.d, &f.h, 1);
     Lexer lx; lx.D = f.d;
     LexState st2 = st, end2{};
+    if ((u64)h.saved_ntok + (u64)(final_nsrc - st2.pos) + 1ull > (u64)token_cap) {
+        fprintf(stderr, "PCH: token buffer size mismatch\n");
+        return false;
+    }
     const u32 add = lx.piece(st2, final_nsrc, end2, h.saved_ntok, true);
+    if ((u64)add > (u64)token_cap - (u64)h.saved_ntok - 1ull) {
+        fprintf(stderr, "PCH: token buffer overflow\n");
+        return false;
+    }
     const u32 new_ntok = h.saved_ntok + add;
     f.h.cap_tok = new_ntok + 1;
     f.h.ntok = new_ntok;
@@ -452,16 +494,7 @@ inline bool pch_use(Front& f, const char* pch_path, const char* in_path) {
                 if (e.kind == E_ENUMR && e.aux < old_n) e.aux = inv[e.aux];
             }
             f.m.put(f.h.ent, ne.data(), old_n);
-            memset(f.h.names, 0, ((size_t)f.h.mask + 1) * sizeof(u32));
-            for (u32 id = 0; id < old_n; id++) {
-                Ent& e = f.h.ent[id];
-                if (e.kind == E_ASSERT) continue;
-                for (u32 s2 = slot(mix(e.scope, e.h)) & f.h.mask;; s2 = (s2 + 1) & f.h.mask) {
-                    const u32 v = f.h.names[s2];
-                    if (!v) { e.next = -1; f.h.names[s2] = id + 1; break; }
-                    if (f.h.ent[v - 1].h == e.h && f.h.ent[v - 1].scope == e.scope) { e.next = (i32)v - 1; f.h.names[s2] = id + 1; break; }
-                }
-            }
+            if (!rebuild_names(old_n)) return false;
             f.m.put(f.d, &f.h, 1);
         }
     }

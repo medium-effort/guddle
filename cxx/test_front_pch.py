@@ -63,6 +63,27 @@ def run(args, timeout=120):
     return p.returncode, time.perf_counter() - t0, p.stdout, p.stderr
 
 
+MASK64 = (1 << 64) - 1
+
+
+def pch_mix64(h, v):
+    h = (h ^ ((v + 0x9E3779B97F4A7C15 + ((h << 6) & MASK64) + (h >> 2)) & MASK64)) & MASK64
+    return (h * 1099511628211) & MASK64
+
+
+def pch_payload_hash(data):
+    h = 14695981039346656037
+    i = 0
+    n = len(data)
+    while i + 8 <= n:
+        h = pch_mix64(h, int.from_bytes(data[i:i + 8], "little"))
+        i += 8
+    if i < n:
+        v = int.from_bytes(data[i:] + b"\x00" * (8 - (n - i)), "little")
+        h = pch_mix64(h, v)
+    return h
+
+
 def main():
     if not FRONT.exists():
         print("missing %s; run cxx\\build.ps1 -HostOnly first" % FRONT, file=sys.stderr)
@@ -261,6 +282,112 @@ def main():
         print("ok    trivial/incomplete PCH prefix and snapshot rejection")
 
         print("ok    invalid PCH rejection")
+
+        # Malformed table counters and hash-table DoS counts in an otherwise valid header.
+        valid_pch = pch.read_bytes()
+        saved_mask = int.from_bytes(valid_pch[76:80], "little")
+
+        def mutated_counts(pairs):
+            mut = bytearray(valid_pch)
+            for idx, val in pairs:
+                off = 96 + 4 * idx  # first table counter after stop_bits in GXPCH001 header
+                mut[off:off + 4] = (val & 0xFFFFFFFF).to_bytes(4, "little")
+            return bytes(mut)
+
+        malformed_counts = (
+            ("ENT over capacity", [(0, (1 << 26) - 1)]),
+            ("TPAR over capacity", [(1, (1 << 26) - 1)]),
+            ("PAR over capacity", [(2, (1 << 26) - 1)]),
+            ("TYPE over capacity", [(3, (1 << 26) - 1)]),
+            ("LIST over capacity", [(4, (1 << 28) - 1)]),
+            ("INST over capacity", [(5, (1 << 26) - 1)]),
+            ("MEMO over capacity", [(6, (1 << 26) - 1)]),
+            ("NODE over capacity", [(7, 1 << 24)]),
+            ("INST extreme", [(5, 0xFFFFFFFF)]),
+            ("MEMO extreme", [(6, 0xFFFFFFFF)]),
+            ("ENT beyond mask", [(0, (saved_mask + 2) & 0xFFFFFFFF)]),
+            ("ERR counter nonzero", [(8, 1)]),
+            ("FULL counter nonzero", [(9, 1)]),
+        )
+        for idx, (label, pairs) in enumerate(malformed_counts):
+            bad_pch = work / ("malformed_count_%d.pch" % idx)
+            bad_pch.write_bytes(mutated_counts(pairs))
+            bad_c = work / ("malformed_count_%d.c" % idx)
+            rc, _, _, err = run(["--cpu", "--all", "--use-pch", str(bad_pch), str(full_a), str(bad_c)])
+            if rc == 0 or "PCH:" not in err:
+                print("FAIL accepted malformed PCH counter (%s, rc=%d): %s" % (label, rc, err[:200]))
+                return 1
+            print("ok    rejects malformed PCH counter: %s" % label)
+
+        # Snapshot headers whose table layout matches the payload but whose counts
+        # exceed the capacities allocated for the tiny input must be rejected before copy.
+        sizes = [int.from_bytes(valid_pch[16 + 4 * i:20 + 4 * i], "little") for i in range(9)]
+
+        def build_pch(counts, tok_stream=b"", prefix=b"a\n", saved_ntok=2):
+            cnts = list(counts) + [0, 0]  # ENT..NODE followed by ERR and FULL
+            payload = bytearray(prefix)
+            payload += tok_stream
+            for idx, unit in ((0, sizes[1]), (1, sizes[2]), (2, sizes[3]), (3, sizes[4]), (4, 4),
+                              (5, sizes[5]), (6, sizes[6]), (7, sizes[7]), (3, 4), (3, 4)):
+                payload += b"\x00" * (cnts[idx] * unit)
+            head = bytearray(b"GXPCH001")
+            head += (1).to_bytes(4, "little")
+            head += (0x01020304).to_bytes(4, "little")
+            for sz in sizes:
+                head += sz.to_bytes(4, "little")
+            head += len(payload).to_bytes(8, "little")
+            head += pch_payload_hash(bytes(payload)).to_bytes(8, "little")
+            head += len(tok_stream).to_bytes(8, "little")
+            head += (1023).to_bytes(4, "little")  # saved_mask
+            head += saved_ntok.to_bytes(4, "little")
+            head += len(prefix).to_bytes(4, "little")  # prefix_len
+            head += (1).to_bytes(4, "little")  # items
+            head += (0).to_bytes(4, "little")  # stop_bits
+            for c in cnts:
+                head += (c & 0xFFFFFFFF).to_bytes(4, "little")
+            head += len(prefix).to_bytes(4, "little")  # lex.pos == prefix_len
+            head += len(prefix).to_bytes(4, "little")  # lex.end
+            head += (0).to_bytes(4, "little")  # lex.al
+            head += (0).to_bytes(4, "little")  # lex.attr
+            head += bytes(4)  # alv, pack, pd, dl
+            head += (0).to_bytes(8, "little")  # pst
+            head += (0).to_bytes(4, "little")  # decl seg count
+            return bytes(head) + bytes(payload)
+
+        probe_in = work / "tiny_probe.i"
+        probe_in.write_text('#line 1 "probe.cpp"\nint pch_probe(void) { return 0; }\n', encoding="utf-8")
+        over_capacity = (
+            ("ENT", 0, 4500),
+            ("TPAR", 1, 4500),
+            ("PAR", 2, 4500),
+            ("TYPE", 3, 85000),
+            ("LIST", 4, 70000),
+            ("INST", 5, 4500),
+            ("MEMO", 6, 4500),
+        )
+        for label, idx, count in over_capacity:
+            counts = [0] * 8
+            counts[0] = 1
+            counts[idx] = count
+            bad_pch = work / ("over_capacity_%s.pch" % label)
+            bad_pch.write_bytes(build_pch(counts))
+            bad_c = work / ("over_capacity_%s.c" % label)
+            rc, _, _, err = run(["--cpu", "--all", "--use-pch", str(bad_pch), str(probe_in), str(bad_c)])
+            if rc == 0 or "table counts exceed allocated database capacity" not in err:
+                print("FAIL over-capacity PCH %s was not rejected (rc=%d): %s" % (label, rc, err[:200]))
+                return 1
+            print("ok    rejects over-capacity PCH table: %s" % label)
+
+        # A token delta that only fits in u32 after truncation must be rejected.
+        wrap_tok = bytes([0, 0, 0, 0]) + bytes([0x80, 0x80, 0x80, 0x80, 0x10, 0, 0, 0])
+        wrap_counts = [1, 0, 0, 0, 0, 0, 0, 0]
+        bad_pch = work / "token_offset_overflow.pch"
+        bad_pch.write_bytes(build_pch(wrap_counts, tok_stream=wrap_tok))
+        rc, _, _, err = run(["--cpu", "--all", "--use-pch", str(bad_pch), str(probe_in), str(work / "token_overflow.c")])
+        if rc == 0 or "token offset overflow" not in err:
+            print("FAIL accepted token offset overflow (rc=%d): %s" % (rc, err[:200]))
+            return 1
+        print("ok    rejects PCH token offset overflow")
 
         # Timing: normal full-prefix compile vs PCH-assisted compile, median of 5 warm runs.
         base_t, pch_t = [], []
