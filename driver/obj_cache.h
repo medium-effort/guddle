@@ -73,6 +73,7 @@ private:
         bool hit = false;
         std::string object_path;
         std::vector<std::string> include_notes;
+        std::vector<std::string> deps;
         std::string manifest_path;
     };
 

@@ -70,7 +70,7 @@ RunResult run_front_cpu_tool(const std::string& front_path, const std::vector<st
                              double timeout, const char* profile_label = "front");
 RunResult run_gpu_tool(const std::string& tool_path, const std::vector<std::string>& cmd,
                        double timeout, bool guard_enabled, const std::string& root);
-void forward_cl_output(const RunResult& result);
+void forward_cl_output(const RunResult& result, bool include_show_notes = true);
 void emit_show_includes(const std::string& log);
 
 }  // namespace drv

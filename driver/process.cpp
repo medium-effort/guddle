@@ -1135,13 +1135,34 @@ RunResult run_front_cpu_tool(const std::string& front_path, const std::vector<st
     return run_tool(cmd, timeout, profile_label);
 }
 
-void forward_cl_output(const RunResult& result) {
-    if (!result.out.empty()) {
-        std::fwrite(result.out.data(), 1, result.out.size(), stdout);
+static std::string strip_show_include_notes(const std::string& text) {
+    std::string out;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t nl = text.find('\n', start);
+        size_t end = nl == std::string::npos ? text.size() : nl;
+        std::string line = text.substr(start, end - start);
+        if (lower_ascii(line).find("including file:") == std::string::npos) {
+            size_t copy_end = nl == std::string::npos ? end : nl + 1;
+            out.append(text, start, copy_end - start);
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+    return out;
+}
+
+void forward_cl_output(const RunResult& result, bool include_show_notes) {
+    const std::string out =
+        include_show_notes ? result.out : strip_show_include_notes(result.out);
+    const std::string err =
+        include_show_notes ? result.err : strip_show_include_notes(result.err);
+    if (!out.empty()) {
+        std::fwrite(out.data(), 1, out.size(), stdout);
         std::fflush(stdout);
     }
-    if (!result.err.empty()) {
-        std::fwrite(result.err.data(), 1, result.err.size(), stderr);
+    if (!err.empty()) {
+        std::fwrite(err.data(), 1, err.size(), stderr);
         std::fflush(stderr);
     }
 }

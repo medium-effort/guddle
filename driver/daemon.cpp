@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "depfile.h"
 #include "obj_cache.h"
 #include "options.h"
 #include "process.h"
@@ -404,8 +405,10 @@ bool handle_hit_request(const std::vector<std::string>& argv, std::string& out_t
         return false;
     }
     if (opts.help || opts.summary || opts.reset_summary || cl_args.empty()) return false;
+    if (opts.depfile.has_value() && opts.batch_manifest.has_value()) return false;
     ClInfo cl_info = parse_cl_args(cl_args);
     if (!cl_info.is_compile || cl_info.sources.empty()) return false;
+    if (opts.depfile.has_value() && cl_info.sources.size() != 1) return false;
     std::string root = repo_root_from_exe();
     Tools tools = build_tools(opts, root);
     std::vector<std::string> normalized_flags =
@@ -452,6 +455,11 @@ bool handle_hit_request(const std::vector<std::string>& argv, std::string& out_t
                                  cl_info.show_includes);
         if (!hit.hit) return false;
         hits.push_back(std::move(hit));
+    }
+    if (opts.depfile.has_value()) {
+        if (!write_depfile(*opts.depfile, items[0].obj, items[0].source, hits[0].deps)) {
+            return false;
+        }
     }
     std::string state_file = resolve_state_file(opts);
     for (size_t i = 0; i < items.size(); ++i) {

@@ -122,3 +122,63 @@ TEST_CASE("parse_driver_args accepts --batch-manifest") {
     }
     CHECK(missing_value_threw);
 }
+
+TEST_CASE("parse_driver_args accepts --depfile") {
+    const auto parsed =
+        drv::parse_driver_args({"--depfile", "out\\a.d", "/c", "src\\a.cpp", "/Foout\\a.obj"});
+    REQUIRE(parsed.first.depfile.has_value());
+    CHECK(*parsed.first.depfile == "out\\a.d");
+    CHECK(parsed.second.size() == 3);
+    CHECK(parsed.second[0] == "/c");
+    CHECK(parsed.second[1] == "src\\a.cpp");
+
+    bool missing_value_threw = false;
+    try {
+        (void)drv::parse_driver_args({"--depfile"});
+    } catch (const drv::DriverError&) {
+        missing_value_threw = true;
+    }
+    CHECK(missing_value_threw);
+
+    bool empty_value_threw = false;
+    try {
+        (void)drv::parse_driver_args({"--depfile", "", "/c", "a.cpp"});
+    } catch (const drv::DriverError&) {
+        empty_value_threw = true;
+    }
+    CHECK(empty_value_threw);
+}
+
+TEST_CASE("batch manifest loads optional depfile per target") {
+    TempDir temp("g2e_doctest_bm_dep_");
+    REQUIRE(!temp.path.empty());
+    const std::string manifest = drv::join_path(temp.path, "batch.json");
+    const std::string json =
+        R"([{"src":"src\\a.cpp","obj":"out\\a.obj","depfile":"out\\a.d"},)"
+        R"({"src":"src/b.cpp","obj":"out\\b.obj"}])";
+    REQUIRE(drv::write_file_bytes(manifest, json));
+
+    const std::vector<drv::BatchTarget> targets = drv::load_batch_manifest(manifest);
+    REQUIRE(targets.size() == 2);
+    REQUIRE(targets[0].depfile.has_value());
+    CHECK(*targets[0].depfile == "out\\a.d");
+    CHECK_FALSE(targets[1].depfile.has_value());
+
+    const std::string bad_manifest = drv::join_path(temp.path, "bad_dep.json");
+    for (const char* bad : {
+             R"([{"src":"a.cpp","obj":"a.obj","depfile":7}])",
+             R"([{"src":"a.cpp","obj":"a.obj","depfile":""}])",
+         }) {
+        REQUIRE(drv::write_file_bytes(bad_manifest, bad));
+        bool threw = false;
+        std::string message;
+        try {
+            (void)drv::load_batch_manifest(bad_manifest);
+        } catch (const drv::DriverError& exc) {
+            threw = true;
+            message = exc.what();
+        }
+        CHECK(threw);
+        CHECK(message.find("non-empty string") != std::string::npos);
+    }
+}

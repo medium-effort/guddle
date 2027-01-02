@@ -30,7 +30,7 @@ static void print_help() {
         "\n"
         "Accepts cl.exe-style arguments plus driver options:\n"
         "  --front PATH --front-gpu PATH --gpu2exe PATH --cl PATH\n"
-        "  --state-file PATH --batch-manifest PATH --work-dir PATH --jobs N --gpu-batch-size N\n"
+        "  --state-file PATH --batch-manifest PATH --depfile PATH --work-dir PATH --jobs N --gpu-batch-size N\n"
         "  --from-ir-batch-max N --from-ir-batch-wait-ms MS\n"
         "  --fallback-msvc --strict --no-fallback --direct-ir --gpu-front\n"
         "  --cpu-o2-list NAMES --no-default-cpu-o2 --max-gpu-c-bytes N\n"
@@ -139,6 +139,12 @@ int wmain(int argc, wchar_t** wargv) {
         print_help();
         return 0;
     }
+    if (opts.depfile.has_value() && opts.batch_manifest.has_value()) {
+        std::fprintf(stderr,
+                     "gpu2exe-driver: --depfile cannot be combined with --batch-manifest "
+                     "(use per-entry \"depfile\")\n");
+        return 2;
+    }
     std::string state_file = resolve_state_file(opts);
     if (opts.reset_summary) {
         reset_state(state_file);
@@ -173,6 +179,10 @@ int wmain(int argc, wchar_t** wargv) {
         }
         cl_info.is_compile = true;
         cl_info.out_spec.reset();
+    }
+    if (opts.depfile.has_value() && cl_info.sources.size() != 1) {
+        std::fprintf(stderr, "gpu2exe-driver: --depfile requires exactly one source file\n");
+        return 2;
     }
     Tools tools = build_tools(opts, root);
 

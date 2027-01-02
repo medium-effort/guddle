@@ -570,6 +570,8 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup(const std::string& source,
     if (!src_sha || !src_sha->is_string() || src_sha->s != sha256_file_hex(source)) return miss;
     const JsonValue* deps = manifest.get("deps");
     if (!deps || !deps->is_array()) return miss;
+    std::vector<std::string> dep_paths;
+    dep_paths.reserve(deps->arr.size());
     for (const JsonValue& dep : deps->arr) {
         if (!dep.is_array() || (dep.arr.size() != 3 && dep.arr.size() != 4)) return miss;
         std::string dep_path = dep.arr[0].is_string() ? dep.arr[0].s
@@ -585,6 +587,7 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup(const std::string& source,
                                                           : json_to_display_string(dep.arr[3]);
             if (hash_provider_hash(dep_path) != expected) return miss;
         }
+        if (!dep_path.empty()) dep_paths.push_back(dep_path);
     }
     std::string object_name = kObjCacheObject;
     const JsonValue* object_field = manifest.get("object");
@@ -615,6 +618,7 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup(const std::string& source,
     hit.hit = true;
     hit.object_path = object_path;
     hit.include_notes = notes;
+    hit.deps = std::move(dep_paths);
     return hit;
 }
 
@@ -675,6 +679,8 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
     }
     const JsonValue* deps = manifest.get("deps");
     if (!deps || !deps->is_array()) return invalid();
+    std::vector<std::string> dep_paths;
+    dep_paths.reserve(deps->arr.size());
     for (const JsonValue& dep : deps->arr) {
         if (!dep.is_array() || dep.arr.size() != 3) return invalid();
         if (!dep.arr[0].is_string() || !is_abs_path(dep.arr[0].s)) return invalid();
@@ -687,6 +693,7 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
         if (!dst.ok || dst.is_dir || dst.mtime_ns != dep_mtime || dst.size != dep_size) {
             return invalid();
         }
+        dep_paths.push_back(dep.arr[0].s);
     }
     const JsonValue* size_field = manifest.get("size");
     long long expected_size = -1;
@@ -716,6 +723,7 @@ ObjectCacheHook::Hit ObjectCacheHook::lookup_manifest(const std::string& source,
     hit.hit = true;
     hit.object_path = object_path;
     hit.include_notes = std::move(notes);
+    hit.deps = std::move(dep_paths);
     hit.manifest_path = manifest_path;
     return hit;
 }
@@ -829,6 +837,7 @@ ObjCacheHit ObjectCacheHook::lookup_restore(const std::string& source, const std
                 touch_dir_mtime(dirname(hit.object_path));
                 out.hit = true;
                 out.include_notes = hit.include_notes;
+                out.deps = hit.deps;
                 return out;
             }
             {
@@ -842,6 +851,7 @@ ObjCacheHit ObjectCacheHook::lookup_restore(const std::string& source, const std
     if (!restore(hit, obj_abs)) return out;
     out.hit = true;
     out.include_notes = hit.include_notes;
+    out.deps = hit.deps;
     return out;
 }
 

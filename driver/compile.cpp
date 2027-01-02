@@ -8,6 +8,7 @@
 #include <system_error>
 
 #include "coff.h"
+#include "depfile.h"
 #include "route_cache.h"
 #include "util.h"
 
@@ -170,6 +171,29 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
         normalize_cl_flags(base_flags, opts.normalize_abi);
     std::string state_file = resolve_state_file(opts);
     bool cache_enabled = cache != nullptr && cache->enabled();
+    bool depfile_requested = opts.depfile.has_value() && !opts.depfile->empty();
+    auto write_depfile_from_source = [&](const std::vector<std::string>& explicit_deps,
+                                         bool have_explicit_deps,
+                                         const std::string& pre_candidate,
+                                         const std::string& extra_log) -> bool {
+        if (!depfile_requested) return true;
+        std::vector<std::string> deps;
+        if (have_explicit_deps) {
+            deps = explicit_deps;
+        } else {
+            std::string pre = (!pre_candidate.empty() && file_exists(pre_candidate))
+                                  ? pre_candidate
+                                  : std::string();
+            deps = collect_dep_paths(pre, source, extra_log, normalized_flags);
+        }
+        if (!write_depfile(*opts.depfile, obj, source, deps)) {
+            std::fprintf(stderr, "gpu2exe-driver: cannot write depfile %s for %s\n",
+                         opts.depfile->c_str(), tu_display.c_str());
+            std::fflush(stderr);
+            return false;
+        }
+        return true;
+    };
 
     std::string obj_parent = dirname(obj_abs);
     if (!obj_parent.empty()) create_dirs(obj_parent);
@@ -200,6 +224,10 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                                      {"gpu2exe", JsonValue::make_number(0.0)},
                                      {"cl", JsonValue::make_number(0.0)}}));
             if (show_includes) append_show_includes_lines(hit.include_notes);
+            if (!write_depfile_from_source(hit.deps, true, "", "")) {
+                remove_file(obj_abs);
+                return {false, "gpu2exe-driver: cannot write depfile", 1};
+            }
             append_record(state_file, record);
             return {true, "", 0};
         }
@@ -234,14 +262,14 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
         cmd.push_back("/nologo");
         cmd.push_back("/c");
         cmd.insert(cmd.end(), flags.begin(), flags.end());
-        if (show_includes) cmd.push_back("/showIncludes");
+        if (show_includes || depfile_requested) cmd.push_back("/showIncludes");
         cmd.push_back("/Fo" + obj_abs);
         cmd.push_back(source);
 
         std::string o2_tmp_dir;
         std::string o2_pre_path;
         std::string o2_pre_summary;
-        if (cache_enabled) {
+        if (cache_enabled || depfile_requested) {
             std::string tmp_root = opts.work_dir.has_value() ? *opts.work_dir : temp_dir();
             create_dirs(tmp_root);
             o2_tmp_dir = make_temp_dir("gpu2exe_driver_", tmp_root);
@@ -252,7 +280,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                 pre_cmd.push_back("/P");
                 pre_cmd.push_back("/Fi" + o2_pre_path);
                 pre_cmd.insert(pre_cmd.end(), normalized_flags.begin(), normalized_flags.end());
-                if (show_includes) pre_cmd.push_back("/showIncludes");
+                if (show_includes || depfile_requested) pre_cmd.push_back("/showIncludes");
                 pre_cmd.push_back(source);
                 RunResult pre = run_tool(pre_cmd, *opts.preprocess_timeout);
                 if (pre.rc == 0 && file_exists(o2_pre_path) && file_size(o2_pre_path) > 0) {
@@ -262,7 +290,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
         }
 
         RunResult result = run_tool(cmd, *opts.cl_timeout);
-        forward_cl_output(result);
+        forward_cl_output(result, show_includes);
         CoffCheck cc = coff_check(obj_abs);
         double elapsed = round3(perf_counter() - total_start);
         double cl_seconds = round3(result.seconds);
@@ -273,6 +301,12 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
             record.set("seconds",
                        make_seconds({{"total", JsonValue::make_number(elapsed)},
                                      {"cl", JsonValue::make_number(cl_seconds)}}));
+            if (!write_depfile_from_source({}, false, o2_pre_path,
+                                           o2_pre_summary + "\n" + result.log)) {
+                if (!o2_tmp_dir.empty()) remove_tree(o2_tmp_dir);
+                remove_file(obj_abs);
+                return {false, "gpu2exe-driver: cannot write depfile", 1};
+            }
             if (cache_enabled && !o2_tmp_dir.empty()) {
                 cache->store(source, kind, obj_abs, o2_pre_path, o2_pre_summary, "",
                              normalized_flags, show_includes);
@@ -322,7 +356,8 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
     }
 
     bool need_preprocess =
-        kind == "cpp" || (kind == "c" && (show_includes || cache_enabled));
+        kind == "cpp" ||
+        (kind == "c" && (show_includes || cache_enabled || depfile_requested));
     if (gpu_fail_reason.empty() && need_preprocess) {
         if (!cl_path.has_value()) {
             gpu_fail_reason = "preprocess_cl_missing";
@@ -333,7 +368,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
             cmd.push_back("/P");
             cmd.push_back("/Fi" + pre_path);
             cmd.insert(cmd.end(), normalized_flags.begin(), normalized_flags.end());
-            if (show_includes) cmd.push_back("/showIncludes");
+            if (show_includes || depfile_requested) cmd.push_back("/showIncludes");
             cmd.push_back(source);
             RunResult result = run_tool(cmd, *opts.preprocess_timeout);
             preprocess_seconds = result.seconds;
@@ -577,7 +612,7 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                 fs::copy_file(upath(gpu_obj), upath(obj_abs),
                               fs::copy_options::overwrite_existing, copy_ec);
             }
-            emit_show_includes(pre_summary);
+            if (show_includes) emit_show_includes(pre_summary);
             std::string route;
             if (kind == "c") route = "gpu_c";
             else if (!route_override.empty()) route = route_override;
@@ -596,6 +631,10 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                                      {"front", JsonValue::make_number(round3(front_seconds))},
                                      {"gpu2exe", JsonValue::make_number(round3(gpu2exe_seconds))},
                                      {"cl", JsonValue::make_number(0.0)}}));
+            if (!write_depfile_from_source({}, false, pre_path, pre_summary)) {
+                remove_file(obj_abs);
+                return {false, "gpu2exe-driver: cannot write depfile", 1};
+            }
             if (cache_enabled) {
                 cache->store(source, kind, obj_abs, pre_path, pre_summary, "", normalized_flags,
                              show_includes);
@@ -658,11 +697,11 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
     cmd.push_back("/nologo");
     cmd.push_back("/c");
     cmd.insert(cmd.end(), normalized_flags.begin(), normalized_flags.end());
-    if (show_includes) cmd.push_back("/showIncludes");
+    if (show_includes || depfile_requested) cmd.push_back("/showIncludes");
     cmd.push_back("/Fo" + obj_abs);
     cmd.push_back(source);
     RunResult result = run_tool(cmd, *opts.cl_timeout);
-    forward_cl_output(result);
+    forward_cl_output(result, show_includes);
     CoffCheck cc = coff_check(obj_abs);
     double elapsed = round3(perf_counter() - total_start);
     double cl_seconds = round3(result.seconds);
@@ -678,6 +717,11 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
                                  {"gpu2exe", JsonValue::make_number(round3(gpu2exe_seconds))},
                                  {"cl", JsonValue::make_number(cl_seconds)}}));
         ensure_route_cache().record(source, kind, fail_reason);
+        if (!write_depfile_from_source({}, false, pre_path,
+                                       pre_summary + "\n" + result.log)) {
+            remove_file(obj_abs);
+            return {false, "gpu2exe-driver: cannot write depfile", 1};
+        }
         if (cache_enabled) {
             cache->store(source, kind, obj_abs, pre_path, pre_summary, "", normalized_flags,
                          show_includes);

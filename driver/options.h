@@ -16,6 +16,7 @@ public:
 struct BatchTarget {
     std::string source;
     std::string obj;
+    std::optional<std::string> depfile;
 };
 
 struct Options {
@@ -30,6 +31,7 @@ struct Options {
     std::optional<std::string> cl;
     std::optional<std::string> state_file;
     std::optional<std::string> batch_manifest;
+    std::optional<std::string> depfile;
     std::optional<std::string> work_dir;
     std::optional<std::string> obj_cache_dir;
     std::optional<double> timeout;

@@ -20,6 +20,7 @@ struct CompileOutcome {
 struct ObjCacheHit {
     bool hit = false;
     std::vector<std::string> include_notes;
+    std::vector<std::string> deps;
 };
 
 // Warm per-TU object cache hook (Agent 03 perf/warm-tu-cache, now on main).

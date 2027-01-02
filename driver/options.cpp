@@ -20,7 +20,7 @@ static const char* kDefaultCpuO2Tus[] = {
 
 static const char* kValueOptions[] = {
     "--cpu-o2-list", "--front", "--front-gpu", "--gpu2exe", "--cl",
-    "--state-file", "--batch-manifest", "--timeout", "--preprocess-timeout", "--front-timeout",
+    "--state-file", "--batch-manifest", "--depfile", "--timeout", "--preprocess-timeout", "--front-timeout",
     "--gpu-timeout", "--cl-timeout", "--work-dir", "--obj-cache-dir", "--jobs",
     "--gpu-batch-size", "--from-ir-batch-max", "--from-ir-batch-wait-ms",
     "--max-gpu-c-bytes", "--max-gpu-preprocessed-bytes",
@@ -269,6 +269,11 @@ std::pair<Options, std::vector<std::string>> parse_driver_args(
                 opts.state_file = value;
             } else if (arg == "--batch-manifest") {
                 opts.batch_manifest = value;
+            } else if (arg == "--depfile") {
+                if (value.empty()) {
+                    throw DriverError("option --depfile needs a non-empty path");
+                }
+                opts.depfile = value;
             } else if (arg == "--work-dir") {
                 opts.work_dir = value;
             } else if (arg == "--obj-cache-dir") {
@@ -432,7 +437,15 @@ std::vector<BatchTarget> load_batch_manifest(const std::string& path) {
             throw DriverError("batch manifest entry " + std::to_string(i) +
                               " needs a non-empty obj string");
         }
-        targets.push_back(BatchTarget{src->s, obj->s});
+        std::optional<std::string> depfile;
+        if (const JsonValue* dep = entry.get("depfile")) {
+            if (!dep->is_string() || dep->s.empty()) {
+                throw DriverError("batch manifest entry " + std::to_string(i) +
+                                  " depfile must be a non-empty string");
+            }
+            depfile = dep->s;
+        }
+        targets.push_back(BatchTarget{src->s, obj->s, std::move(depfile)});
     }
     return targets;
 }

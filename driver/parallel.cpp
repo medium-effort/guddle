@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "coff.h"
+#include "depfile.h"
 #include "route_cache.h"
 #include "state.h"
 #include "tool_env.h"
@@ -81,6 +82,7 @@ struct Item {
     bool cached_hit = false;
     std::string route_cache_reason;
     bool route_cache_hit = false;
+    std::optional<std::string> depfile;
 
     std::string tmp_dir;
     std::string pre;
@@ -455,6 +457,7 @@ public:
             item->obj_abs = obj_abs;
             item->obj = obj;
             item->kind = kind;
+            item->depfile = target.depfile;
             item->tu_display = display_tu(source);
             item->record = make_base_record(source, obj, kind);
             item->started = perf_counter();
@@ -491,6 +494,7 @@ public:
                             }
                             std::fflush(stdout);
                         }
+                        write_item_depfile_deps(item, hit.deps);
                         append_record(state_file_, item->record);
                         item->cached_hit = true;
                     }
@@ -566,7 +570,8 @@ public:
                     submit_cpu([this, item]() { compile_o2_task(item); });
                     continue;
                 }
-                if (item->kind == "c" && !show_includes_ && !cache_enabled_) {
+                if (item->kind == "c" && !show_includes_ && !cache_enabled_ &&
+                    !item_has_depfile(item)) {
                     item->mode = "c";
                     item->gpu_src = item->source;
                     item->extra_flags = translate_gpu_c_flags(base_flags_);
@@ -788,9 +793,9 @@ private:
         std::fflush(stderr);
     }
 
-    void lock_forward_output(const RunResult& result) {
+    void lock_forward_output(const RunResult& result, bool include_show_notes = true) {
         std::lock_guard<std::mutex> lock(print_mu_);
-        forward_cl_output(result);
+        forward_cl_output(result, include_show_notes);
     }
 
     void lock_emit_show_includes(const std::string& log) {
@@ -879,6 +884,38 @@ private:
         std::string parent = dirname(obj_abs);
         if (!parent.empty()) create_dirs(parent);
         remove_file(obj_abs);
+    }
+
+    bool item_has_depfile(const std::shared_ptr<Item>& item) const {
+        return item->depfile.has_value() && !item->depfile->empty();
+    }
+
+    void write_item_depfile_deps(const std::shared_ptr<Item>& item,
+                                 const std::vector<std::string>& deps) {
+        if (!item_has_depfile(item)) return;
+        try {
+            if (write_depfile(*item->depfile, item->obj, item->source, deps)) return;
+        } catch (...) {
+        }
+        lock_print("gpu2exe-driver: cannot write depfile " + *item->depfile + " for " +
+                   item->tu_display);
+        set_failure(1);
+    }
+
+    void write_item_depfile(const std::shared_ptr<Item>& item,
+                            const std::string& extra_log = std::string()) {
+        if (!item_has_depfile(item)) return;
+        std::string pre = (!item->pre.empty() && file_exists(item->pre))
+                              ? item->pre
+                              : std::string();
+        std::string log = item->pre_summary;
+        if (!extra_log.empty()) {
+            if (!log.empty()) log.push_back('\n');
+            log += extra_log;
+        }
+        std::vector<std::string> deps =
+            collect_dep_paths(pre, item->source, log, normalized_flags_);
+        write_item_depfile_deps(item, deps);
     }
 
     std::string ensure_batch_root() {
@@ -1026,7 +1063,7 @@ private:
         cmd.push_back("/nologo");
         cmd.push_back("/c");
         cmd.insert(cmd.end(), normalized_flags_.begin(), normalized_flags_.end());
-        if (show_includes_) cmd.push_back("/showIncludes");
+        if (show_includes_ || item_has_depfile(item)) cmd.push_back("/showIncludes");
         cmd.push_back("/Fo" + obj_abs);
         cmd.push_back(source);
         RunResult result;
@@ -1034,7 +1071,7 @@ private:
             MemorySlot slot(*this, 500);
             result = run_tool(cmd, *opts_.cl_timeout);
         }
-        lock_forward_output(result);
+        lock_forward_output(result, show_includes_);
         CoffCheck cc = coff_check(obj_abs);
         double elapsed = round3(perf_counter() - started);
         double cl_seconds = round3(result.seconds);
@@ -1051,6 +1088,7 @@ private:
                             {"gpu2exe", JsonValue::make_number(round3(gpu_s))},
                             {"cl", JsonValue::make_number(cl_seconds)}}));
             if (route_cache_) route_cache_->record(item->source, item->kind, reason);
+            write_item_depfile(item, result.log);
             cache_store_item(item);
             append_record(state_file_, record);
             cleanup_item(item);
@@ -1111,6 +1149,7 @@ private:
                                       {"front", JsonValue::make_number(round3(front_s))},
                                       {"gpu2exe", JsonValue::make_number(round3(gpu_s))},
                                       {"cl", JsonValue::make_number(0.0)}}));
+        write_item_depfile(item);
         cache_store_item(item);
         append_record(state_file_, record);
         cleanup_item(item);
@@ -1135,7 +1174,7 @@ private:
             set_failure(1);
             return;
         }
-        if (cache_enabled_) {
+        if (cache_enabled_ || item_has_depfile(item)) {
             try {
                 ensure_item_paths(item);
                 std::vector<std::string> pre_cmd = tool_command(*tools_.cl);
@@ -1143,7 +1182,7 @@ private:
                 pre_cmd.push_back("/P");
                 pre_cmd.push_back("/Fi" + item->pre);
                 pre_cmd.insert(pre_cmd.end(), normalized_flags_.begin(), normalized_flags_.end());
-                if (show_includes_) pre_cmd.push_back("/showIncludes");
+                if (show_includes_ || item_has_depfile(item)) pre_cmd.push_back("/showIncludes");
                 pre_cmd.push_back(source);
                 RunResult pre_result;
                 {
@@ -1162,7 +1201,7 @@ private:
         cmd.push_back("/nologo");
         cmd.push_back("/c");
         cmd.insert(cmd.end(), flags.begin(), flags.end());
-        if (show_includes_) cmd.push_back("/showIncludes");
+        if (show_includes_ || item_has_depfile(item)) cmd.push_back("/showIncludes");
         cmd.push_back("/Fo" + obj_abs);
         cmd.push_back(source);
         RunResult result;
@@ -1170,7 +1209,7 @@ private:
             MemorySlot slot(*this, 500);
             result = run_tool(cmd, *opts_.cl_timeout);
         }
-        lock_forward_output(result);
+        lock_forward_output(result, show_includes_);
         CoffCheck cc = coff_check(obj_abs);
         double elapsed = round3(perf_counter() - started);
         double cl_seconds = round3(result.seconds);
@@ -1181,6 +1220,7 @@ private:
             record.set("seconds",
                        make_seconds_json({{"total", JsonValue::make_number(elapsed)},
                                           {"cl", JsonValue::make_number(cl_seconds)}}));
+            write_item_depfile(item, result.log);
             cache_store_item(item);
             cleanup_item(item);
             append_record(state_file_, record);
@@ -1293,7 +1333,7 @@ private:
         cmd.push_back("/nologo");
         cmd.push_back("/c");
         cmd.insert(cmd.end(), normalized_flags_.begin(), normalized_flags_.end());
-        if (show_includes_) cmd.push_back("/showIncludes");
+        if (show_includes_ || item_has_depfile(item)) cmd.push_back("/showIncludes");
         cmd.push_back("/Fo" + obj_abs);
         cmd.push_back(source);
         RunResult result;
@@ -1301,7 +1341,7 @@ private:
             MemorySlot slot(*this, 500);
             result = run_tool(cmd, *opts_.cl_timeout);
         }
-        lock_forward_output(result);
+        lock_forward_output(result, show_includes_);
         CoffCheck cc = coff_check(obj_abs);
         double elapsed = round3(perf_counter() - started);
         double cl_seconds = round3(result.seconds);
@@ -1317,6 +1357,7 @@ private:
                                           {"front", JsonValue::make_number(round3(front_s))},
                                           {"gpu2exe", JsonValue::make_number(round3(gpu_s))},
                                           {"cl", JsonValue::make_number(cl_seconds)}}));
+            write_item_depfile(item, result.log);
             cache_store_item(item);
             append_record(state_file_, record);
             cleanup_item(item);
@@ -1363,7 +1404,8 @@ private:
         std::string gpu_fail_reason;
         std::string gpu_fail_log;
         bool need_preprocess =
-            kind == "cpp" || (kind == "c" && (show_includes_ || cache_enabled_));
+            kind == "cpp" ||
+            (kind == "c" && (show_includes_ || cache_enabled_ || item_has_depfile(item)));
         if (item->preprocess_done) {
             gpu_fail_reason = item->pre_fail_reason;
             gpu_fail_log = item->pre_fail_log;
@@ -1377,7 +1419,7 @@ private:
                 cmd.push_back("/P");
                 cmd.push_back("/Fi" + item->pre);
                 cmd.insert(cmd.end(), normalized_flags_.begin(), normalized_flags_.end());
-                if (show_includes_) cmd.push_back("/showIncludes");
+                if (show_includes_ || item_has_depfile(item)) cmd.push_back("/showIncludes");
                 cmd.push_back(source);
                 RunResult result;
                 {
@@ -2204,7 +2246,7 @@ private:
             cmd.push_back("/P");
             cmd.push_back("/Fi" + item->pre);
             cmd.insert(cmd.end(), normalized_flags_.begin(), normalized_flags_.end());
-            if (show_includes_) cmd.push_back("/showIncludes");
+            if (show_includes_ || item_has_depfile(item)) cmd.push_back("/showIncludes");
             cmd.push_back(item->source);
             RunResult result;
             {
