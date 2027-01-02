@@ -21,6 +21,7 @@ public:
     NegativeRouteCache(const Options& opts, const Tools& tools,
                        const std::vector<std::string>& normalized_flags,
                        bool show_includes, BinaryHashCache* binary = nullptr);
+    ~NegativeRouteCache();
 
     bool enabled() const { return enabled_; }
     std::string lookup(const std::string& source, const std::string& kind);

@@ -101,6 +101,8 @@ NegativeRouteCache::NegativeRouteCache(const Options& opts, const Tools& tools,
     }
 }
 
+NegativeRouteCache::~NegativeRouteCache() = default;
+
 std::string NegativeRouteCache::path_for(const std::string& key) const {
     return join_path(root_, key + ".json");
 }
