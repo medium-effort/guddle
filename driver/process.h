@@ -51,6 +51,9 @@ std::optional<std::string> resolve_tool(const std::optional<std::string>& explic
                                         const std::string& root);
 Tools build_tools(const Options& opts, const std::string& root);
 std::vector<std::string> tool_command(const std::string& path);
+// Quote one argument for the Windows CRT command-line parser. Returns nullopt
+// for arguments containing NUL, CR, LF, or VT, which cannot be passed safely.
+std::optional<std::string> quote_arg_windows(const std::string& arg);
 RunResult run_tool(const std::vector<std::string>& cmd, double timeout);
 RunResult run_gpu_tool(const std::string& tool_path, const std::vector<std::string>& cmd,
                        double timeout, bool guard_enabled, const std::string& root);

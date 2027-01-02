@@ -237,9 +237,17 @@ std::vector<std::string> tool_command(const std::string& path) {
     return {path};
 }
 
-static std::string quote_arg_windows(const std::string& arg) {
-    if (arg.empty()) return "\"\"";
-    bool need_quote = arg.find(' ') != std::string::npos || arg.find('\t') != std::string::npos;
+static bool has_forbidden_cmdline_char(const std::string& arg) {
+    for (char c : arg) {
+        if (c == '\0' || c == '\r' || c == '\n' || c == '\v') return true;
+    }
+    return false;
+}
+
+std::optional<std::string> quote_arg_windows(const std::string& arg) {
+    if (has_forbidden_cmdline_char(arg)) return std::nullopt;
+    if (arg.empty()) return std::string("\"\"");
+    const bool need_quote = arg.find_first_of(" \t\"") != std::string::npos;
     if (!need_quote) return arg;
     std::string result = "\"";
     size_t backslashes = 0;
@@ -261,13 +269,18 @@ static std::string quote_arg_windows(const std::string& arg) {
     return result;
 }
 
-static std::string build_command_line(const std::vector<std::string>& cmd) {
-    std::string out;
+static bool build_command_line(const std::vector<std::string>& cmd, std::string& out) {
+    out.clear();
     for (size_t i = 0; i < cmd.size(); ++i) {
+        auto quoted = quote_arg_windows(cmd[i]);
+        if (!quoted.has_value()) {
+            out.clear();
+            return false;
+        }
         if (i > 0) out.push_back(' ');
-        out += quote_arg_windows(cmd[i]);
+        out += *quoted;
     }
-    return out;
+    return true;
 }
 
 static DWORD timeout_to_ms(double timeout) {
@@ -296,6 +309,14 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
     RunResult result;
     result.cmd = cmd;
     double start = perf_counter();
+    std::string command_line;
+    if (!build_command_line(cmd, command_line)) {
+        result.rc = 127;
+        result.err = "invalid control character in command argument";
+        result.log = result.err;
+        result.seconds = perf_counter() - start;
+        return result;
+    }
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = nullptr;
@@ -322,9 +343,15 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
     SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(err_read, HANDLE_FLAG_INHERIT, 0);
 
-    std::wstring cmdline_w = wide_from_utf8(build_command_line(cmd));
+    std::wstring cmdline_w = wide_from_utf8(command_line);
     std::vector<wchar_t> cmdline_buf(cmdline_w.begin(), cmdline_w.end());
     cmdline_buf.push_back(L'\0');
+    std::wstring application_w;
+    LPCWSTR application_name = nullptr;
+    if (!cmd.empty() && is_abs_path(cmd[0]) && file_exists(cmd[0])) {
+        application_w = wide_from_utf8(cmd[0]);
+        application_name = application_w.c_str();
+    }
 
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
@@ -336,8 +363,8 @@ RunResult run_tool(const std::vector<std::string>& cmd, double timeout) {
     si.hStdError = err_write;
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
-    BOOL ok = CreateProcessW(nullptr, cmdline_buf.data(), nullptr, nullptr, TRUE, 0, nullptr,
-                             nullptr, &si, &pi);
+    BOOL ok = CreateProcessW(application_name, cmdline_buf.data(), nullptr, nullptr, TRUE, 0,
+                             nullptr, nullptr, &si, &pi);
     if (!ok) {
         DWORD e = GetLastError();
         CloseHandle(out_read);

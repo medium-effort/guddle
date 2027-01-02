@@ -388,6 +388,37 @@ def main():
                   proc.returncode == 2 and native_error == py_error,
                   "python=%r native=%r rc=%s" % (py_error, native_error, proc.returncode))
 
+        # Windows CRT command-line quoting and forbidden control characters.
+        quote_cases = [
+            ("empty", "", '""'),
+            ("plain", "plain", "plain"),
+            ("trailing backslash unquoted", "C:\\path\\plain\\", "C:\\path\\plain\\"),
+            ("space", "a b", '"a b"'),
+            ("tab", "a\tb", '"a\tb"'),
+            ("path with space", "C:\\dir with space\\file.cpp",
+             '"C:\\dir with space\\file.cpp"'),
+            ("trailing backslash quoted", "C:\\dir with space\\",
+             r'"C:\dir with space\\"'),
+            ("two trailing backslashes quoted", "a b\\\\", r'"a b\\\\"'),
+            ("embedded quotes", '-DFOO="bar"', r'"-DFOO=\"bar\""'),
+            ("quote without space", 'a"b', r'"a\"b"'),
+            ("backslash before quote", r'a\"b', r'"a\\\"b"'),
+            ("single quote char", '"', r'"\""'),
+        ]
+        for name, raw, expected in quote_cases:
+            native = selftest_json(["quote-arg-hex", raw.encode("utf-8").hex()],
+                                   base, env=clean_env())
+            check("quote-arg-windows %s" % name,
+                  native.get("accepted") is True and native.get("quoted") == expected,
+                  (raw, expected, native))
+        for name, raw in (("nul", "a\x00b"), ("cr", "a\rb"),
+                          ("lf", "a\nb"), ("vt", "a\vb")):
+            native = selftest_json(["quote-arg-hex", raw.encode("utf-8").hex()],
+                                   base, env=clean_env())
+            check("quote-arg-windows rejects %s" % name,
+                  native.get("accepted") is False and native.get("quoted") is None,
+                  (raw, native))
+
         # GPU failure classifier parity (incl. limit, VRAM budget, OOM).
         classify_messages = [
             ("gpu2exe: error: D:/work/tu.c: in function 'f92': the code is nested too deeply",

@@ -7,6 +7,7 @@
 #include "compile.h"
 #include "options.h"
 #include "pch.h"
+#include "process.h"
 #include "state.h"
 #include "util.h"
 
@@ -241,6 +242,34 @@ static int cmd_coff_check(const std::vector<std::string>& rest) {
     return 0;
 }
 
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int cmd_quote_arg_hex(const std::vector<std::string>& rest) {
+    if (rest.size() != 1) return fail_json("quote-arg-hex needs one hex byte string");
+    const std::string& hex = rest[0];
+    if (hex.size() % 2 != 0) return fail_json("quote-arg-hex: odd hex length");
+    std::string raw;
+    raw.reserve(hex.size() / 2);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        int high = hex_nibble(hex[i]);
+        int low = hex_nibble(hex[i + 1]);
+        if (high < 0 || low < 0) return fail_json("quote-arg-hex: invalid hex digit");
+        raw.push_back(static_cast<char>((high << 4) | low));
+    }
+    auto quoted = quote_arg_windows(raw);
+    JsonValue out = JsonValue::make_object();
+    out.set("accepted", JsonValue::make_bool(quoted.has_value()));
+    out.set("quoted", quoted.has_value() ? JsonValue::make_string(*quoted)
+                                         : JsonValue::make_null());
+    std::cout << out.dump() << "\n";
+    return 0;
+}
+
 static int cmd_classify_gpu(const std::vector<std::string>& rest) {
     if (rest.size() < 2) return fail_json("classify-gpu needs rc and message");
     RunResult result;
@@ -275,6 +304,7 @@ int wmain(int argc, wchar_t** wargv) {
     if (command == "pch-plan") return cmd_pch_plan(rest);
     if (command == "pch-cache-digest") return cmd_pch_cache_digest(rest);
     if (command == "coff-check") return cmd_coff_check(rest);
+    if (command == "quote-arg-hex") return cmd_quote_arg_hex(rest);
     if (command == "classify-gpu") return cmd_classify_gpu(rest);
     return fail_json("unknown subcommand: " + command);
 }
