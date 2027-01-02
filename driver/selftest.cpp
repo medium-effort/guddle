@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "coff.h"
+#include "compile.h"
 #include "options.h"
 #include "pch.h"
 #include "state.h"
@@ -240,6 +241,24 @@ static int cmd_coff_check(const std::vector<std::string>& rest) {
     return 0;
 }
 
+static int cmd_classify_gpu(const std::vector<std::string>& rest) {
+    if (rest.size() < 2) return fail_json("classify-gpu needs rc and message");
+    RunResult result;
+    try {
+        result.rc = std::stoi(rest[0]);
+    } catch (...) {
+        return fail_json("classify-gpu: bad rc");
+    }
+    result.log = rest[1];
+    if (rest.size() >= 3 && rest[2] == "timeout") result.timed_out = true;
+    auto verdict = classify_gpu_failure(result, "");
+    JsonValue out = JsonValue::make_object();
+    out.set("reason", JsonValue::make_string(verdict.first));
+    out.set("log", JsonValue::make_string(verdict.second));
+    std::cout << out.dump() << "\n";
+    return 0;
+}
+
 int wmain(int argc, wchar_t** wargv) {
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.push_back(utf8_from_wide(wargv[i]));
@@ -256,5 +275,6 @@ int wmain(int argc, wchar_t** wargv) {
     if (command == "pch-plan") return cmd_pch_plan(rest);
     if (command == "pch-cache-digest") return cmd_pch_cache_digest(rest);
     if (command == "coff-check") return cmd_coff_check(rest);
+    if (command == "classify-gpu") return cmd_classify_gpu(rest);
     return fail_json("unknown subcommand: " + command);
 }

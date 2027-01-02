@@ -71,6 +71,28 @@ std::string classify_front_failure(const RunResult& result, const std::string& o
     return "front_error_other";
 }
 
+static bool gpu_vram_budget_error(const std::string& low) {
+    return contains_any(low, {"vram budget", "vram limit", "out of vram", "vram exhausted",
+                              "vram is exhausted", "vram exceeded", "exceeds vram",
+                              "insufficient vram", "not enough vram", "vram allocation",
+                              "gpu memory budget", "gpu memory limit", "out of gpu memory"});
+}
+
+static bool gpu_limit_error(const std::string& low) {
+    if (contains_any(low, {"nested too deeply", "function too large", "too many ",
+                           "table full", "table is full", "out of memory for generated code",
+                           "not enough room", "source too large after preprocessing"})) {
+        return true;
+    }
+    return low.find("table ") != std::string::npos &&
+           low.find(" is full") != std::string::npos;
+}
+
+static bool gpu_oom_error(const std::string& low) {
+    return contains_any(low, {"out of memory", "not enough memory", "cudaerrormemoryallocation",
+                              "memory allocation failed"});
+}
+
 std::pair<std::string, std::string> classify_gpu_failure(const RunResult& result,
                                                          const std::string& object_path) {
     if (result.timed_out) return {"gpu2exe_timeout", ""};
@@ -84,7 +106,9 @@ std::pair<std::string, std::string> classify_gpu_failure(const RunResult& result
         if (low.find("assembler messages") != std::string::npos) {
             return {"gpu2exe_assembler_error", log};
         }
-        if (low.find("out of memory") != std::string::npos) return {"gpu2exe_oom", log};
+        if (gpu_vram_budget_error(low)) return {"gpu2exe_vram_budget", log};
+        if (gpu_limit_error(low)) return {"gpu2exe_limit", log};
+        if (gpu_oom_error(low)) return {"gpu2exe_oom", log};
         if (low.find("unresolved external symbol") != std::string::npos) {
             return {"gpu2exe_unresolved_symbol", log};
         }
@@ -577,6 +601,9 @@ CompileOutcome compile_tu(const std::string& source, const std::string& obj,
 
     // GPU path failed. Either fail loudly or fall back to cl /c.
     double gpu_total = round3(preprocess_seconds + front_seconds + gpu2exe_seconds);
+    if (!gpu_fail_log.empty()) {
+        record.set("gpu_fail_log", JsonValue::make_string(gpu_fail_log));
+    }
     if (!opts.fallback) {
         if (!gpu_fail_log.empty()) {
             std::fwrite(gpu_fail_log.data(), 1, gpu_fail_log.size(), stderr);

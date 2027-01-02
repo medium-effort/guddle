@@ -20,7 +20,12 @@ namespace {
 
 const int kRouteCacheVersion = 1;
 const char* kRouteCacheDirName = "gpu2exe_route_cache";
-const char* kRouteCacheReason = "gpu2exe_unsupported_simd";
+const char* kRouteCacheUnsupportedSimdReason = "gpu2exe_unsupported_simd";
+const char* kRouteCacheLimitReason = "gpu2exe_limit";
+
+bool route_cache_reason_allowed(const std::string& reason) {
+    return reason == kRouteCacheUnsupportedSimdReason || reason == kRouteCacheLimitReason;
+}
 
 std::mutex g_route_cache_mutex;
 std::atomic<unsigned long long> g_route_temp_seq{0};
@@ -152,7 +157,8 @@ std::string NegativeRouteCache::lookup(const std::string& source, const std::str
         return std::string();
     }
     const JsonValue* reason_field = entry.get("reason");
-    if (!reason_field || !reason_field->is_string() || reason_field->s != kRouteCacheReason) {
+    if (!reason_field || !reason_field->is_string() ||
+        !route_cache_reason_allowed(reason_field->s)) {
         return std::string();
     }
     const JsonValue* sha_field = entry.get("source_sha256");
@@ -165,7 +171,7 @@ std::string NegativeRouteCache::lookup(const std::string& source, const std::str
 
 bool NegativeRouteCache::record(const std::string& source, const std::string& kind,
                                 const std::string& reason) {
-    if (!enabled_ || reason != kRouteCacheReason) return false;
+    if (!enabled_ || !route_cache_reason_allowed(reason)) return false;
     EntryKey entry_key = build_key(source, kind);
     JsonValue entry = JsonValue::make_object();
     entry.set("version", JsonValue::make_int(kRouteCacheVersion));

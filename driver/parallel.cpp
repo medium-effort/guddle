@@ -924,6 +924,9 @@ private:
                                    const std::string& log, double gpu2exe_seconds) {
         apply_pch_record_fields(item);
         JsonValue& record = item->record;
+        if (!log.empty()) {
+            record.set("gpu_fail_log", JsonValue::make_string(log));
+        }
         if (item->route_cache_hit) {
             record.set("route_cache_hit", JsonValue::make_bool(true));
         }

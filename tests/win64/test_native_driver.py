@@ -212,8 +212,8 @@ class Harness:
         return proc, calls, records
 
 
-TMP_RE = re.compile(r"gpu2exe_driver_[^\\/\s\"']+")
-PCH_RE = re.compile(r"gpu2exe_pch_[^\\/\s\"']+")
+TMP_RE = re.compile(r"[^\s\"']*?gpu2exe_driver_[^\\/\s\"']+")
+PCH_RE = re.compile(r"[^\s\"']*?gpu2exe_pch_[^\\/\s\"']+")
 TMPPID_RE = re.compile(r"\.tmp\.\d+")
 
 
@@ -249,6 +249,8 @@ def normalize_record(rec):
     for key, value in rec.items():
         if key in ("ts", "seconds"):
             continue
+        if key == "gpu_fail_log" and isinstance(value, str):
+            value = normalize_paths_token(value)
         out[key] = value
     out["seconds_keys"] = sorted((rec.get("seconds") or {}).keys())
     return out
@@ -381,6 +383,43 @@ def main():
             check("error case %d parity" % idx,
                   proc.returncode == 2 and native_error == py_error,
                   "python=%r native=%r rc=%s" % (py_error, native_error, proc.returncode))
+
+        # GPU failure classifier parity (incl. limit, VRAM budget, OOM).
+        classify_messages = [
+            ("gpu2exe: error: D:/work/tu.c: in function 'f92': the code is nested too deeply",
+             "gpu2exe_limit"),
+            ("gpu2exe: error: tu.c: in function 'f1': too many variables, typedefs, or "
+             "`case`, `break` or `continue` statements", "gpu2exe_limit"),
+            ("gpu2exe: error: too many declarations in one batch; compile fewer files at once",
+             "gpu2exe_limit"),
+            ("gpu2exe: error: tu.c: too many symbols in one source file", "gpu2exe_limit"),
+            ("gpu2exe: error: tu.c: in function 'f1': function too large", "gpu2exe_limit"),
+            ("gpu2exe: error: tu.c: in function 'f1': out of memory for generated code; "
+             "compile fewer files at once", "gpu2exe_limit"),
+            ("gpu2exe: error: not enough room for the intermediate code; "
+             "compile fewer files at once", "gpu2exe_limit"),
+            ("gpu2exe: error: not enough room for the machine code; "
+             "compile fewer files at once", "gpu2exe_limit"),
+            ("gpu2exe: error: GPU VRAM budget exceeded while growing Preprocessed source "
+             "(need 1.0 MiB, tracked 1.0 MiB, budget 1 MiB); compile fewer files per wave "
+             "(lower --batch-size)", "gpu2exe_vram_budget"),
+            ("gpu2exe: error: ir-bundle: out of memory", "gpu2exe_oom"),
+            ("error: does not support SSE/AVX intrinsics", "gpu2exe_unsupported_simd"),
+            ("gpu2exe: error: internal gpu2exe failure", "gpu2exe_failed"),
+        ]
+        for idx, (message, expected_reason) in enumerate(classify_messages):
+            py_reason, py_log = cd.classify_gpu_failure(
+                {"timed_out": False, "rc": 1, "log": message}, "")
+            native = selftest_json(["classify-gpu", "1", message], base, env=clean_env())
+            check("classify-gpu parity %d (%s)" % (idx, expected_reason),
+                  py_reason == expected_reason and native.get("reason") == py_reason
+                  and native.get("log") == py_log, (message, py_reason, native))
+        native = selftest_json(["classify-gpu", "1", "", "timeout"], base, env=clean_env())
+        py_reason, _ = cd.classify_gpu_failure(
+            {"timed_out": True, "rc": 1, "log": ""}, "")
+        check("classify-gpu timeout parity",
+              native.get("reason") == py_reason == "gpu2exe_timeout",
+              (py_reason, native))
 
         # --- 2. PCH helper parity. ---
         pch_dir = base / "pch"
@@ -1036,6 +1075,15 @@ def main():
               and "line" + chr(92) + "nnext" not in esc_stderr,
               (esc_proc.returncode, esc_proc.stderr, esc_gpu, esc_recs))
 
+        parallel_parity(
+            "c_limit_batch_fail",
+            {"good.c": "int good(void) { return 1; }\n",
+             "limit.c": "int limit_fn(void) { return 2; }\n"},
+            ["/nologo", "/c", "/Foout\\", "src/good.c", "src/limit.c"],
+            ["--jobs", "2"],
+            config={"gpu2exe": {"fail_text_by_name": {
+                "limit.c": "gpu2exe: error: {tu}: in function 'f92': "
+                           "the code is nested too deeply"}}})
         parallel_parity(
             "pch_cold",
             {"a.cpp": "int a() { return 1; }\n", "b.cpp": "int b() { return 2; }\n"},
@@ -1998,6 +2046,132 @@ if __name__ == "__main__":
                sorted_records(py_disabled[2]), sorted_records(rg_disabled[2]),
                sorted_calls(py_strict[1]), sorted_calls(rg_strict[1]),
                sorted_calls(py_disabled[1]), sorted_calls(rg_disabled[1])))
+
+        # 7g. GPU limit/VRAM/OOM failure logs and deterministic limit route cache.
+        lc_case = base / "limit_route"
+        (lc_case / "src").mkdir(parents=True)
+        for name in ("nested.c", "vram.c", "oom.c"):
+            (lc_case / "src" / name).write_text(
+                "int %s_fn(void) { return 4; }\n" % name[:-2], encoding="utf-8")
+        nested_tmpl = "gpu2exe: error: {tu}: in function 'f92': the code is nested too deeply"
+        vram_tmpl = (
+            "gpu2exe: error: {tu}: GPU VRAM budget exceeded while growing Preprocessed source "
+            "(need 1.0 MiB, tracked 1.0 MiB, budget 1 MiB); compile fewer files per wave "
+            "(lower --batch-size)"
+        )
+        oom_tmpl = "gpu2exe: error: {tu}: out of memory"
+        lc_cfg = {"gpu2exe": {"fail_text_by_name": {
+            "nested.c": nested_tmpl, "vram.c": vram_tmpl, "oom.c": oom_tmpl}}}
+
+        def lc_expected(template, name):
+            where = str(lc_case / "src" / name).replace("\\", "/")
+            return template.replace("{tu}", where) + "\n"
+
+        def lc_args(name):
+            return ["/nologo", "/c", "/Foout\\" + name[:-2] + ".obj", "src/" + name]
+
+        lc_work_py = lc_case / "work_py"
+        lc_work_nv = lc_case / "work_nv"
+        lc_work_py.mkdir()
+        lc_work_nv.mkdir()
+        py_lim_cold = h.compile("python", lc_case, lc_case / "py_lim_cold.jsonl",
+                                lc_args("nested.c"), config=lc_cfg, work_dir=lc_work_py)
+        py_lim_files = route_cache_files(lc_work_py)
+        py_lim_entry = read_json_file(py_lim_files[0]) if len(py_lim_files) == 1 else {}
+        nv_lim_cold = h.compile("native", lc_case, lc_case / "nv_lim_cold.jsonl",
+                                lc_args("nested.c"), config=lc_cfg, work_dir=lc_work_nv)
+        nv_lim_files = route_cache_files(lc_work_nv)
+        nv_lim_entry = read_json_file(nv_lim_files[0]) if len(nv_lim_files) == 1 else {}
+        check("limit route cache native cold records gpu2exe_limit log and cache",
+              nv_lim_cold[0].returncode == 0
+              and (lc_case / "out" / "nested.obj").is_file()
+              and tool_count(nv_lim_cold[1], "gpu2exe") == 1
+              and tool_count(nv_lim_cold[1], "cl") == 1
+              and len(nv_lim_cold[2]) == 1
+              and nv_lim_cold[2][0].get("route") == "msvc_fallback"
+              and nv_lim_cold[2][0].get("reason") == "gpu2exe_limit"
+              and nv_lim_cold[2][0].get("gpu_fail_log")
+              == lc_expected(nested_tmpl, "nested.c")
+              and "route_cache_hit" not in nv_lim_cold[2][0]
+              and len(nv_lim_files) == 1 and not route_cache_tmp_files(lc_work_nv)
+              and nv_lim_entry.get("reason") == "gpu2exe_limit"
+              and isinstance(nv_lim_entry.get("created_ns"), int),
+              (nv_lim_cold[0].returncode, nv_lim_cold[0].stderr, nv_lim_cold[1],
+               nv_lim_cold[2], nv_lim_files, nv_lim_entry))
+        py_cmp_entry = {k: v for k, v in py_lim_entry.items() if k != "created_ns"}
+        nv_cmp_entry = {k: v for k, v in nv_lim_entry.items() if k != "created_ns"}
+        check("limit route cache cold parity native vs python",
+              py_lim_cold[0].returncode == nv_lim_cold[0].returncode == 0
+              and bool(py_lim_entry) and py_cmp_entry == nv_cmp_entry
+              and sorted_records(nv_lim_cold[2]) == sorted_records(py_lim_cold[2])
+              and sorted_calls(nv_lim_cold[1], lc_work_nv)
+              == sorted_calls(py_lim_cold[1], lc_work_py),
+              (py_cmp_entry, nv_cmp_entry, sorted_records(nv_lim_cold[2]),
+               sorted_records(py_lim_cold[2]),
+               sorted_calls(nv_lim_cold[1], lc_work_nv),
+               sorted_calls(py_lim_cold[1], lc_work_py), py_lim_cold[0].stderr,
+               nv_lim_cold[0].stderr))
+
+        unlink_quiet(lc_case / "nv_lim_cold.jsonl")
+        shutil.rmtree(lc_case / "out", ignore_errors=True)
+        nv_lim_warm = h.compile("native", lc_case, lc_case / "nv_lim_warm.jsonl",
+                                lc_args("nested.c"), config=lc_cfg, work_dir=lc_work_py)
+        check("limit route cache native warm reads python entry and skips GPU",
+              nv_lim_warm[0].returncode == 0
+              and (lc_case / "out" / "nested.obj").is_file()
+              and tool_count(nv_lim_warm[1], "gpu2exe") == 0
+              and tool_count(nv_lim_warm[1], "cl") == 1
+              and len(nv_lim_warm[2]) == 1
+              and nv_lim_warm[2][0].get("route") == "msvc_fallback"
+              and nv_lim_warm[2][0].get("reason") == "gpu2exe_limit"
+              and nv_lim_warm[2][0].get("route_cache_hit") is True
+              and "gpu_fail_log" not in nv_lim_warm[2][0],
+              (nv_lim_warm[0].returncode, nv_lim_warm[0].stderr, nv_lim_warm[1],
+               nv_lim_warm[2]))
+        unlink_quiet(lc_case / "py_lim_cold.jsonl")
+        shutil.rmtree(lc_case / "out", ignore_errors=True)
+        py_lim_warm = h.compile("python", lc_case, lc_case / "py_lim_warm.jsonl",
+                                lc_args("nested.c"), config=lc_cfg, work_dir=lc_work_nv)
+        check("limit route cache warm parity across drivers",
+              py_lim_warm[0].returncode == 0
+              and tool_count(py_lim_warm[1], "gpu2exe") == 0
+              and tool_count(py_lim_warm[1], "cl") == 1
+              and sorted_records(py_lim_warm[2]) == sorted_records(nv_lim_warm[2])
+              and sorted_calls(py_lim_warm[1], lc_work_nv)
+              == sorted_calls(nv_lim_warm[1], lc_work_py),
+              (py_lim_warm[0].stderr, sorted_records(py_lim_warm[2]),
+               sorted_records(nv_lim_warm[2]),
+               sorted_calls(py_lim_warm[1], lc_work_nv),
+               sorted_calls(nv_lim_warm[1], lc_work_py)))
+
+        for case_name, tmpl, expect_reason in (
+            ("vram", vram_tmpl, "gpu2exe_vram_budget"),
+            ("oom", oom_tmpl, "gpu2exe_oom"),
+        ):
+            fname = case_name + ".c"
+            py_proc = h.compile("python", lc_case, lc_case / ("py_" + case_name + ".jsonl"),
+                                lc_args(fname), config=lc_cfg, work_dir=lc_work_py)
+            nv_proc = h.compile("native", lc_case, lc_case / ("nv_" + case_name + ".jsonl"),
+                                lc_args(fname), config=lc_cfg, work_dir=lc_work_nv)
+            check("%s fallback classification/log parity native vs python" % case_name,
+                  py_proc[0].returncode == nv_proc[0].returncode == 0
+                  and (lc_case / "out" / (case_name + ".obj")).is_file()
+                  and tool_count(py_proc[1], "gpu2exe") == 1
+                  and tool_count(nv_proc[1], "gpu2exe") == 1
+                  and tool_count(py_proc[1], "cl") == 1
+                  and tool_count(nv_proc[1], "cl") == 1
+                  and len(py_proc[2]) == 1 and len(nv_proc[2]) == 1
+                  and py_proc[2][0].get("route") == "msvc_fallback"
+                  and py_proc[2][0].get("reason") == expect_reason
+                  and py_proc[2][0].get("gpu_fail_log") == lc_expected(tmpl, fname)
+                  and sorted_records(nv_proc[2]) == sorted_records(py_proc[2])
+                  and sorted_calls(nv_proc[1], lc_work_nv)
+                  == sorted_calls(py_proc[1], lc_work_py)
+                  and len(route_cache_files(lc_work_py)) == 1
+                  and len(route_cache_files(lc_work_nv)) == 1,
+                  (py_proc[0].returncode, nv_proc[0].returncode, py_proc[0].stderr,
+                   nv_proc[0].stderr, py_proc[2], nv_proc[2],
+                   route_cache_files(lc_work_py), route_cache_files(lc_work_nv)))
 
         # --- 8. Memory admission, GPU reservation, OOM backoff and emit cap. ---
         def profile_events(text):

@@ -19,6 +19,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 DRIVER = ROOT / "scripts" / "compiler_driver.py"
 PY = sys.executable
 
+sys.path.insert(0, str(ROOT / "scripts"))
+import compiler_driver as cd  # noqa: E402
+
 FAKE_TOOL = r'''import json
 import os
 import pathlib
@@ -107,6 +110,18 @@ def main():
 
     if name == "gpu2exe":
         gcfg = cfg.get(name) or {}
+        fail_text_by_name = gcfg.get("fail_text_by_name") or {}
+        if isinstance(fail_text_by_name, dict) and fail_text_by_name:
+            fail_text = {str(k).lower(): str(v) for k, v in fail_text_by_name.items()}
+            for arg in argv:
+                nm = pathlib.Path(arg).name.lower()
+                if nm in fail_text:
+                    where = os.path.abspath(arg).replace("\\", "/")
+                    message = fail_text[nm].replace("{tu}", where)
+                    sys.stderr.write(message)
+                    if not message.endswith("\n"):
+                        sys.stderr.write("\n")
+                    return 1
         oom_names = [str(x).lower() for x in gcfg.get("oom_names", [])]
         if oom_names:
             bad_oom = None
@@ -2272,6 +2287,193 @@ def main():
               and rec2.get("route_cache_hit") is True,
               (r.returncode, r2.returncode, r.stderr, r2.stderr, cl1, front1, gpu1,
                cl2, front2, gpu2, rec1, rec2))
+
+        # 47g. GPU limit/VRAM/OOM classification, gpu_fail_log persistence and limit cache.
+        limit_messages = [
+            "gpu2exe: error: D:/work/tu.c: in function 'f92': the code is nested too deeply",
+            "gpu2exe: error: tu.c: in function 'f1': too many variables, typedefs, or "
+            "`case`, `break` or `continue` statements",
+            "gpu2exe: error: too many declarations in one batch; compile fewer files at once",
+            "gpu2exe: error: tu.c: too many symbols in one source file",
+            "gpu2exe: error: tu.c: in function 'f1': function too large",
+            "gpu2exe: error: tu.c: in function 'f1': out of memory for generated code; "
+            "compile fewer files at once",
+            "gpu2exe: error: not enough room for the intermediate code; "
+            "compile fewer files at once",
+            "gpu2exe: error: not enough room for the machine code; "
+            "compile fewer files at once",
+        ]
+        limit_results = [
+            cd.classify_gpu_failure({"timed_out": False, "rc": 1, "log": msg}, "")
+            for msg in limit_messages
+        ]
+        check("GPU classifier maps limit diagnostics to gpu2exe_limit",
+              all(reason == "gpu2exe_limit" and log == msg
+                  for (reason, log), msg in zip(limit_results, limit_messages)),
+              limit_results)
+        vram_msg = (
+            "gpu2exe: error: GPU VRAM budget exceeded while growing Preprocessed source "
+            "(need 1.0 MiB, tracked 1.0 MiB, budget 1 MiB); compile fewer files per wave "
+            "(lower --batch-size)"
+        )
+        check("GPU classifier separates VRAM budget, OOM, SIMD and timeout",
+              cd.classify_gpu_failure({"timed_out": False, "rc": 1, "log": vram_msg}, "")[0]
+              == "gpu2exe_vram_budget"
+              and cd.classify_gpu_failure(
+                  {"timed_out": False, "rc": 1, "log": "gpu2exe: error: ir-bundle: out of memory"},
+                  "")[0] == "gpu2exe_oom"
+              and cd.classify_gpu_failure(
+                  {"timed_out": False, "rc": 1,
+                   "log": "error: does not support SSE/AVX intrinsics"}, "")[0]
+              == "gpu2exe_unsupported_simd"
+              and cd.classify_gpu_failure({"timed_out": True, "rc": 1, "log": ""}, "")[0]
+              == "gpu2exe_timeout")
+
+        work = make_work(base, "gpu_limit_single")
+        work_dir = work / "work"
+        work_dir.mkdir()
+        (work / "nested.c").write_text("int nested_fn(void) { return 1; }\n", encoding="utf-8")
+        nested_template = "gpu2exe: error: {tu}: in function 'f92': the code is nested too deeply"
+        cfg_limit = {"gpu2exe": {"fail_text_by_name": {"nested.c": nested_template}}}
+        expected_nested_log = nested_template.replace(
+            "{tu}", str(work / "nested.c").replace("\\", "/")) + "\n"
+        state1 = base / "gpu_limit_single1.jsonl"
+        r = h.compile(work, state1,
+                      ["/nologo", "/c", "/Fo" + str(work / "nested1.obj"), "nested.c"],
+                      cfg_limit, driver_opts=["--work-dir", str(work_dir)])
+        recs1 = h.read_state(state1)
+        rec1 = recs1[0] if len(recs1) == 1 else {}
+        cache_files = route_cache_files(work_dir)
+        cache_entry = (json.loads(cache_files[0].read_text(encoding="utf-8"))
+                       if len(cache_files) == 1 else {})
+        check("gpu2exe_limit fallback persists gpu_fail_log and records negative cache",
+              r.returncode == 0 and (work / "nested1.obj").is_file()
+              and len(h.calls("gpu2exe")) == 1 and len(h.calls("cl")) == 1
+              and rec1.get("route") == "msvc_fallback"
+              and rec1.get("reason") == "gpu2exe_limit"
+              and rec1.get("gpu_fail_log") == expected_nested_log
+              and "route_cache_hit" not in rec1
+              and cache_entry.get("reason") == "gpu2exe_limit",
+              (r.returncode, r.stderr, rec1, cache_files))
+        state2 = base / "gpu_limit_single2.jsonl"
+        r2 = h.compile(work, state2,
+                       ["/nologo", "/c", "/Fo" + str(work / "nested2.obj"), "nested.c"],
+                       cfg_limit, driver_opts=["--work-dir", str(work_dir)])
+        recs2 = h.read_state(state2)
+        rec2 = recs2[0] if len(recs2) == 1 else {}
+        check("gpu2exe_limit negative cache warm hit skips GPU and still runs cl fallback",
+              r2.returncode == 0 and (work / "nested2.obj").is_file()
+              and len(h.calls("gpu2exe")) == 0 and len(h.calls("cl")) == 1
+              and rec2.get("route") == "msvc_fallback"
+              and rec2.get("reason") == "gpu2exe_limit"
+              and rec2.get("route_cache_hit") is True
+              and "gpu_fail_log" not in rec2,
+              (r2.returncode, r2.stderr, rec2, h.calls()))
+        (work / "nested.c").write_text("int nested_changed(void) { return 2; }\n",
+                                      encoding="utf-8")
+        state3 = base / "gpu_limit_single3.jsonl"
+        r3 = h.compile(work, state3,
+                       ["/nologo", "/c", "/Fo" + str(work / "nested3.obj"), "nested.c"],
+                       cfg_limit, driver_opts=["--work-dir", str(work_dir)])
+        recs3 = h.read_state(state3)
+        rec3 = recs3[0] if len(recs3) == 1 else {}
+        check("gpu2exe_limit cache invalidates on source change",
+              r3.returncode == 0 and len(h.calls("gpu2exe")) == 1
+              and len(h.calls("cl")) == 1
+              and rec3.get("reason") == "gpu2exe_limit"
+              and rec3.get("gpu_fail_log") == expected_nested_log
+              and "route_cache_hit" not in rec3
+              and len(route_cache_files(work_dir)) == 2,
+              (r3.returncode, r3.stderr, rec3, route_cache_files(work_dir)))
+
+        work = make_work(base, "gpu_fail_log_parallel")
+        work_dir = work / "work"
+        work_dir.mkdir()
+        outdir = work / "objs"
+        outdir.mkdir()
+        for name in ("vram.c", "oom.c"):
+            (work / name).write_text("int %s_fn(void) { return 3; }\n" % name[:-2],
+                                     encoding="utf-8")
+        vram_template = (
+            "gpu2exe: error: {tu}: GPU VRAM budget exceeded while growing Preprocessed source "
+            "(need 1.0 MiB, tracked 1.0 MiB, budget 1 MiB); compile fewer files per wave "
+            "(lower --batch-size)"
+        )
+        oom_template = "gpu2exe: error: {tu}: out of memory"
+        cfg_variants = {"gpu2exe": {"fail_text_by_name": {
+            "vram.c": vram_template,
+            "oom.c": oom_template,
+        }}}
+        state1 = base / "gpu_fail_log_parallel1.jsonl"
+        r = h.compile(work, state1,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "vram.c", "oom.c"],
+                      cfg_variants, driver_opts=["--jobs", "2", "--work-dir", str(work_dir)])
+        recs1 = {rec["tu"]: rec for rec in h.read_state(state1)}
+        expected_vram = vram_template.replace(
+            "{tu}", str(work / "vram.c").replace("\\", "/")) + "\n"
+        expected_oom = oom_template.replace(
+            "{tu}", str(work / "oom.c").replace("\\", "/")) + "\n"
+        check("parallel gpu2exe_vram_budget and gpu2exe_oom fallbacks persist logs uncached",
+              r.returncode == 0
+              and (outdir / "vram.obj").is_file() and (outdir / "oom.obj").is_file()
+              and len(h.calls("cl")) == 2 and len(h.calls("gpu2exe")) >= 2
+              and recs1.get("vram.c", {}).get("route") == "msvc_fallback"
+              and recs1.get("vram.c", {}).get("reason") == "gpu2exe_vram_budget"
+              and recs1.get("vram.c", {}).get("gpu_fail_log") == expected_vram
+              and recs1.get("oom.c", {}).get("route") == "msvc_fallback"
+              and recs1.get("oom.c", {}).get("reason") == "gpu2exe_oom"
+              and recs1.get("oom.c", {}).get("gpu_fail_log") == expected_oom
+              and route_cache_files(work_dir) == [],
+              (r.returncode, r.stderr, recs1, route_cache_files(work_dir)))
+
+        work = make_work(base, "gpu_limit_batch")
+        work_dir = work / "work"
+        work_dir.mkdir()
+        outdir = work / "objs"
+        outdir.mkdir()
+        (work / "nested.c").write_text("int nested_batch(void) { return 4; }\n",
+                                      encoding="utf-8")
+        (work / "good.c").write_text("int good_batch(void) { return 5; }\n",
+                                     encoding="utf-8")
+        cfg_limit = {"gpu2exe": {"fail_text_by_name": {"nested.c": nested_template}}}
+        expected_nested = nested_template.replace(
+            "{tu}", str(work / "nested.c").replace("\\", "/")) + "\n"
+        state1 = base / "gpu_limit_batch1.jsonl"
+        r = h.compile(work, state1,
+                      ["/nologo", "/c", "/Fo" + str(outdir) + "/", "nested.c", "good.c"],
+                      cfg_limit, driver_opts=["--jobs", "2", "--work-dir", str(work_dir)])
+        recs1 = {rec["tu"]: rec for rec in h.read_state(state1)}
+        check("parallel gpu2exe_limit fallback persists log and records negative cache",
+              r.returncode == 0
+              and (outdir / "nested.obj").is_file() and (outdir / "good.obj").is_file()
+              and len(h.calls("cl")) == 1
+              and recs1.get("nested.c", {}).get("route") == "msvc_fallback"
+              and recs1.get("nested.c", {}).get("reason") == "gpu2exe_limit"
+              and recs1.get("nested.c", {}).get("gpu_fail_log") == expected_nested
+              and recs1.get("nested.c", {}).get("route_cache_hit") is None
+              and recs1.get("good.c", {}).get("route") == "gpu_c"
+              and len(route_cache_files(work_dir)) == 1,
+              (r.returncode, r.stderr, recs1, route_cache_files(work_dir)))
+        outdir2 = work / "objs2"
+        outdir2.mkdir()
+        state2 = base / "gpu_limit_batch2.jsonl"
+        r2 = h.compile(work, state2,
+                       ["/nologo", "/c", "/Fo" + str(outdir2) + "/", "nested.c", "good.c"],
+                       cfg_limit, driver_opts=["--jobs", "2", "--work-dir", str(work_dir)])
+        recs2 = {rec["tu"]: rec for rec in h.read_state(state2)}
+        gpu_calls = h.calls("gpu2exe")
+        check("parallel gpu2exe_limit negative cache skips failed TU on warm build",
+              r2.returncode == 0
+              and (outdir2 / "nested.obj").is_file() and (outdir2 / "good.obj").is_file()
+              and len(h.calls("cl")) == 1
+              and all("nested.c" not in gpu_arg_names(call) for call in gpu_calls)
+              and any("good.c" in gpu_arg_names(call) for call in gpu_calls)
+              and recs2.get("nested.c", {}).get("route") == "msvc_fallback"
+              and recs2.get("nested.c", {}).get("reason") == "gpu2exe_limit"
+              and recs2.get("nested.c", {}).get("route_cache_hit") is True
+              and "gpu_fail_log" not in recs2.get("nested.c", {})
+              and recs2.get("good.c", {}).get("route") == "gpu_c",
+              (r2.returncode, r2.stderr, recs2, gpu_calls))
 
         # 48. Memory admission, GPU reservation, OOM backoff and emit cap.
         def profile_events(text):

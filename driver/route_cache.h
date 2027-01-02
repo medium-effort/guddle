@@ -10,7 +10,7 @@ namespace drv {
 
 // Native port of NegativeRouteCache from scripts/compiler_driver.py
 // (perf/simd-batch-failure 562a4a9). Content-keyed cache for deterministic
-// GPU route rejections (gpu2exe_unsupported_simd) stored under
+// GPU route rejections (gpu2exe_unsupported_simd, gpu2exe_limit) stored under
 // <work_dir>/gpu2exe_route_cache; a hit still runs the normal cl.exe fallback.
 // Key and entry JSON layout stay byte-compatible with the Python driver.
 class NegativeRouteCache {

@@ -56,11 +56,13 @@ cache_hit=true, and skip cl preprocessing, frontend and gpu2exe.
 --obj-cache-limit-mb sets the LRU budget (default 2048 MB).
 
 Persistent negative route cache (enabled by default; disable with
-GPU2EXE_ROUTE_CACHE=0): deterministic gpu2exe_unsupported_simd rejections are
-recorded under <work_dir>/gpu2exe_route_cache keyed by source content,
-normalized flags, mode and toolchain fingerprints. A later matching TU is
-routed straight to the normal cl.exe fallback, skipping repeated GPU attempts
-while still compiling the original source with MSVC.
+GPU2EXE_ROUTE_CACHE=0): deterministic gpu2exe_unsupported_simd and
+gpu2exe_limit rejections are recorded under <work_dir>/gpu2exe_route_cache
+keyed by source content, normalized flags, mode and toolchain fingerprints. A
+later matching TU is routed straight to the normal cl.exe fallback, skipping
+repeated GPU attempts while still compiling the original source with MSVC.
+GPU failure records preserve the captured diagnostic output in an optional
+gpu_fail_log state field (including after successful cl fallback).
 
 Direct-IR manifest batching (multi-source parallel --direct-ir path; enabled by
 default): two or more pending --from-ir bundles are passed to one
@@ -900,7 +902,7 @@ class ObjectCache:
 
 NEG_ROUTE_CACHE_VERSION = 1
 NEG_ROUTE_CACHE_DIR_NAME = "gpu2exe_route_cache"
-NEG_ROUTE_CACHEABLE_REASONS = ("gpu2exe_unsupported_simd",)
+NEG_ROUTE_CACHEABLE_REASONS = ("gpu2exe_unsupported_simd", "gpu2exe_limit")
 
 
 def _route_cache_enabled(opts):
@@ -1886,6 +1888,48 @@ def classify_front_failure(result, output_path, direct_ir=False):
     return "front_error_other"
 
 
+def gpu_vram_budget_error(low):
+    return (
+        "vram budget" in low
+        or "vram limit" in low
+        or "out of vram" in low
+        or "vram exhausted" in low
+        or "vram is exhausted" in low
+        or "vram exceeded" in low
+        or "exceeds vram" in low
+        or "insufficient vram" in low
+        or "not enough vram" in low
+        or "vram allocation" in low
+        or "gpu memory budget" in low
+        or "gpu memory limit" in low
+        or "out of gpu memory" in low
+    )
+
+
+def gpu_limit_error(low):
+    if (
+        "nested too deeply" in low
+        or "function too large" in low
+        or "too many " in low
+        or "table full" in low
+        or "table is full" in low
+        or "out of memory for generated code" in low
+        or "not enough room" in low
+        or "source too large after preprocessing" in low
+    ):
+        return True
+    return "table " in low and " is full" in low
+
+
+def gpu_oom_error(low):
+    return (
+        "out of memory" in low
+        or "not enough memory" in low
+        or "cudaerrormemoryallocation" in low
+        or "memory allocation failed" in low
+    )
+
+
 def classify_gpu_failure(result, object_path):
     if result["timed_out"]:
         return "gpu2exe_timeout", ""
@@ -1896,7 +1940,11 @@ def classify_gpu_failure(result, object_path):
             return "gpu2exe_unsupported_simd", log
         if "assembler messages" in low:
             return "gpu2exe_assembler_error", log
-        if "out of memory" in low:
+        if gpu_vram_budget_error(low):
+            return "gpu2exe_vram_budget", log
+        if gpu_limit_error(low):
+            return "gpu2exe_limit", log
+        if gpu_oom_error(low):
             return "gpu2exe_oom", log
         if "unresolved external symbol" in low:
             return "gpu2exe_unresolved_symbol", log
@@ -2392,6 +2440,8 @@ def compile_tu(source, obj, kind, cl_info, opts, tools, env):
 
         # GPU path failed. Either fail loudly or fall back to cl /c.
         gpu_total = round(preprocess_seconds + front_seconds + gpu2exe_seconds, 3)
+        if gpu_fail_log:
+            record["gpu_fail_log"] = gpu_fail_log
         if not opts["fallback"]:
             if gpu_fail_log:
                 sys.stderr.write(gpu_fail_log)
@@ -2901,6 +2951,8 @@ def compile_many_parallel(sources, cl_info, opts, tools, env):
     def run_fallback_and_finalize(item, reason, log, gpu2exe_seconds):
         record = item["record"]
         record.update(pch_record_fields(item))
+        if log:
+            record["gpu_fail_log"] = log
         if item.get("route_cache_hit"):
             record["route_cache_hit"] = True
         source = item["source"]
