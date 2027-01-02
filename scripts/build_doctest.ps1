@@ -22,18 +22,25 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 }
 
 $src = Join-Path $root "driver"
-$inc = @($src, (Join-Path $root "tests\doctest"), (Join-Path $root "tests\third_party"))
+$inc = @($src, (Join-Path $root "src"), (Join-Path $root "tests\doctest"), (Join-Path $root "tests\third_party"))
 $flags = @("/nologo", "/Od", "/std:c++17", "/EHsc", "/bigobj", "/MD", "/utf-8", "/DUNICODE", "/D_UNICODE", "/W3")
 foreach ($i in $inc) { $flags += "/I$i" }
 
 $driverObjs = @("util.cpp", "options.cpp")
 $objects = @()
-foreach ($name in (@("util.cpp", "options.cpp", "main.cpp", "test_driver_core.cpp", "test_driver_options.cpp"))) {
+foreach ($name in (@("util.cpp", "options.cpp", "coff.cpp", "main.cpp", "test_driver_core.cpp", "test_driver_options.cpp", "test_coff.cpp"))) {
     $srcPath = Join-Path $root "tests\doctest\$name"
     if (-not (Test-Path $srcPath)) { $srcPath = Join-Path $src $name }
     $obj = Join-Path $objDir ($name + ".obj")
     & cl.exe @flags /c $srcPath /Fo$obj
     if ($LASTEXITCODE -ne 0) { throw "compile failed: $name" }
+    $objects += $obj
+}
+$hostCoff = Join-Path $root "src\host_coff.cpp"
+if (Test-Path $hostCoff) {
+    $obj = Join-Path $objDir "host_coff.cpp.obj"
+    & cl.exe @flags /c $hostCoff /Fo$obj
+    if ($LASTEXITCODE -ne 0) { throw "compile failed: host_coff.cpp" }
     $objects += $obj
 }
 $out = Join-Path $buildDir "doctest.exe"
