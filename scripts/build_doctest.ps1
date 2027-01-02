@@ -28,7 +28,7 @@ foreach ($i in $inc) { $flags += "/I$i" }
 
 $driverObjs = @("util.cpp", "options.cpp")
 $objects = @()
-foreach ($name in (@("util.cpp", "main.cpp", "test_driver_core.cpp"))) {
+foreach ($name in (@("util.cpp", "options.cpp", "main.cpp", "test_driver_core.cpp", "test_driver_options.cpp"))) {
     $srcPath = Join-Path $root "tests\doctest\$name"
     if (-not (Test-Path $srcPath)) { $srcPath = Join-Path $src $name }
     $obj = Join-Path $objDir ($name + ".obj")
