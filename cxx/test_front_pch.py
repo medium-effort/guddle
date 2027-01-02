@@ -363,7 +363,7 @@ def main():
             ("TYPE", 3, 85000),
             ("LIST", 4, 70000),
             ("INST", 5, 4500),
-            ("MEMO", 6, 4500),
+            ("MEMO", 6, 240000),
         )
         for label, idx, count in over_capacity:
             counts = [0] * 8
